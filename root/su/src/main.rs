@@ -108,11 +108,35 @@ fn parse<I: IntoIterator<Item = Vec<u8>>>(args: I) -> Result<Action, String> {
     let mut args = args.into_iter();
     let mut positional_only = false;
     let mut have_user = false;
+    let mut user_after_cmd = false;
     let mut command_argv: Vec<Vec<u8>> = Vec::new();
     while let Some(a) = args.next() {
         if !command_argv.is_empty() {
             command_argv.push(a);
             continue;
+        }
+        // Magisk/KSU compatibility: `su -M -c mount -o bind SRC DST` passes unquoted command
+        // arguments after `-c`. Keep `su -c CMD USER [ARGS...]` working when a valid user
+        // immediately follows `-c CMD`.
+        if o.cmd.is_some() && !user_after_cmd {
+            if !have_user && a.first() != Some(&b'-') {
+                let s = String::from_utf8_lossy(&a);
+                if let Some(uid) = p::parse_user(&s) {
+                    have_user = true;
+                    user_after_cmd = true;
+                    o.user = Some(uid);
+                    continue;
+                }
+            }
+            if let Some(cmd) = o.cmd.as_mut() {
+                cmd.push(b' ');
+                cmd.extend(sh_quote(&a));
+                for rest in args {
+                    cmd.push(b' ');
+                    cmd.extend(sh_quote(&rest));
+                }
+            }
+            break;
         }
         if positional_only || a.first() != Some(&b'-') {
             if !have_user {
@@ -695,6 +719,24 @@ mod tests {
         let o = run(&["-c", "echo $0 $1", "0", "a", "b"]);
         assert_eq!(o.cmd, b("echo $0 $1"));
         assert_eq!(o.extra, vec![b"a".to_vec(), b"b".to_vec()]);
+    }
+
+    #[test]
+    fn magisk_multi_arg_dash_c_joins_command_args() {
+        let o = run(&["-M", "-c", "mount", "-o", "bind", "/a", "/b"]);
+        assert!(o.master);
+        assert_eq!(o.cmd, b("mount '-o' 'bind' '/a' '/b'"));
+        assert!(o.extra.is_empty());
+
+        let o = run(&["-M", "-c", "grep", "-F", "com.google.android.youtube", "/proc/mounts"]);
+        assert!(o.master);
+        assert_eq!(o.cmd, b("grep '-F' 'com.google.android.youtube' '/proc/mounts'"));
+        assert!(o.extra.is_empty());
+
+        let o = run(&["0", "-c", "umount", "-l", "/mnt/x"]);
+        assert_eq!(o.user, Some(0));
+        assert_eq!(o.cmd, b("umount '-l' '/mnt/x'"));
+        assert!(o.extra.is_empty());
     }
 
     #[test]

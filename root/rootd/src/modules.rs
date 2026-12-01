@@ -264,21 +264,31 @@ pub fn run_script(
     wait: Wait,
     unprivileged_test: bool,
 ) -> io::Result<(i32, String)> {
+    use std::ffi::CString;
     use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::process::CommandExt;
 
     let sh = if Path::new("/system/bin/sh").exists() { "/system/bin/sh" } else { "/bin/sh" };
     let mut log = open_log(data_dir, log_name);
+    let log_cstr = CString::new(data_dir.join("log").join(format!("{log_name}.log")).as_os_str().as_bytes()).ok();
+    let devnull_cstr = CString::new("/dev/null").unwrap();
+    let attr_current_cstr = CString::new("/proc/self/attr/current").unwrap();
     let start_off = log.as_mut().and_then(|f| f.seek(SeekFrom::End(0)).ok()).unwrap_or(0);
     let mut cmd = Command::new(sh);
     cmd.arg(script).stdin(Stdio::null());
-    match log.as_ref().and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?))) {
-        Some((o, e)) => {
-            cmd.stdout(o).stderr(e);
+    if unprivileged_test {
+        match log.as_ref().and_then(|f| Some((f.try_clone().ok()?, f.try_clone().ok()?))) {
+            Some((o, e)) => {
+                cmd.stdout(o).stderr(e);
+            }
+            None => {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            }
         }
-        None => {
-            cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        }
+    } else {
+        // On Android, pre_exec transitions to u:r:su:s0 and opens stdin/stdout/stderr directly.
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
     }
     for (k, v) in compat_ns::compat_env(data_dir, unprivileged_test) {
         cmd.env(k, v);
@@ -299,6 +309,35 @@ pub fn run_script(
                 libc::setpgid(0, 0);
             }
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            // Transition module scripts into `u:r:su:s0` and reopen stdio FDs in that domain.
+            // Without this, FDs inherited from `yasvara_rootd` fail Binder `translate fd` (-EPERM /
+            // FAILED_TRANSACTION) whenever a module runs `pm`, `am`, `cmd`, `dumpsys`, or `settings`
+            // against enforcing `system_server`.
+            if !unprivileged_test {
+                let cfd = libc::open(attr_current_cstr.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if cfd >= 0 {
+                    let ctx = b"u:r:su:s0\0";
+                    let _ = libc::write(cfd, ctx.as_ptr() as *const libc::c_void, ctx.len());
+                    libc::close(cfd);
+                }
+                let nfd = libc::open(devnull_cstr.as_ptr(), libc::O_RDONLY);
+                if nfd >= 0 {
+                    let _ = libc::dup2(nfd, 0);
+                    if nfd > 2 {
+                        libc::close(nfd);
+                    }
+                }
+                if let Some(ref lp) = log_cstr {
+                    let lfd = libc::open(lp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND, 0o644);
+                    if lfd >= 0 {
+                        let _ = libc::dup2(lfd, 1);
+                        let _ = libc::dup2(lfd, 2);
+                        if lfd > 2 {
+                            libc::close(lfd);
+                        }
+                    }
+                }
+            }
             Ok(())
         });
     }
@@ -816,6 +855,59 @@ pub fn stage_boot_completed(data_dir: &Path, meta_override: Option<&Path>, unpri
     bootguard::mark_boot_stable(&bg_paths);
 }
 
+/// Read-only view of a ZIP file backed by `mmap(MAP_PRIVATE)` to avoid loading multi-hundred-MB
+/// module archives onto the heap; falls back to `fs::read` if the file is empty or non-mmapable.
+enum ZipBytes {
+    Mapped { ptr: *mut libc::c_void, len: usize },
+    Owned(Vec<u8>),
+}
+
+impl ZipBytes {
+    fn open(path: &Path) -> io::Result<Self> {
+        use std::os::unix::io::AsRawFd;
+        let file = fs::File::open(path)?;
+        let len = file.metadata()?.len() as usize;
+        if len == 0 {
+            return Ok(Self::Owned(Vec::new()));
+        }
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED {
+            unsafe {
+                libc::madvise(ptr, len, libc::MADV_SEQUENTIAL);
+            }
+            Ok(Self::Mapped { ptr, len })
+        } else {
+            Ok(Self::Owned(fs::read(path)?))
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Mapped { ptr, len } => unsafe { std::slice::from_raw_parts(*ptr as *const u8, *len) },
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+impl Drop for ZipBytes {
+    fn drop(&mut self) {
+        if let Self::Mapped { ptr, len } = *self {
+            unsafe {
+                libc::munmap(ptr, len);
+            }
+        }
+    }
+}
+
 /// Extracts and installs a Magisk/KSU/Akar module ZIP using pure-Rust hardened ZIP extraction,
 /// running `customize.sh` (or legacy `install.sh`), supporting `SKIPUNZIP`, `REPLACE`, `REMOVE`,
 /// `metainstall.sh`, and `MODULE_HOT_INSTALL_REQUEST=true`.
@@ -824,14 +916,14 @@ pub fn install_module_zip(
     zip_path: &Path,
     unprivileged_test: bool,
 ) -> io::Result<(ModuleProp, String, bool)> {
-    let raw = fs::read(zip_path)?;
-    let arch = ZipArchive::parse(&raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let raw = ZipBytes::open(zip_path)?;
+    let arch = ZipArchive::parse(raw.as_slice()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     let prop_meta = arch
         .find("module.prop")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "zip missing module.prop"))?;
     let prop_bytes = arch
-        .read_entry(prop_meta)
+        .read_entry_cow(prop_meta)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let prop_text = String::from_utf8_lossy(&prop_bytes);
     let prop = ModuleProp::parse(&prop_text)
@@ -847,7 +939,7 @@ pub fn install_module_zip(
     fs::create_dir_all(&stage_dir)?;
 
     let skip_unzip = if let Some(cm) = arch.find("customize.sh") {
-        let cb = arch.read_entry(cm).unwrap_or_default();
+        let cb = arch.read_entry_cow(cm).unwrap_or_default();
         let cs = String::from_utf8_lossy(&cb);
         cs.lines().any(|l| {
             let t = l.trim();
@@ -874,7 +966,7 @@ pub fn install_module_zip(
             fs::create_dir_all(parent)?;
         }
         let content = arch
-            .read_entry(entry)
+            .read_entry_cow(entry)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if entry.is_symlink {
             let link_target = String::from_utf8_lossy(&content);
@@ -891,6 +983,9 @@ pub fn install_module_zip(
             }
         }
     }
+    // Release mmap pages before running customize.sh so peak memory stays minimal.
+    drop(arch);
+    drop(raw);
 
     // The installer script always runs (a module without customize.sh still gets the default
     // permissions and REPLACE/REMOVE handling), through the metamodule's metainstall.sh if any.
