@@ -90,14 +90,15 @@ impl<'a> PropAreaMut<'a> {
         Ok(Self { buf })
     }
 
-    /// Initializes a brand-new empty `prop_area` (used for tests and `-c` compaction).
+    /// Initializes a brand-new empty `prop_area` matching AOSP Android 11-17 layout:
+    /// root `prop_bt` (20 bytes) + `dirty_backup_area` (92 bytes = PROP_VALUE_MAX) = 112 bytes.
     pub fn init_empty(buf: &'a mut [u8]) -> Result<Self, &'static str> {
-        if buf.len() < PROP_AREA_HEADER_SIZE + 64 {
+        let initial_used = 20 + PROP_VALUE_MAX;
+        if buf.len() < PROP_AREA_HEADER_SIZE + initial_used + 64 {
             return Err("prop_area buffer too small");
         }
         buf.fill(0);
-        // Root prop_bt occupies 24 bytes (namelen=0, NUL byte, aligned to 4).
-        write_u32_le(buf, 0, 24);
+        write_u32_le(buf, 0, initial_used as u32);
         write_u32_le(buf, 4, 0);
         write_u32_le(buf, 8, PROP_AREA_MAGIC);
         write_u32_le(buf, 12, PROP_AREA_VERSION);
@@ -247,7 +248,7 @@ impl<'a> PropAreaMut<'a> {
                 self.buf[base + 4..base + 4 + K_LONG_LEGACY_ERROR.len()].copy_from_slice(K_LONG_LEGACY_ERROR);
                 let rel = (long_off as usize).saturating_sub(prop_off as usize) as u32;
                 write_u32_le(self.buf, base + 4 + 56, rel);
-                write_u32_le(self.buf, base, K_LONG_FLAG);
+                write_u32_le(self.buf, base, K_LONG_FLAG | ((K_LONG_LEGACY_ERROR.len() as u32) << 24));
             } else {
                 self.buf[base + 4..base + 4 + val_bytes.len()].copy_from_slice(val_bytes);
                 self.buf[base + 4 + val_bytes.len()] = 0;
@@ -470,6 +471,216 @@ pub fn load_prop_file(prop_dir: &Path, file: &Path) -> io::Result<usize> {
         }
     }
     Ok(count)
+}
+
+/// Context files mirrored into `/data/misc/yasvara_root/props` when any property differs
+/// between the system view and the app view. Must stay in sync with `yasvara_hide.c`.
+const SHADOW_PROP_CONTEXTS: &[(&str, bool)] = &[
+    ("u:object_r:build_prop:s0", true),
+    ("u:object_r:build_vendor_prop:s0", true),
+    ("u:object_r:build_odm_prop:s0", true),
+    ("u:object_r:bootloader_prop:s0", false),
+    ("u:object_r:system_prop:s0", false),
+    ("u:object_r:shell_prop:s0", false),
+    ("u:object_r:vold_status_prop:s0", false),
+    ("u:object_r:usb_control_prop:s0", false),
+    ("u:object_r:vendor_usb_prop:s0", false),
+    ("u:object_r:init_service_status_prop:s0", false),
+    ("u:object_r:init_svc_debug_prop:s0", false),
+    ("u:object_r:boottime_prop:s0", false),
+    ("u:object_r:system_adbd_prop:s0", false),
+    ("u:object_r:adbd_prop:s0", false),
+];
+
+const SHADOW_PROPS_SWITCH: &str = "/sys/kernel/yasvara_hide/props";
+
+fn cstr_to_str(bytes: &[u8]) -> &str {
+    let trimmed = bytes.strip_suffix(&[0]).unwrap_or(bytes);
+    std::str::from_utf8(trimmed).unwrap_or("")
+}
+
+fn transform_prop_entries(
+    live: &[(String, String)],
+    stealth_on: bool,
+    rkp_mfg: Option<&str>,
+    boot_digest: Option<&str>,
+) -> (Vec<(String, String)>, bool) {
+    use yasvara_integrity_core::prop_policy::{
+        boot_story_value_cstr, build_identity_story_cstr, find_boot_story, is_boot_digest_prop,
+        is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
+        normalize_build_flavor,
+    };
+
+    let mut out = Vec::with_capacity(live.len());
+    let mut changed = false;
+
+    for (k, v) in live {
+        let kb = k.as_bytes();
+        if is_pif_staging(kb) || is_rkp_mfg_staging(kb) {
+            changed = true;
+            continue;
+        }
+        if stealth_on && is_hidden_marker(kb) {
+            changed = true;
+            continue;
+        }
+
+        let mut new_val: Option<String> = None;
+        if is_boot_digest_prop(kb) {
+            if let Some(d) = boot_digest {
+                if d != v.as_str() {
+                    new_val = Some(d.to_string());
+                }
+            }
+        } else if stealth_on {
+            if let Some(idx) = find_boot_story(kb) {
+                if let Some(cstr) = boot_story_value_cstr(idx) {
+                    let s = cstr_to_str(cstr);
+                    if s != v.as_str() {
+                        new_val = Some(s.to_string());
+                    }
+                }
+            } else if let Some(cstr) = build_identity_story_cstr(kb) {
+                let s = cstr_to_str(cstr);
+                if s != v.as_str() {
+                    new_val = Some(s.to_string());
+                }
+            } else if kb.len() > 13 && &kb[kb.len() - 13..] == b".build.flavor" {
+                let mut scratch = [0u8; PROP_VALUE_MAX];
+                if let Some(n) = normalize_build_flavor(v.as_bytes(), &mut scratch) {
+                    if let Ok(s) = std::str::from_utf8(&scratch[..n]) {
+                        if s != v.as_str() {
+                            new_val = Some(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        if new_val.is_none() {
+            if let Some(mfg) = rkp_mfg {
+                if is_product_manufacturer_prop(kb) && mfg != v.as_str() {
+                    new_val = Some(mfg.to_string());
+                }
+            }
+        }
+
+        if let Some(nv) = new_val {
+            changed = true;
+            out.push((k.clone(), nv));
+        } else {
+            out.push((k.clone(), v.clone()));
+        }
+    }
+
+    (out, changed)
+}
+
+fn write_shadow_area(dest: &Path, area_len: usize, entries: &[(String, String)]) -> io::Result<()> {
+    let mut buf = vec![0u8; area_len];
+    {
+        let mut area = PropAreaMut::init_empty(&mut buf)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        for (k, v) in entries {
+            area.set(k, v, true)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        }
+    }
+    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+    fs::write(&tmp, &buf)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400));
+    }
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+/// Builds compacted, zero-hole shadow `/dev/__properties__` files under `<data_dir>/props`
+/// and toggles `/sys/kernel/yasvara_hide/props` so app `mmap`/`pread64` reads match `libc`.
+pub fn sync_shadow_prop_areas(data_dir: &Path) {
+    use yasvara_integrity_core::{contract, digest};
+
+    let prop_dir = Path::new(DEFAULT_PROP_DIR);
+    let stealth_on = get_prop_direct(prop_dir, contract::PROP_STEALTH_ENABLED)
+        .or_else(|| get_prop_direct(prop_dir, contract::PROP_PIF_LEGACY_MASTER))
+        .map(|v| !v.starts_with('0'))
+        .unwrap_or(true);
+    let tricky_on = get_prop_direct(prop_dir, contract::PROP_TRICKY_ENABLED)
+        .map(|v| !v.starts_with('0'))
+        .unwrap_or(true);
+    let rkp_mfg = if tricky_on {
+        get_prop_direct(prop_dir, contract::PROP_RKP_MANUFACTURER)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let boot_digest = get_prop_direct(prop_dir, contract::PROP_BOOT_DIGEST)
+        .filter(|s| digest::is_canonical_hex(s.as_bytes()));
+
+    if !stealth_on && rkp_mfg.is_none() && boot_digest.is_none() {
+        let _ = fs::write(SHADOW_PROPS_SWITCH, b"0");
+        return;
+    }
+
+    let shadow_dir = data_dir.join("props");
+    if fs::create_dir_all(&shadow_dir).is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&shadow_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    let mut any_written = false;
+    for &(ctx, supports_rkp) in SHADOW_PROP_CONTEXTS {
+        let src = prop_dir.join(ctx);
+        let Ok(meta) = fs::metadata(&src) else {
+            continue;
+        };
+        let area_len = meta.len() as usize;
+        if area_len < PROP_AREA_HEADER_SIZE + 20 + PROP_VALUE_MAX {
+            continue;
+        }
+        let Ok(live) = with_mapped_area(&src, false, |area| Ok(area.list_all())) else {
+            continue;
+        };
+
+        // Base shadow (exempt apps & non-RKP contexts).
+        let base_dest = shadow_dir.join(ctx);
+        let (base_entries, base_changed) =
+            transform_prop_entries(&live, stealth_on, None, boot_digest.as_deref());
+        if base_changed {
+            if write_shadow_area(&base_dest, area_len, &base_entries).is_ok() {
+                any_written = true;
+            }
+        } else {
+            let _ = fs::remove_file(&base_dest);
+        }
+
+        // RKP-aligned shadow (non-exempt apps seeing RKP manufacturer).
+        if supports_rkp {
+            let rkp_dest = shadow_dir.join(format!("{ctx}.rkp"));
+            if let Some(mfg) = rkp_mfg.as_deref() {
+                let (rkp_entries, rkp_changed) =
+                    transform_prop_entries(&live, stealth_on, Some(mfg), boot_digest.as_deref());
+                if rkp_changed {
+                    if write_shadow_area(&rkp_dest, area_len, &rkp_entries).is_ok() {
+                        any_written = true;
+                    }
+                } else {
+                    let _ = fs::remove_file(&rkp_dest);
+                }
+            } else {
+                let _ = fs::remove_file(&rkp_dest);
+            }
+        }
+    }
+
+    let _ = fs::write(SHADOW_PROPS_SWITCH, if any_written { b"1" } else { b"0" });
 }
 
 /// CLI entrypoint for `resetprop` / `yasvara_rootd resetprop`.

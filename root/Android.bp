@@ -41,6 +41,7 @@ rust_binary {
     edition: "2021",
     rustlibs: [
         "libyasvara_root_proto",
+        "libyasvara_integrity_core",
         "liblibc",
     ],
     static_executable: true,

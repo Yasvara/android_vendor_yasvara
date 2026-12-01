@@ -24,7 +24,7 @@ pub extern "C" fn rust_eh_personality() {}
 
 use core::ffi::{c_char, c_int};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
 use yasvara_integrity_core::contract::{
     AID_APP_START, AID_USER_OFFSET, AID_WEBVIEW_ZYGOTE, PROP_OVERRIDE_MAX, PROP_VALUE_MAX,
@@ -44,6 +44,7 @@ use yasvara_integrity_core::prop_policy::{
 extern "C" {
     fn yasvara_prop_raw_get(name: *const c_char, value: *mut c_char) -> c_int;
     fn yasvara_prop_raw_get_ro(name: *const c_char) -> *const c_char;
+    fn yasvara_prop_area_serial() -> u32;
     fn yasvara_bionic_getpid() -> c_int;
     fn yasvara_bionic_getuid() -> u32;
     fn yasvara_bionic_read_cmdline(out: *mut u8, out_size: usize) -> bool;
@@ -85,6 +86,19 @@ const K_FP_COMPONENTS: [&[u8]; 8] = [
 
 static CACHED_PID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_ROLE: AtomicI32 = AtomicI32::new(ROLE_NONE);
+
+// Lock-free AreaSerial-keyed policy toggle cache (invalidates automatically on any prop write
+// or fork; bypassed when AreaSerial() == 0 so uninitialized/host mocks stay live).
+const FLAG_STEALTH: u32 = 1 << 0;
+const FLAG_PIF: u32 = 1 << 1;
+const FLAG_HAS_RKP_MFG: u32 = 1 << 2;
+
+static CACHED_FLAGS_PID: AtomicI32 = AtomicI32::new(-1);
+static CACHED_FLAGS_SERIAL: AtomicU32 = AtomicU32::new(0);
+static CACHED_FLAGS: AtomicU32 = AtomicU32::new(0);
+static CACHED_DIGEST_PID: AtomicI32 = AtomicI32::new(-1);
+static CACHED_DIGEST_SERIAL: AtomicU32 = AtomicU32::new(0);
+static CACHED_DIGEST_PTR: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
 
 const INTERN_POOL_BYTES: usize = 8192;
 const MAX_INTERN_STRINGS: usize = 128;
@@ -289,53 +303,95 @@ fn slice_until_nul(buf: &[u8]) -> &[u8] {
     &buf[..n]
 }
 
-/// Independent ROM/boot/adb/marker stealth gate.
-/// Checks `persist.sys.yasvara.stealth` first, falling back to legacy `persist.sys.yasvara.pif`
-/// (default ON when unset). Never caches unset/transient values so live changes apply cleanly.
-fn stealth_enabled() -> bool {
+fn compute_policy_flags() -> u32 {
     let mut buf = [0u8; PROP_VALUE_MAX];
-    if let Some(v) = raw_get_prop(K_STEALTH_PROP, &mut buf) {
-        return v[0] != b'0';
-    }
-    if let Some(v) = raw_get_prop(K_LEGACY_PIF_PROP, &mut buf) {
-        return v[0] != b'0';
-    }
-    true
-}
-
-/// Independent built-in PIF profile spoofing gate for Play Integrity collectors.
-/// Checks authoritative `persist.sys.yasvara.pif.enabled` (written by `YasvaraAttestationService`
-/// and cleared when user disables PIF or an Akar module claims `play_integrity`), falling back
-/// to `stealth_enabled()` only when `.enabled` has not yet been staged.
-fn pif_profile_enabled() -> bool {
-    let mut buf = [0u8; PROP_VALUE_MAX];
-    if let Some(v) = raw_get_prop(K_PIF_ENABLED_PROP, &mut buf) {
-        return v[0] != b'0';
-    }
-    stealth_enabled()
-}
-
-fn trickystore_enabled() -> bool {
-    let mut buf = [0u8; PROP_VALUE_MAX];
-    match raw_get_prop(K_TRICKY_PROP, &mut buf) {
+    let stealth = if let Some(v) = raw_get_prop(K_STEALTH_PROP, &mut buf) {
+        v[0] != b'0'
+    } else if let Some(v) = raw_get_prop(K_LEGACY_PIF_PROP, &mut buf) {
+        v[0] != b'0'
+    } else {
+        true
+    };
+    let pif = if let Some(v) = raw_get_prop(K_PIF_ENABLED_PROP, &mut buf) {
+        v[0] != b'0'
+    } else {
+        stealth
+    };
+    let tricky = match raw_get_prop(K_TRICKY_PROP, &mut buf) {
         Some(v) => v[0] != b'0',
         None => true,
+    };
+    let has_rkp_mfg = tricky && raw_get_prop(K_RKP_MFG_PROP, &mut buf).is_some();
+
+    let mut bits = 0u32;
+    if stealth {
+        bits |= FLAG_STEALTH;
     }
+    if pif {
+        bits |= FLAG_PIF;
+    }
+    if has_rkp_mfg {
+        bits |= FLAG_HAS_RKP_MFG;
+    }
+    bits
+}
+
+#[inline]
+fn cached_policy_flags() -> u32 {
+    // SAFETY: External libc/host trampoline returning atomic global property serial.
+    let serial = unsafe { yasvara_prop_area_serial() };
+    if serial == 0 {
+        return compute_policy_flags();
+    }
+    // SAFETY: External libc/host syscall trampoline.
+    let cur_pid = unsafe { yasvara_bionic_getpid() };
+    if CACHED_FLAGS_SERIAL.load(Ordering::Acquire) == serial
+        && CACHED_FLAGS_PID.load(Ordering::Relaxed) == cur_pid
+    {
+        return CACHED_FLAGS.load(Ordering::Relaxed);
+    }
+    let flags = compute_policy_flags();
+    CACHED_FLAGS.store(flags, Ordering::Relaxed);
+    CACHED_FLAGS_PID.store(cur_pid, Ordering::Relaxed);
+    CACHED_FLAGS_SERIAL.store(serial, Ordering::Release);
+    flags
+}
+
+/// Independent ROM/boot/adb/marker stealth gate (AreaSerial-cached).
+#[inline]
+fn stealth_enabled() -> bool {
+    (cached_policy_flags() & FLAG_STEALTH) != 0
+}
+
+/// Independent built-in PIF profile spoofing gate for Play Integrity collectors (AreaSerial-cached).
+#[inline]
+fn pif_profile_enabled() -> bool {
+    (cached_policy_flags() & FLAG_PIF) != 0
 }
 
 /// Returns the immutable mapped RO pointer to `ro.yasvara.boot.digest` iff it is a valid
-/// canonical 64/128 lowercase non-zero hex digest. Never caches a missing value.
+/// canonical 64/128 lowercase non-zero hex digest. Cached per `(pid, AreaSerial)`.
 fn canonical_boot_digest_ptr() -> *const c_char {
+    let serial = unsafe { yasvara_prop_area_serial() };
+    let cur_pid = if serial != 0 { unsafe { yasvara_bionic_getpid() } } else { -1 };
+    if serial != 0
+        && CACHED_DIGEST_SERIAL.load(Ordering::Acquire) == serial
+        && CACHED_DIGEST_PID.load(Ordering::Relaxed) == cur_pid
+    {
+        return CACHED_DIGEST_PTR.load(Ordering::Relaxed);
+    }
     // SAFETY: NUL-terminated static property name.
     let ptr = unsafe { yasvara_prop_raw_get_ro(K_BOOT_DIGEST_PROP.as_ptr() as *const c_char) };
-    let Some(bytes) = (unsafe { cstr_bytes(ptr) }) else {
-        return ptr::null();
+    let res = match unsafe { cstr_bytes(ptr) } {
+        Some(bytes) if is_canonical_hex(bytes) => ptr,
+        _ => ptr::null(),
     };
-    if is_canonical_hex(bytes) {
-        ptr
-    } else {
-        ptr::null()
+    if serial != 0 {
+        CACHED_DIGEST_PTR.store(res as *mut c_char, Ordering::Relaxed);
+        CACHED_DIGEST_PID.store(cur_pid, Ordering::Relaxed);
+        CACHED_DIGEST_SERIAL.store(serial, Ordering::Release);
     }
+    res
 }
 
 unsafe fn emit_dynamic(
@@ -365,7 +421,7 @@ unsafe fn rkp_manufacturer_override(
     if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) != 0 {
         return ptr::null();
     }
-    if !trickystore_enabled() || !is_product_manufacturer_prop(name) {
+    if (cached_policy_flags() & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
         return ptr::null();
     }
     let mut raw = [0u8; PROP_VALUE_MAX];

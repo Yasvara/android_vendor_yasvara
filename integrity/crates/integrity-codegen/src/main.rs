@@ -173,6 +173,7 @@ bool yasvara_cmdline_is_rkp_mfg_exempt_ffi(const char* name);
 // Platform callbacks implemented by Bionic's thin C++ shim (`system_property_api.cpp` / `yasvara_prop_hide.cpp`).
 int yasvara_prop_raw_get(const char* name, char* value);
 const char* yasvara_prop_raw_get_ro(const char* name);
+uint32_t yasvara_prop_area_serial(void);
 int yasvara_bionic_getpid(void);
 uint32_t yasvara_bionic_getuid(void);
 bool yasvara_bionic_read_cmdline(uint8_t* out, size_t out_size);

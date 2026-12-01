@@ -228,14 +228,30 @@ fn try_dispatch_oneshot() -> Option<i32> {
                     if keywatch::run_keywatch().is_ok() { 0 } else { 1 }
                 }
                 "post-fs-data" => {
-                    if modules::stage_post_fs_data(&data_dir, meta_dir.as_deref(), unpriv).is_ok() { 0 } else { 1 }
+                    let ok = modules::stage_post_fs_data(&data_dir, meta_dir.as_deref(), unpriv).is_ok();
+                    if !unpriv {
+                        resetprop::sync_shadow_prop_areas(&data_dir);
+                    }
+                    if ok { 0 } else { 1 }
                 }
                 "services" => {
                     modules::stage_services(&data_dir, unpriv);
+                    if !unpriv {
+                        resetprop::sync_shadow_prop_areas(&data_dir);
+                    }
                     0
                 }
                 "boot-completed" => {
                     modules::stage_boot_completed(&data_dir, meta_dir.as_deref(), unpriv);
+                    if !unpriv {
+                        resetprop::sync_shadow_prop_areas(&data_dir);
+                    }
+                    0
+                }
+                "sync-props" => {
+                    if !unpriv {
+                        resetprop::sync_shadow_prop_areas(&data_dir);
+                    }
                     0
                 }
                 _ => {

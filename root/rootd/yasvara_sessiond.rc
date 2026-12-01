@@ -19,6 +19,7 @@ on post-fs-data
     mkdir /data/misc/yasvara_root/modules_update 0700 root root
     mkdir /data/misc/yasvara_root/adb_compat 0700 root root
     mkdir /data/misc/yasvara_root/config 0700 root root
+    mkdir /data/misc/yasvara_root/props 0700 root root
     restorecon_recursive /data/misc/yasvara_root
     # Synchronous post-fs-data stage: Bootguard -> module updates -> sepolicy.rule ->
     # post-fs-data.d -> Hybrid OverlayFS/Magic Mount -> mounts.set + zygisk.set.
@@ -32,6 +33,24 @@ on property:vold.decrypt=trigger_restart_framework
 
 on property:sys.boot_completed=1
     exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage boot-completed
+
+on property:persist.sys.yasvara.stealth=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
+
+on property:persist.sys.yasvara.trickystore=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
+
+on property:persist.sys.yasvara.rkp_manufacturer=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
+
+on property:persist.sys.usb.config=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
+
+on property:service.adb.root=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
+
+on property:init.svc.adbd=*
+    exec_background u:r:yasvara_rootd:s0 root system -- /system/xbin/yasvara_rootd --stage sync-props
 
 service yasvara_sessiond /system/xbin/yasvara_rootd
     user root

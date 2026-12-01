@@ -2,8 +2,10 @@ on init
     export TERMINFO /system_ext/etc/terminfo
     chown root root /sys/kernel/yasvara_hide/akar
     chown system system /sys/kernel/yasvara_hide/kait
+    chown root root /sys/kernel/yasvara_hide/props
     chmod 0600 /sys/kernel/yasvara_hide/akar
     chmod 0600 /sys/kernel/yasvara_hide/kait
+    chmod 0600 /sys/kernel/yasvara_hide/props
 
 service yasvara-bugreport /system/bin/dumpstate -d -p -z
     socket dumpstate stream 0660 shell log
