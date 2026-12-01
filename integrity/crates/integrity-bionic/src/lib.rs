@@ -92,6 +92,7 @@ static CACHED_ROLE: AtomicI32 = AtomicI32::new(ROLE_NONE);
 const FLAG_STEALTH: u32 = 1 << 0;
 const FLAG_PIF: u32 = 1 << 1;
 const FLAG_HAS_RKP_MFG: u32 = 1 << 2;
+const FLAG_PIF_EVALUATED: u32 = 1 << 3;
 
 static CACHED_FLAGS_PID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_FLAGS_SERIAL: AtomicU32 = AtomicU32::new(0);
@@ -303,7 +304,7 @@ fn slice_until_nul(buf: &[u8]) -> &[u8] {
     &buf[..n]
 }
 
-fn compute_policy_flags() -> u32 {
+fn compute_policy_flags(include_pif: bool) -> u32 {
     let mut buf = [0u8; PROP_VALUE_MAX];
     let stealth = if let Some(v) = raw_get_prop(K_STEALTH_PROP, &mut buf) {
         v[0] != b'0'
@@ -311,11 +312,6 @@ fn compute_policy_flags() -> u32 {
         v[0] != b'0'
     } else {
         true
-    };
-    let pif = if let Some(v) = raw_get_prop(K_PIF_ENABLED_PROP, &mut buf) {
-        v[0] != b'0'
-    } else {
-        stealth
     };
     let tricky = match raw_get_prop(K_TRICKY_PROP, &mut buf) {
         Some(v) => v[0] != b'0',
@@ -327,8 +323,18 @@ fn compute_policy_flags() -> u32 {
     if stealth {
         bits |= FLAG_STEALTH;
     }
-    if pif {
-        bits |= FLAG_PIF;
+    if include_pif {
+        // Only collectors (GMS/Play Store) hold SELinux read access on yasvara_pif_prop;
+        // skipping this read for ordinary apps avoids spurious avc denials in logcat.
+        let pif = if let Some(v) = raw_get_prop(K_PIF_ENABLED_PROP, &mut buf) {
+            v[0] != b'0'
+        } else {
+            stealth
+        };
+        bits |= FLAG_PIF_EVALUATED;
+        if pif {
+            bits |= FLAG_PIF;
+        }
     }
     if has_rkp_mfg {
         bits |= FLAG_HAS_RKP_MFG;
@@ -337,20 +343,23 @@ fn compute_policy_flags() -> u32 {
 }
 
 #[inline]
-fn cached_policy_flags() -> u32 {
+fn cached_policy_flags(need_pif: bool) -> u32 {
     // SAFETY: External libc/host trampoline returning atomic global property serial.
     let serial = unsafe { yasvara_prop_area_serial() };
     if serial == 0 {
-        return compute_policy_flags();
+        return compute_policy_flags(need_pif);
     }
     // SAFETY: External libc/host syscall trampoline.
     let cur_pid = unsafe { yasvara_bionic_getpid() };
     if CACHED_FLAGS_SERIAL.load(Ordering::Acquire) == serial
         && CACHED_FLAGS_PID.load(Ordering::Relaxed) == cur_pid
     {
-        return CACHED_FLAGS.load(Ordering::Relaxed);
+        let cached = CACHED_FLAGS.load(Ordering::Relaxed);
+        if !need_pif || (cached & FLAG_PIF_EVALUATED) != 0 {
+            return cached;
+        }
     }
-    let flags = compute_policy_flags();
+    let flags = compute_policy_flags(need_pif);
     CACHED_FLAGS.store(flags, Ordering::Relaxed);
     CACHED_FLAGS_PID.store(cur_pid, Ordering::Relaxed);
     CACHED_FLAGS_SERIAL.store(serial, Ordering::Release);
@@ -360,13 +369,13 @@ fn cached_policy_flags() -> u32 {
 /// Independent ROM/boot/adb/marker stealth gate (AreaSerial-cached).
 #[inline]
 fn stealth_enabled() -> bool {
-    (cached_policy_flags() & FLAG_STEALTH) != 0
+    (cached_policy_flags(false) & FLAG_STEALTH) != 0
 }
 
 /// Independent built-in PIF profile spoofing gate for Play Integrity collectors (AreaSerial-cached).
 #[inline]
 fn pif_profile_enabled() -> bool {
-    (cached_policy_flags() & FLAG_PIF) != 0
+    (cached_policy_flags(true) & FLAG_PIF) != 0
 }
 
 /// Returns the immutable mapped RO pointer to `ro.yasvara.boot.digest` iff it is a valid
@@ -421,7 +430,7 @@ unsafe fn rkp_manufacturer_override(
     if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) != 0 {
         return ptr::null();
     }
-    if (cached_policy_flags() & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
+    if (cached_policy_flags(false) & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
         return ptr::null();
     }
     let mut raw = [0u8; PROP_VALUE_MAX];
