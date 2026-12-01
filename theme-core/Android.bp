@@ -1,0 +1,121 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Yasvara Theme Core — 2-crate zero-dependency Rust SSOT:
+//   1. `yasvara_kaca` (#![no_std], linked into librenderengine via ThinLTO)
+//   2. `yasvara_theme_core` (std-only schema, QS grid/spring solver, SFNT/ZIP/charger/bootanim
+//      single-pass validators, and JNI bridge for Laras & system_server)
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "yasvara_theme_opt_defaults",
+    edition: "2021",
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+// ── Crate 1: yasvara_kaca (#![no_std], optical & Dual-Kawase R8 solver) ──────
+
+// Linked directly into `librenderengine` (crate itself is `#![no_std]` — zero `std` calls;
+// omits custom `#[panic_handler]` so Soong merges cleanly into `surfaceflinger`'s
+// `generated_rust_staticlib` alongside Skia's `libskia_rust_ffi`).
+rust_ffi_static {
+    name: "libyasvara_kaca_rs",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_kaca",
+    srcs: ["kaca/src/lib.rs"],
+    export_include_dirs: ["kaca/include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+// `rlib` form for host tests, benchmarks, and `yasvara_theme_core`.
+rust_library {
+    name: "libyasvara_kaca_rlib",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_kaca",
+    srcs: ["kaca/src/lib.rs"],
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "yasvara_kaca_test",
+    crate_name: "yasvara_kaca",
+    srcs: ["kaca/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+// Compile-time & link-time ABI verification against `yasvara_kaca_ffi.h`.
+cc_binary {
+    name: "yasvara_kaca_abi_check",
+    srcs: ["kaca/tests/abi_check.cpp"],
+    static_libs: ["libyasvara_kaca_rs"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+// ── Crate 2: yasvara_theme_core (std-only SSOT & asset validators) ───────────
+
+rust_defaults {
+    name: "yasvara_theme_core_defaults",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_theme_core",
+    srcs: ["core/src/lib.rs"],
+    rustlibs: ["libyasvara_kaca_rlib"],
+}
+
+rust_library {
+    name: "libyasvara_theme_core",
+    defaults: ["yasvara_theme_core_defaults"],
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "yasvara_theme_core_test",
+    crate_name: "yasvara_theme_core",
+    srcs: ["core/src/lib.rs"],
+    edition: "2021",
+    rustlibs: ["libyasvara_kaca_rlib"],
+    test_suites: ["general-tests"],
+}
+
+// Speed gate; runs on host and on `onyx`.
+rust_binary {
+    name: "yasvara_theme_core_bench",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_theme_core_bench",
+    srcs: ["core/src/bin/bench.rs"],
+    prefer_rlib: true,
+    rustlibs: [
+        "libyasvara_theme_core",
+        "libyasvara_kaca_rlib",
+    ],
+    host_supported: true,
+}
+
+// JNI bridge for Laras and system_server (off-main asset validation & schema compile).
+rust_ffi_shared {
+    name: "libyasvara_theme_jni",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_theme_jni",
+    srcs: ["core/jni/src/lib.rs"],
+    prefer_rlib: true,
+    rustlibs: [
+        "libyasvara_theme_core",
+        "libyasvara_kaca_rlib",
+        "libjni",
+    ],
+}

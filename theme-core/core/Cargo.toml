@@ -1,0 +1,15 @@
+[package]
+name = "yasvara_theme_core"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "yasvara_theme_core_bench"
+path = "src/bin/bench.rs"
+
+[dependencies]
+yasvara_kaca = { path = "../kaca" }

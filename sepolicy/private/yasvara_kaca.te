@@ -1,0 +1,15 @@
+# Yasvara Kaca Engine live optical blur properties (`persist.yasvara.kaca.*`, `ro.yasvara.kaca.*`).
+system_internal_prop(yasvara_kaca_prop)
+
+# SystemUI (`platform_app` / `system_app`), Laras (`platform_app`), and `system_server` write;
+# SurfaceFlinger reads lock-free via `__system_property_area_serial()`.
+set_prop(system_server, yasvara_kaca_prop)
+set_prop(platform_app, yasvara_kaca_prop)
+set_prop(system_app, yasvara_kaca_prop)
+set_prop(shell, yasvara_kaca_prop)
+
+get_prop(surfaceflinger, yasvara_kaca_prop)
+get_prop(system_server, yasvara_kaca_prop)
+get_prop(platform_app, yasvara_kaca_prop)
+get_prop(system_app, yasvara_kaca_prop)
+get_prop(shell, yasvara_kaca_prop)

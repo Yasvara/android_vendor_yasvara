@@ -6,3 +6,5 @@ init.svc.yasvara_sessiond        u:object_r:init_svc_debug_prop:s0 exact string
 sys.yasvara.hentak.scan          u:object_r:hentak_scan_prop:s0 exact string
 persist.sys.pasang.              u:object_r:system_prop:s0 prefix string
 sys.yasvara.akar.gen             u:object_r:yasvara_akar_gen_prop:s0 exact string
+persist.yasvara.kaca.            u:object_r:yasvara_kaca_prop:s0 prefix string
+ro.yasvara.kaca.                 u:object_r:yasvara_kaca_prop:s0 prefix string
