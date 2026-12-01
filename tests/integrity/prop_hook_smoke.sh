@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 #
 # On-device check of the libc.so property hooks, and of the static Akar client, as an app sees
 # them. Run after every bionic change, before trusting an integrity verdict. Needs adb root and

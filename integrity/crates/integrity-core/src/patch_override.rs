@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Per-app and global (`"*"`) security patch override JSON resolver (`{pkg|"*": "YYYY-MM-DD"}`).
 //! Shared between `YasvaraAttestationService` (control plane) and `keystore2` (native Rust

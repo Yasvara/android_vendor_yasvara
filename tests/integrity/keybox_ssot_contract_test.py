@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Static contract: Rust SSOT, Java publisher, init, SELinux, Laras and keystore2 agree on one
 keybox location and never leak private keys into Settings.Secure."""
 

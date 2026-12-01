@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Single Source of Truth (SSOT) for Yasvara integrity, attestation, boot-digest,
 //! PIF normalization, CBOR RKP provisioning parsing, strict DER/AAID codecs, and

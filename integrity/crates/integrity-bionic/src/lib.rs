@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `#![no_std]` zero-alloc, zero-TLS, lock-free Rust implementation of Bionic's Yasvara
 //! property-hiding & spoofing hooks (`libc.so` only).

@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Atomic binary snapshot (`YVPI`) of normalized Yasvara integrity policy shared between
 //! `YasvaraAttestationService` (writer via JNI -> `/data/misc/yasvara_attest/policy.bin`)

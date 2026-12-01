@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Unified attestation cryptography, keybox store/parser, file cache, and X.509 leaf /
 //! `PURPOSE_ATTEST_KEY` re-signer shared directly by `keystore2` and `libyasvara_integrity_jni`.

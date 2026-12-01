@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Zero-allocation `#![no_std]` CBOR parser for the RKP ProvisioningInfo certificate
 //! extension (OID `1.3.6.1.4.1.11129.2.1.30`), extracting top-level map key `3` (manufacturer).

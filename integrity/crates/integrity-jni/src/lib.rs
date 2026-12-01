@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Thin, panic-safe JNI bridge for `com.android.server.yasvara.YasvaraIntegrityNative`
 //! loaded once inside `system_server`. Zero background threads, zero duplicate logic —

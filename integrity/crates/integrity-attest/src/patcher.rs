@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! X.509 attestation leaf re-signer, `PURPOSE_ATTEST_KEY` software issuer generator, and
 //! hardware boot-hash extractor. Zero external ASN.1 crate dependencies.

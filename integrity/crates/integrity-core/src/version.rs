@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Checked OS version, security patch level (`YYYYMM` / `YYYYMMDD`), Trunk Stable / Canary
 //! Build ID inference, and codename healing — shared across Keystore2, system_server, and Laras.

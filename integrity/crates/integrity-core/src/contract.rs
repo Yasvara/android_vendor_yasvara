@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Canonical constants, property names, target/exempt sets, boot story, and OIDs shared
 //! across `keystore2`, `libc.so`, `system_server`, `framework.jar`, `Laras`, and `rkpdapp`.

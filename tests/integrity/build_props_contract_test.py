@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build-time contract for the verified-boot-state and release-keys build props.
 
 Reads source and, when present, the built system/build.prop. It is not a device test: it

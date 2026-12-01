@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Zero-dependency RFC 5280 X.509 v3 DER parser, metadata extractor, and TBS mutator (`alloc`).
 //!

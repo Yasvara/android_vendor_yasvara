@@ -1,11 +1,18 @@
 //
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 
 package {
-    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_applicable_licenses: ["vendor_yasvara_integrity_license"],
     default_visibility: ["//visibility:public"],
+}
+
+license {
+    name: "vendor_yasvara_integrity_license",
+    visibility: [":__subpackages__"],
+    license_kinds: ["SPDX-license-identifier-GPL-3.0-or-later"],
+    license_text: ["LICENSE"],
 }
 
 // =========================================================================

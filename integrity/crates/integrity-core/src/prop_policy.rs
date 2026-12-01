@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Pure `#![no_std]`, zero-allocation property classification and override policy engine.
 //! Shared directly by `integrity-bionic` (linked into `libc.so`), `integrity-codegen`,

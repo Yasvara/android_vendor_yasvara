@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Canonical SHA-256 (64 hex / 32 B) or SHA-512 (128 hex / 64 B) verified-boot digest codec.
 //! Strictly rejects all-zero digests across every layer (Rust, Bionic, Java, RKP).

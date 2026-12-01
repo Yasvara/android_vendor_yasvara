@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Compile/run the production Java boot-digest shim against Rust-generated YasvaraIntegrityContract,
 then verify the Full Rust SSOT wire contract across Rust, Bionic, Java, and SELinux."""
 import pathlib

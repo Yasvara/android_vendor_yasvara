@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Zero-dependency PIF JSON/prop normalizer, fingerprint field expander, Canary release healer,
 //! and UTF-8 91-byte staging validator (fixes Audit F2).

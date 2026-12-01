@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 // On-device kernel procfs/statfs hiding & normalization verifier. Runs under both an app UID
 // (e.g. u0_a*) and a system daemon UID (e.g. 1000) via yasvara_app_exec, exercising both libc
 // wrappers and raw svc #0 syscall() paths. Never in a product image.

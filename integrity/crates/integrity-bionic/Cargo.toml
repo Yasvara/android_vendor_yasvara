@@ -1,11 +1,12 @@
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 [package]
 name = "yasvara-integrity-bionic"
 version = "0.1.0"
 edition = "2021"
 publish = false
+license = "GPL-3.0-or-later"
 
 [lib]
 name = "yasvara_integrity_bionic"

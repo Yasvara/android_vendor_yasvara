@@ -1,5 +1,5 @@
 // SPDX-FileCopyrightText: The Yasvara Project
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Stat-fingerprinted cache for `/data/misc/yasvara_attest/policy.bin` consumed by `keystore2`.
 //! Fast path: 1 `lstat` syscall per attestation, zero JSON parsing, zero multi-property reads.
