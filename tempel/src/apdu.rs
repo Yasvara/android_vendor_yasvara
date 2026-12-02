@@ -177,6 +177,39 @@ pub fn process_script_into(rules: &[ApduRule], apdu: &[u8], out: &mut [u8; 260])
     write_sw(out, SW_FILE_NOT_FOUND)
 }
 
+/// Formats scripted APDU rules as canonical `REQHEX -> RSPHEX` lines.
+pub fn format_apdu_rules(rules: &[ApduRule]) -> String {
+    let mut out = String::new();
+    for (i, r) in rules.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        out.push_str(&crate::hex_encode(&r.match_prefix));
+        out.push_str(" -> ");
+        out.push_str(&crate::hex_encode(&r.response));
+    }
+    out
+}
+
+/// Extracts valid ISO 7816-4 SELECT-by-AID targets (`00 A4 04 00 <Lc> <AID 5..=16B>`)
+/// from a slice of APDU rules as uppercase hex strings for dynamic HCE AID registration.
+pub fn extract_select_aids(rules: &[ApduRule]) -> Vec<String> {
+    let mut aids = Vec::new();
+    for r in rules {
+        let p = &r.match_prefix;
+        if p.len() >= 10 && p[0] == 0x00 && p[1] == 0xA4 && p[2] == 0x04 && p[3] == 0x00 {
+            let lc = p[4] as usize;
+            if (5..=16).contains(&lc) && p.len() >= 5 + lc {
+                let hex = crate::hex_encode(&p[5..5 + lc]);
+                if !aids.contains(&hex) {
+                    aids.push(hex);
+                }
+            }
+        }
+    }
+    aids
+}
+
 #[inline]
 fn write_sw(out: &mut [u8; 260], sw: [u8; 2]) -> usize {
     out[0] = sw[0];
@@ -353,6 +386,9 @@ mod tests {
         assert_eq!(&out[..n], &[0xCA, 0xFE, 0x90, 0x00]);
         let n = process_script_into(&rules, &[0x80, 0xCA, 0x00, 0x00], &mut out);
         assert_eq!(&out[..n], &SW_FILE_NOT_FOUND);
+
+        assert_eq!(extract_select_aids(&rules), vec!["F001020304".to_string()]);
+        assert!(format_apdu_rules(&rules).contains("00A4040005F001020304 -> CAFE9000"));
     }
 
     #[test]

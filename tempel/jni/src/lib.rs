@@ -8,7 +8,10 @@ use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::sys::{jboolean, jbyteArray, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use tempel::apdu::{encode_ndef_text, encode_ndef_uri, encode_ndef_vcard, encode_ndef_wifi, ApduRule};
+use tempel::apdu::{
+    encode_ndef_text, encode_ndef_uri, encode_ndef_vcard, encode_ndef_wifi, extract_select_aids,
+    format_apdu_rules, ApduRule, NDEF_APP_AID,
+};
 use tempel::nci::{
     encode_mfc_verify_info, encode_mfc_verify_keys_into, ListenBConfig, ListenFConfig,
     MFC_VERIFY_MAX_PAYLOAD,
@@ -201,8 +204,15 @@ pub extern "system" fn Java_com_android_server_yasvara_tempel_TempelNative_nativ
     if pmm_v.len() >= 8 {
         pmm_arr.copy_from_slice(&pmm_v[..8]);
     }
+    let existing_id = id.max(0) as u32;
+    let mut v = vault();
+    let existing_rules = if existing_id != 0 {
+        v.get(existing_id).map(|old| old.apdu_rules.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let p = Profile {
-        id: id.max(0) as u32,
+        id: existing_id,
         kind: k,
         name: jstr(&mut env, &name),
         color_argb: color_argb as u32,
@@ -220,9 +230,42 @@ pub extern "system" fn Java_com_android_server_yasvara_tempel_TempelNative_nativ
         system_code: sc_arr,
         pmm: pmm_arr,
         payload: jbytes(&env, &payload),
-        apdu_rules: Vec::new(),
+        apdu_rules: existing_rules,
     };
-    vault().upsert(p) as jint
+    v.upsert(p) as jint
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_android_server_yasvara_tempel_TempelNative_nativeGetApduRules<'l>(
+    env: JNIEnv<'l>,
+    _: JClass<'l>,
+    profile_id: jint,
+) -> jstring {
+    let v = vault();
+    let text = v
+        .get(profile_id.max(0) as u32)
+        .map(|p| format_apdu_rules(&p.apdu_rules))
+        .unwrap_or_default();
+    to_jstr(&env, &text)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_android_server_yasvara_tempel_TempelNative_nativeGetDynamicAids<'l>(
+    mut env: JNIEnv<'l>,
+    _: JClass<'l>,
+) -> jobjectArray {
+    let mut aids = vec![hex_encode(&NDEF_APP_AID)];
+    {
+        let v = vault();
+        for p in &v.profiles {
+            for aid in extract_select_aids(&p.apdu_rules) {
+                if !aids.contains(&aid) {
+                    aids.push(aid);
+                }
+            }
+        }
+    }
+    to_string_array(&mut env, &aids)
 }
 
 #[no_mangle]

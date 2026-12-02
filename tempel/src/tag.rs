@@ -1024,7 +1024,8 @@ pub const APDU_BRIZZI_SELECT: &[u8] = &[
     0x90, 0x5A, 0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x00,
 ];
 pub const APDU_BRIZZI_CARD_INFO: &[u8] = &[0x90, 0xBD, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00];
-pub const APDU_BRIZZI_BALANCE: &[u8] = &[0x90, 0x6C, 0x00, 0x00, 0x01, 0x03, 0x00];
+pub const APDU_BRIZZI_BALANCE_FILE01: &[u8] = &[0x90, 0xBD, 0x00, 0x00, 0x07, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00];
+pub const APDU_BRIZZI_BALANCE_VALUE03: &[u8] = &[0x90, 0x6C, 0x00, 0x00, 0x01, 0x03, 0x00];
 
 fn is_sw_ok(resp: &[u8]) -> bool {
     resp.len() >= 2
@@ -1072,11 +1073,15 @@ pub fn decode_emoney(
             Some(EMoneyInfo { issuer, card_number, balance_idr: balance })
         }
         EMoneyIssuer::BcaFlazz => {
-            if bal_data.len() < 4 {
+            if bal_data.len() < 3 {
                 return None;
             }
-            // BCA Flazz balance: 3-byte or 4-byte big-endian IDR
-            let balance = u32::from_be_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]) as u64;
+            // BCA Flazz balance: 4-byte BE (Gen1/Gen2) or 3-byte BE
+            let balance = if bal_data.len() >= 4 {
+                u32::from_be_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]) as u64
+            } else {
+                ((bal_data[0] as u64) << 16) | ((bal_data[1] as u64) << 8) | (bal_data[2] as u64)
+            };
             let card_number = if is_sw_ok(info_resp) && info_resp.len() >= 10 {
                 bcd_digits(&info_resp[0..8])
             } else {
@@ -1085,14 +1090,16 @@ pub fn decode_emoney(
             Some(EMoneyInfo { issuer, card_number, balance_idr: balance })
         }
         EMoneyIssuer::BniTapCash => {
-            // BNI TapCash: 3-byte signed/unsigned big-endian balance in bytes 2..5 (or 0..4)
-            if bal_data.len() < 4 {
+            // BNI TapCash: 3-byte BE balance in bytes 2..5 (6+ byte response) or 4-byte BE
+            if bal_data.len() < 3 {
                 return None;
             }
             let balance = if bal_data.len() >= 6 {
                 ((bal_data[2] as u64) << 16) | ((bal_data[3] as u64) << 8) | (bal_data[4] as u64)
-            } else {
+            } else if bal_data.len() >= 4 {
                 u32::from_be_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]) as u64
+            } else {
+                ((bal_data[0] as u64) << 16) | ((bal_data[1] as u64) << 8) | (bal_data[2] as u64)
             };
             let card_number = if is_sw_ok(info_resp) && info_resp.len() >= 10 {
                 bcd_digits(&info_resp[0..8])
@@ -1102,11 +1109,22 @@ pub fn decode_emoney(
             Some(EMoneyInfo { issuer, card_number, balance_idr: balance })
         }
         EMoneyIssuer::BriBrizzi => {
-            // DESFire GetValue (0x6C): 4-byte little-endian signed value
+            // BRI Brizzi (DESFire EV1): File 0x01 ReadData returns 4-byte BIG-ENDIAN IDR balance;
+            // if caller passes a 5-byte marker `[0x01, b0, b1, b2, b3]` (or raw 4B LE from GetValue
+            // when BE exceeds realistic e-Money cap 20_000_000 IDR), decode safely without overflow.
             if bal_data.len() < 4 {
                 return None;
             }
-            let balance = i32::from_le_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]).max(0) as u64;
+            let be = u32::from_be_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]) as u64;
+            let le = u32::from_le_bytes([bal_data[0], bal_data[1], bal_data[2], bal_data[3]]) as u64;
+            // Indonesian Bank Indonesia e-Money statutory max balance is Rp 20,000,000.
+            let balance = if be <= 20_000_000 {
+                be
+            } else if le <= 20_000_000 {
+                le
+            } else {
+                be
+            };
             let card_number = if is_sw_ok(info_resp) && info_resp.len() >= 13 {
                 bcd_digits(&info_resp[3..11])
             } else {
@@ -1208,9 +1226,16 @@ mod tests {
         assert_eq!(decoded.balance_idr, 150_000);
         assert_eq!(decoded.card_number, "6032981012345678");
 
-        // BRI Brizzi DESFire status 91 00, 75,000 IDR LE = F8 24 01 00
-        let brizzi_bal = [0xF8, 0x24, 0x01, 0x00, 0x91, 0x00];
-        let bd = decode_emoney(EMoneyIssuer::BriBrizzi, &[], &brizzi_bal).unwrap();
-        assert_eq!(bd.balance_idr, 75_000);
+        // BRI Brizzi File 0x01 ReadData (BE 75,000 IDR = 00 01 24 F8) + 16-digit card number at bytes 3..11
+        let brizzi_info = [0x01, 0x02, 0x03, 0x60, 0x35, 0x01, 0x23, 0x45, 0x67, 0x89, 0x01, 0x00, 0x00, 0x91, 0x00];
+        let brizzi_be = [0x00, 0x01, 0x24, 0xF8, 0x91, 0x00];
+        let bd_be = decode_emoney(EMoneyIssuer::BriBrizzi, &brizzi_info, &brizzi_be).unwrap();
+        assert_eq!(bd_be.balance_idr, 75_000);
+        assert_eq!(bd_be.card_number, "6035012345678901");
+
+        // BRI Brizzi GetValue fallback (LE 75,000 IDR = F8 24 01 00)
+        let brizzi_le = [0xF8, 0x24, 0x01, 0x00, 0x91, 0x00];
+        let bd_le = decode_emoney(EMoneyIssuer::BriBrizzi, &[], &brizzi_le).unwrap();
+        assert_eq!(bd_le.balance_idr, 75_000);
     }
 }
