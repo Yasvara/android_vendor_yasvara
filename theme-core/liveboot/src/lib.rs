@@ -187,12 +187,17 @@ pub fn classify_line(line: &[u8], is_kernel: bool) -> LogTone {
         };
     }
 
-    // Logcat brief/threadtime tag detection (`E/`, `W/`, `F/`, `D/`, `V/`)
+    // Logcat brief/threadtime tag detection (`E/`, `W/`, `F/`, `D/`, `V/`, `I/`)
+    let is_boot_milestone = contains_ascii_ci(line, b"boot_completed")
+        || contains_ascii_ci(line, b"systemserver")
+        || contains_ascii_ci(line, b"zygote")
+        || contains_ascii_ci(line, b"surfaceflinger");
     if line.len() >= 2 && line[1] == b'/' {
         return match line[0] {
             b'E' | b'F' => LogTone::Error,
             b'W' => LogTone::Warn,
             b'D' | b'V' => LogTone::Debug,
+            _ if is_boot_milestone => LogTone::InitOk,
             _ => LogTone::Info,
         };
     }
@@ -200,7 +205,7 @@ pub fn classify_line(line: &[u8], is_kernel: bool) -> LogTone {
         LogTone::Error
     } else if contains_ascii_ci(line, b"warn") {
         LogTone::Warn
-    } else if contains_ascii_ci(line, b"boot_completed") || contains_ascii_ci(line, b"systemserver") {
+    } else if is_boot_milestone {
         LogTone::InitOk
     } else {
         LogTone::Info
