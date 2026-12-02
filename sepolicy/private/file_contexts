@@ -47,3 +47,4 @@
 /(system_ext|system/system_ext)/bin/pasangd       u:object_r:pasangd_exec:s0
 /metadata/pasang(/.*)?                            u:object_r:pasang_metadata_file:s0
 /metadata/yasvara(/.*)?                           u:object_r:pasang_metadata_file:s0
+/metadata/yasvara_boot(/.*)?                      u:object_r:yasvara_boot_metadata_file:s0

@@ -1,0 +1,29 @@
+# Yasvara offline charging theme: ring_watt
+animation: 7 1 charger/ring_watt/battery_scale
+
+percent_display: c c 220 255 240 255 charger/percent_font
+
+fail: charger/battery_fail
+
+frame: 450 0 4
+frame: 450 0 9
+frame: 450 5 14
+frame: 450 10 19
+frame: 450 15 24
+frame: 450 20 29
+frame: 450 25 34
+frame: 450 30 39
+frame: 450 35 44
+frame: 450 40 49
+frame: 450 45 54
+frame: 450 50 59
+frame: 450 55 64
+frame: 450 60 69
+frame: 450 65 74
+frame: 450 70 79
+frame: 450 75 84
+frame: 450 80 89
+frame: 450 85 94
+frame: 450 90 99
+frame: 450 95 99
+frame: 900 100 100

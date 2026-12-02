@@ -1,0 +1,2 @@
+# Persistent unencrypted offline charger theme selector under `/metadata/yasvara_charger`.
+type vendor_yasvara_charger_file, file_type;

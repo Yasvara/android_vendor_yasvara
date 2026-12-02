@@ -5,3 +5,7 @@ recovery_only(`
 ')
 
 dontaudit init debugfs_tracing_debug:dir mounton;
+
+# Yasvara Offline Charger Theme bridge (`/metadata/yasvara_charger/theme`).
+allow init vendor_yasvara_charger_file:dir create_dir_perms;
+allow init vendor_yasvara_charger_file:file create_file_perms;

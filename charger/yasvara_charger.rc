@@ -1,0 +1,20 @@
+# Yasvara Offline Charging Theme bridge:
+# Mirrors `persist.yasvara.charger.theme` onto `/metadata/yasvara_charger/theme`
+# because `/metadata` is mounted during `first_stage_mount` and readable by
+# `vendor.charger` (`healthd_mode_charger`) before `/data` is unlocked.
+
+on post-fs
+    mkdir /metadata/yasvara_charger 0755 root system
+    mkdir /metadata/yasvara_boot 0755 root graphics
+
+on property:persist.yasvara.charger.theme=*
+    mkdir /metadata/yasvara_charger 0755 root system
+    write /metadata/yasvara_charger/theme ${persist.yasvara.charger.theme}
+    chmod 0644 /metadata/yasvara_charger/theme
+
+# Yasvara LiveBoot second-0 bridge: mirrors `persist.yasvara.liveboot` into `/metadata`
+# (mounted in first_stage_mount) so `bootanim` reads it on frame 0 before `post-fs-data`.
+on property:persist.yasvara.liveboot=*
+    mkdir /metadata/yasvara_boot 0755 root graphics
+    write /metadata/yasvara_boot/liveboot ${persist.yasvara.liveboot}
+    chmod 0644 /metadata/yasvara_boot/liveboot

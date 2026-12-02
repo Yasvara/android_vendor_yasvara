@@ -248,6 +248,285 @@ impl BlurSettings {
     }
 }
 
+// ── v3 Schema Extensions (Status Bar Pro, Transitions, Audio, UDFPS, LiveBoot) ──
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusIconSetId {
+    Aosp = 0,
+    HyperOs4 = 1,
+    ColorOs16 = 2,
+    Ios = 3,
+    Rounded = 4,
+    Minimal = 5,
+    Outline = 6,
+}
+
+impl StatusIconSetId {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "yas-hyperos4" | "hyperos4" => Self::HyperOs4,
+            "yas-coloros16" | "coloros16" | "coloros" => Self::ColorOs16,
+            "yas-ios" | "ios" => Self::Ios,
+            "yas-rounded" | "rounded" => Self::Rounded,
+            "yas-minimal" | "minimal" => Self::Minimal,
+            "yas-outline" | "outline" => Self::Outline,
+            _ => Self::Aosp,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Aosp => "aosp",
+            Self::HyperOs4 => "yas-hyperos4",
+            Self::ColorOs16 => "yas-coloros16",
+            Self::Ios => "yas-ios",
+            Self::Rounded => "yas-rounded",
+            Self::Minimal => "yas-minimal",
+            Self::Outline => "yas-outline",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VolteBadgeStyle {
+    PillHd = 0,
+    VolteText = 1,
+    HdMinimal = 2,
+    Hidden = 3,
+}
+
+impl VolteBadgeStyle {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "volte" => Self::VolteText,
+            "hd_minimal" => Self::HdMinimal,
+            "hidden" | "off" => Self::Hidden,
+            _ => Self::PillHd,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::PillHd => "pill_hd",
+            Self::VolteText => "volte",
+            Self::HdMinimal => "hd_minimal",
+            Self::Hidden => "hidden",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkTrafficMode {
+    Off = 0,
+    Dynamic = 1,
+    Stacked = 2,
+}
+
+impl NetworkTrafficMode {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "dynamic" => Self::Dynamic,
+            "stacked" => Self::Stacked,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Dynamic => "dynamic",
+            Self::Stacked => "stacked",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusBarProConfig {
+    pub icon_set: StatusIconSetId,
+    pub sync_with_qs: bool,
+    pub volte_style: VolteBadgeStyle,
+    pub traffic_mode: NetworkTrafficMode,
+    pub traffic_auto_hide_kbps: u16,
+    pub show_charging_watt: bool,
+    pub brightness_slide: bool,
+    pub battery_bar_dp: u8,
+    pub cutout_ring: bool,
+    pub clock_seconds: bool,
+    pub clock_chip: bool,
+}
+
+impl Default for StatusBarProConfig {
+    fn default() -> Self {
+        Self {
+            icon_set: StatusIconSetId::Aosp,
+            sync_with_qs: true,
+            volte_style: VolteBadgeStyle::PillHd,
+            traffic_mode: NetworkTrafficMode::Off,
+            traffic_auto_hide_kbps: 1,
+            show_charging_watt: false,
+            brightness_slide: false,
+            battery_bar_dp: 0,
+            cutout_ring: false,
+            clock_seconds: false,
+            clock_chip: false,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenOffStyle {
+    Aosp = 0,
+    CrtHorizontal = 1,
+    CrtVertical = 2,
+    ScaleCenter = 3,
+    BlurFade = 4,
+}
+
+impl ScreenOffStyle {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "crt_h" | "crt" => Self::CrtHorizontal,
+            "crt_v" => Self::CrtVertical,
+            "scale" => Self::ScaleCenter,
+            "blur_fade" => Self::BlurFade,
+            _ => Self::Aosp,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Aosp => "aosp",
+            Self::CrtHorizontal => "crt_h",
+            Self::CrtVertical => "crt_v",
+            Self::ScaleCenter => "scale",
+            Self::BlurFade => "blur_fade",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenOnStyle {
+    Aosp = 0,
+    WakeBloomPower = 1,
+    WakeBloomUdfps = 2,
+    FadeZoom = 3,
+}
+
+impl ScreenOnStyle {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "bloom_power" => Self::WakeBloomPower,
+            "bloom_udfps" => Self::WakeBloomUdfps,
+            "fade_zoom" => Self::FadeZoom,
+            _ => Self::Aosp,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Aosp => "aosp",
+            Self::WakeBloomPower => "bloom_power",
+            Self::WakeBloomUdfps => "bloom_udfps",
+            Self::FadeZoom => "fade_zoom",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundPackPreset {
+    Aosp = 0,
+    HyperOs = 1,
+    ColorOs = 2,
+    Ios = 3,
+    Retro = 4,
+    Custom = 5,
+}
+
+impl SoundPackPreset {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "hyperos" | "hyperos4" => Self::HyperOs,
+            "coloros" | "coloros16" => Self::ColorOs,
+            "ios" => Self::Ios,
+            "retro" => Self::Retro,
+            "custom" => Self::Custom,
+            _ => Self::Aosp,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Aosp => "aosp",
+            Self::HyperOs => "hyperos",
+            Self::ColorOs => "coloros",
+            Self::Ios => "ios",
+            Self::Retro => "retro",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdfpsAnimStyle {
+    None = 0,
+    PulseRing = 1,
+    RippleGlass = 2,
+    CyberScan = 3,
+    AuraGlow = 4,
+}
+
+impl UdfpsAnimStyle {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "pulse_ring" => Self::PulseRing,
+            "ripple_glass" => Self::RippleGlass,
+            "cyber_scan" => Self::CyberScan,
+            "aura_glow" => Self::AuraGlow,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::PulseRing => "pulse_ring",
+            Self::RippleGlass => "ripple_glass",
+            Self::CyberScan => "cyber_scan",
+            Self::AuraGlow => "aura_glow",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveBootConfig {
+    pub enabled: bool,
+    pub show_dmesg: bool,
+    pub show_logcat: bool,
+    pub color_coded: bool,
+    pub font_scale_pct: u8,
+    pub max_lines: u16,
+}
+
+impl Default for LiveBootConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            show_dmesg: true,
+            show_logcat: true,
+            color_coded: true,
+            font_scale_pct: 100,
+            max_lines: 64,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,6 +562,70 @@ mod tests {
         }
         assert_eq!(VolumeDialogStyle::from_wire("unknown"), VolumeDialogStyle::Stock);
         assert_eq!(VolumeDialogConfig::default().style, VolumeDialogStyle::Stock);
+    }
+
+    #[test]
+    fn v3_wire_enums_roundtrip() {
+        for set in [
+            StatusIconSetId::Aosp,
+            StatusIconSetId::HyperOs4,
+            StatusIconSetId::ColorOs16,
+            StatusIconSetId::Ios,
+            StatusIconSetId::Rounded,
+            StatusIconSetId::Minimal,
+            StatusIconSetId::Outline,
+        ] {
+            assert_eq!(StatusIconSetId::from_wire(set.wire()), set);
+        }
+        for v in [
+            VolteBadgeStyle::PillHd,
+            VolteBadgeStyle::VolteText,
+            VolteBadgeStyle::HdMinimal,
+            VolteBadgeStyle::Hidden,
+        ] {
+            assert_eq!(VolteBadgeStyle::from_wire(v.wire()), v);
+        }
+        for n in [NetworkTrafficMode::Off, NetworkTrafficMode::Dynamic, NetworkTrafficMode::Stacked] {
+            assert_eq!(NetworkTrafficMode::from_wire(n.wire()), n);
+        }
+        for off in [
+            ScreenOffStyle::Aosp,
+            ScreenOffStyle::CrtHorizontal,
+            ScreenOffStyle::CrtVertical,
+            ScreenOffStyle::ScaleCenter,
+            ScreenOffStyle::BlurFade,
+        ] {
+            assert_eq!(ScreenOffStyle::from_wire(off.wire()), off);
+        }
+        for on in [
+            ScreenOnStyle::Aosp,
+            ScreenOnStyle::WakeBloomPower,
+            ScreenOnStyle::WakeBloomUdfps,
+            ScreenOnStyle::FadeZoom,
+        ] {
+            assert_eq!(ScreenOnStyle::from_wire(on.wire()), on);
+        }
+        for sp in [
+            SoundPackPreset::Aosp,
+            SoundPackPreset::HyperOs,
+            SoundPackPreset::ColorOs,
+            SoundPackPreset::Ios,
+            SoundPackPreset::Retro,
+            SoundPackPreset::Custom,
+        ] {
+            assert_eq!(SoundPackPreset::from_wire(sp.wire()), sp);
+        }
+        for ua in [
+            UdfpsAnimStyle::None,
+            UdfpsAnimStyle::PulseRing,
+            UdfpsAnimStyle::RippleGlass,
+            UdfpsAnimStyle::CyberScan,
+            UdfpsAnimStyle::AuraGlow,
+        ] {
+            assert_eq!(UdfpsAnimStyle::from_wire(ua.wire()), ua);
+        }
+        assert!(!LiveBootConfig::default().enabled);
+        assert_eq!(StatusBarProConfig::default().icon_set, StatusIconSetId::Aosp);
     }
 
     #[test]

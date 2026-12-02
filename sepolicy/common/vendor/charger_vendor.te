@@ -1,0 +1,2 @@
+# Allow vendor offline charger daemon to read `/metadata/yasvara_charger/theme`.
+r_dir_file(charger_vendor, vendor_yasvara_charger_file)

@@ -9,7 +9,20 @@ set_prop(system_app, yasvara_kaca_prop)
 set_prop(shell, yasvara_kaca_prop)
 
 get_prop(surfaceflinger, yasvara_kaca_prop)
+get_prop(bootanim, yasvara_kaca_prop)
 get_prop(system_server, yasvara_kaca_prop)
 get_prop(platform_app, yasvara_kaca_prop)
 get_prop(system_app, yasvara_kaca_prop)
 get_prop(shell, yasvara_kaca_prop)
+
+# Yasvara LiveBoot: second-0 kernel dmesg + Android logcat console inside bootanimation.
+type yasvara_boot_metadata_file, file_type;
+allow init yasvara_boot_metadata_file:dir create_dir_perms;
+allow init yasvara_boot_metadata_file:file create_file_perms;
+allow bootanim metadata_file:dir search;
+allow bootanim yasvara_boot_metadata_file:dir r_dir_perms;
+allow bootanim yasvara_boot_metadata_file:file r_file_perms;
+allow bootanim self:capability2 syslog;
+allow bootanim kernel:system syslog_read;
+allow bootanim kmsg_device:chr_file r_file_perms;
+unix_socket_connect(bootanim, logdr, logd)

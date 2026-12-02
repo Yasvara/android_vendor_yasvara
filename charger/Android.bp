@@ -1,5 +1,6 @@
 //
 // SPDX-FileCopyrightText: The LineageOS Project
+// SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -56,6 +57,112 @@ prebuilt_etc {
     proprietary: true,
 }
 
+// --- Yasvara Custom Offline Charging Themes (`ring_watt`, `hyper_orb`, `minimal`) ---
+
+prebuilt_etc {
+    name: "yasvara_charger_ring_watt_scale",
+    filename: "battery_scale.png",
+    src: "themes/ring_watt/battery_scale.png",
+    relative_install_path: "res/images/charger/ring_watt",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_ring_watt_anim",
+    filename: "animation.txt",
+    src: "themes/ring_watt/animation.txt",
+    relative_install_path: "res/values/charger/ring_watt",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_ring_watt_scale_vendor",
+    filename: "battery_scale.png",
+    src: "themes/ring_watt/battery_scale.png",
+    relative_install_path: "res/images/charger/ring_watt",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_ring_watt_anim_vendor",
+    filename: "animation.txt",
+    src: "themes/ring_watt/animation.txt",
+    relative_install_path: "res/values/charger/ring_watt",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_hyper_orb_scale",
+    filename: "battery_scale.png",
+    src: "themes/hyper_orb/battery_scale.png",
+    relative_install_path: "res/images/charger/hyper_orb",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_hyper_orb_anim",
+    filename: "animation.txt",
+    src: "themes/hyper_orb/animation.txt",
+    relative_install_path: "res/values/charger/hyper_orb",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_hyper_orb_scale_vendor",
+    filename: "battery_scale.png",
+    src: "themes/hyper_orb/battery_scale.png",
+    relative_install_path: "res/images/charger/hyper_orb",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_hyper_orb_anim_vendor",
+    filename: "animation.txt",
+    src: "themes/hyper_orb/animation.txt",
+    relative_install_path: "res/values/charger/hyper_orb",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_minimal_scale",
+    filename: "battery_scale.png",
+    src: "themes/minimal/battery_scale.png",
+    relative_install_path: "res/images/charger/minimal",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_minimal_anim",
+    filename: "animation.txt",
+    src: "themes/minimal/animation.txt",
+    relative_install_path: "res/values/charger/minimal",
+    product_specific: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_minimal_scale_vendor",
+    filename: "battery_scale.png",
+    src: "themes/minimal/battery_scale.png",
+    relative_install_path: "res/images/charger/minimal",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_minimal_anim_vendor",
+    filename: "animation.txt",
+    src: "themes/minimal/animation.txt",
+    relative_install_path: "res/values/charger/minimal",
+    proprietary: true,
+}
+
+prebuilt_etc {
+    name: "yasvara_charger_rc",
+    filename: "yasvara_charger.rc",
+    src: "yasvara_charger.rc",
+    sub_dir: "init",
+    system_ext_specific: true,
+}
+
 prebuilt_etc {
     name: "yasvara_charger_animation",
     filename: "animation.txt",
@@ -64,6 +171,13 @@ prebuilt_etc {
         "yasvara_charger_battery_fail",
         "yasvara_charger_battery_scale",
         "yasvara_charger_font",
+        "yasvara_charger_ring_watt_scale",
+        "yasvara_charger_ring_watt_anim",
+        "yasvara_charger_hyper_orb_scale",
+        "yasvara_charger_hyper_orb_anim",
+        "yasvara_charger_minimal_scale",
+        "yasvara_charger_minimal_anim",
+        "yasvara_charger_rc",
     ],
     src: "animation.txt",
     relative_install_path: "res/values/charger",
@@ -78,6 +192,12 @@ prebuilt_etc {
         "yasvara_charger_battery_fail_vendor",
         "yasvara_charger_battery_scale_vendor",
         "yasvara_charger_font_vendor",
+        "yasvara_charger_ring_watt_scale_vendor",
+        "yasvara_charger_ring_watt_anim_vendor",
+        "yasvara_charger_hyper_orb_scale_vendor",
+        "yasvara_charger_hyper_orb_anim_vendor",
+        "yasvara_charger_minimal_scale_vendor",
+        "yasvara_charger_minimal_anim_vendor",
     ],
     src: "animation.txt",
     relative_install_path: "res/values/charger",

@@ -7,9 +7,11 @@
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jboolean, jint, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use yasvara_theme_core::audio_pack::validate_audio_clip;
 use yasvara_theme_core::bootanim_pack::validate_desc_txt;
 use yasvara_theme_core::charger_pack::{validate_animation_txt, validate_multiframe_png};
-use yasvara_theme_core::sfnt::{restamp_font_revision, validate_sfnt, SfntKind};
+use yasvara_theme_core::sfnt::{restamp_font_revision, validate_sfnt, SfntError, SfntKind};
+use yasvara_theme_core::svg_icon::{validate_icon_png, validate_svg_path_data};
 use yasvara_theme_core::ytheme::{scan_zip_entries, MAX_YTHEME_BYTES, MAX_YTHEME_ENTRIES};
 
 #[no_mangle]
@@ -30,7 +32,14 @@ pub extern "system" fn Java_org_yasvara_theme_YasThemeCoreJni_nativeValidateFont
                 rep.latin_coverage_pct as jint
             }
         }
-        Err(_) => -2,
+        Err(e) => match e {
+            SfntError::TooLarge => -10,
+            SfntError::Truncated | SfntError::BadMagic | SfntError::TooManyTables
+            | SfntError::TableOutOfBounds => -11,
+            SfntError::MissingRequiredTable(_) => -12,
+            SfntError::MissingColorEmojiTables => -13,
+            SfntError::InsufficientLatinCoverage(_) | SfntError::InsufficientEmojiCoverage(_) => -14,
+        },
     }
 }
 
@@ -97,6 +106,52 @@ pub extern "system" fn Java_org_yasvara_theme_YasThemeCoreJni_nativeScanYthemeZi
     let Ok(buf) = env.convert_byte_array(bytes) else { return -1 };
     match scan_zip_entries(&buf, MAX_YTHEME_BYTES, MAX_YTHEME_ENTRIES) {
         Ok(entries) => entries.len() as jint,
+        Err(_) => -2,
+    }
+}
+
+/// Validates a custom WAV or Ogg Vorbis system UI sound clip (`<= 512 KiB`, `<= 3000 ms`).
+/// Returns `duration_ms >= 0` on success, `< 0` on error.
+#[no_mangle]
+pub extern "system" fn Java_org_yasvara_theme_YasThemeCoreJni_nativeValidateAudio(
+    env: JNIEnv,
+    _class: JClass,
+    bytes: JByteArray,
+) -> jint {
+    let Ok(buf) = env.convert_byte_array(bytes) else { return -1 };
+    match validate_audio_clip(&buf) {
+        Ok(rep) => rep.duration_ms.min(i32::MAX as u32) as jint,
+        Err(_) => -2,
+    }
+}
+
+/// Validates an SVG / Android VectorDrawable `pathData` UTF-8 byte buffer (`<= 8 KiB`, `<= 512` cmds).
+/// Returns command count `> 0` on success, `< 0` on error.
+#[no_mangle]
+pub extern "system" fn Java_org_yasvara_theme_YasThemeCoreJni_nativeValidateSvgPath(
+    env: JNIEnv,
+    _class: JClass,
+    bytes: JByteArray,
+) -> jint {
+    let Ok(buf) = env.convert_byte_array(bytes) else { return -1 };
+    let Ok(text) = core::str::from_utf8(&buf) else { return -2 };
+    match validate_svg_path_data(text) {
+        Ok(rep) => rep.command_count.min(i32::MAX as usize) as jint,
+        Err(_) => -3,
+    }
+}
+
+/// Validates a custom PNG icon/logo (`<= 128 KiB`, `<= 256x256`).
+/// Returns `(width << 16) | height` on success, `< 0` on error.
+#[no_mangle]
+pub extern "system" fn Java_org_yasvara_theme_YasThemeCoreJni_nativeValidateIconPng(
+    env: JNIEnv,
+    _class: JClass,
+    bytes: JByteArray,
+) -> jint {
+    let Ok(buf) = env.convert_byte_array(bytes) else { return -1 };
+    match validate_icon_png(&buf) {
+        Ok(rep) => ((rep.width << 16) | (rep.height & 0xFFFF)) as jint,
         Err(_) => -2,
     }
 }

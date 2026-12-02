@@ -9,8 +9,8 @@
 //! `head.fontRevision` while recomputing both the `head` table checksum and `checkSumAdjustment`
 //! so Android's `UpdatableFontDir` accepts emoji switches and rollbacks cleanly.
 
-pub const MAX_FONT_BYTES: usize = 20 * 1024 * 1024;
-pub const MAX_EMOJI_FONT_BYTES: usize = 30 * 1024 * 1024;
+pub const MAX_FONT_BYTES: usize = 30 * 1024 * 1024;
+pub const MAX_EMOJI_FONT_BYTES: usize = 150 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SfntKind {

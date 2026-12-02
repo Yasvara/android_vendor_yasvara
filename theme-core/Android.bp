@@ -119,3 +119,22 @@ rust_ffi_shared {
         "libjni",
     ],
 }
+
+// ── Crate 3: yasvara_liveboot (#![no_std] dmesg/logcat ring buffer for BootAnimation) ──
+
+rust_ffi_static {
+    name: "libyasvara_liveboot_rs",
+    defaults: ["yasvara_theme_opt_defaults"],
+    crate_name: "yasvara_liveboot",
+    srcs: ["liveboot/src/lib.rs"],
+    export_include_dirs: ["liveboot/include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+rust_test_host {
+    name: "yasvara_liveboot_test",
+    crate_name: "yasvara_liveboot",
+    srcs: ["liveboot/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
