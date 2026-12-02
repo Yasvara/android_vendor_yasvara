@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: The Yasvara Project
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Anti-false-report regression & cross-layer contract tests for Tabir, Kait, Zygisk, and Akar.
 
 Ensures policy unit tests can never report false-green while framework call sites, shared-Bundle
@@ -136,12 +136,27 @@ class TestTabirServiceAndRootSyncContracts(unittest.TestCase):
         proc_ns_c = read("kernel/xiaomi/sm8735/fs/proc_namespace.c")
         ns_c = read("kernel/xiaomi/sm8735/fs/namespace.c")
         mmu_c = read("kernel/xiaomi/sm8735/fs/proc/task_mmu.c")
+        hide_c = read("kernel/xiaomi/sm8735/fs/yasvara_hide.c")
         self.assertIn("yasvara_resolve_visible_mount(", fd_c)
         self.assertIn("yasvara_resolve_visible_mount(", stat_c)
-        self.assertIn("yasvara_visible_dev(", stat_c)
+        self.assertIn("yasvara_visible_dev_stat(", stat_c)
+        self.assertIn("yasvara_visible_dev_non_app(", stat_c)
         self.assertIn("yasvara_resolve_visible_parent(", proc_ns_c)
         self.assertIn("yasvara_resolve_visible_parent(", ns_c)
-        self.assertIn("yasvara_visible_dev(", mmu_c)
+        self.assertIn("yasvara_visible_dev_app(", mmu_c)
+        # Zygote lineage st_dev parity + O(1) cached hidden flag + lockless seqlock walk.
+        mount_h = read("kernel/xiaomi/sm8735/fs/mount.h")
+        self.assertIn('"u:r:zygote:s0"', hide_c)
+        self.assertIn('"u:r:webview_zygote:s0"', hide_c)
+        self.assertIn('"u:r:zygote_next:s0"', hide_c)
+        self.assertIn("current->real_parent", hide_c)
+        self.assertIn("yasvara_is_zygote_or_child_slow(", ns_c)
+        self.assertIn("yasvara_hidden;", mount_h)
+        self.assertIn("yasvara_s_dev;", mount_h)
+        self.assertIn("yasvara_refresh_mount_cache(", ns_c)
+        self.assertIn("read_seqbegin(&mount_lock)", ns_c)
+        self.assertIn("read_seqretry(&mount_lock", ns_c)
+        self.assertNotIn("yasvara_walk_visible_mount_locked", ns_c)
 
 
 class TestKaitUninstallEndToEndContract(unittest.TestCase):
