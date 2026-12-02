@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Checks the rules from the point of view of a caller's uid. Needs adb root.
 # usage: run_device_gate.sh <target pkg> <observer pkg>
 set -euo pipefail

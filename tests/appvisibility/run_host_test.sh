@@ -1,4 +1,6 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Compiles YasvaraTabirPolicy + AppVisibilityPolicy with their unit & benchmark suite on host JDK.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
