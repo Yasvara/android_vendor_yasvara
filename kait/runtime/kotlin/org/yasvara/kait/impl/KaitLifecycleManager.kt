@@ -7,6 +7,7 @@ import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface.*
 import java.util.concurrent.ConcurrentHashMap
 import org.yasvara.kait.util.Log
+import org.yasvara.kait.nativebridge.HookBridge
 
 /** Manages the dispatching of modern lifecycle events to loaded modules. */
 object KaitLifecycleManager {
@@ -49,7 +50,7 @@ object KaitLifecycleManager {
             }
 
         activeModules.forEach { module ->
-            runCatching { module.onPackageLoaded(param) }
+            runCatching { HookBridge.batched { module.onPackageLoaded(param) } }
                 .onFailure {
                     Log.e(
                         TAG,
@@ -102,7 +103,7 @@ object KaitLifecycleManager {
         activeModules.forEach { module ->
             runCatching {
                     Log.d(TAG, "dispatchPackageReady $param")
-                    module.onPackageReady(param)
+                    HookBridge.batched { module.onPackageReady(param) }
                 }
                 .onFailure {
                     Log.e(
@@ -121,7 +122,7 @@ object KaitLifecycleManager {
             }
 
         activeModules.forEach { module ->
-            runCatching { module.onSystemServerStarting(param) }
+            runCatching { HookBridge.batched { module.onSystemServerStarting(param) } }
                 .onFailure {
                     Log.e(
                         TAG,

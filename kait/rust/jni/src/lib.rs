@@ -27,7 +27,7 @@ const HOOK_RECORD_CLASS: &str = "org.yasvara.kait.impl.hooks.KaitHookRecord";
 const XRESOURCES_CLASS: &str = "android.content.res.XResources";
 
 const KAIT_OPS_MAGIC: jint = 0x594B_4149; // 'YKAI'
-const KAIT_OPS_ABI_VERSION: u32 = 1;
+const KAIT_OPS_ABI_VERSION: u32 = 2;
 const KAIT_XML_OPS_ABI_VERSION: u32 = 1;
 
 #[allow(dead_code)]
@@ -70,6 +70,13 @@ struct KaitArtOps {
     get_method_shorty: unsafe extern "C" fn(*mut JNIEnv, jobject, *mut c_char, usize) -> usize,
     get_art_method_ptr: unsafe extern "C" fn(*mut JNIEnv, jobject) -> usize,
     is_proxy_method: unsafe extern "C" fn(*mut JNIEnv, jobject) -> jboolean,
+    hook_methods: unsafe extern "C" fn(
+        *mut JNIEnv,
+        jobjectArray,
+        jobjectArray,
+        jobjectArray,
+        jbooleanArray,
+    ) -> jint,
 }
 
 /// Private ResXML helper vtable handed from Zygote (`libandroid_runtime`), avoiding any
@@ -175,6 +182,36 @@ static XML_API: OnceLock<XmlApi> = OnceLock::new();
 static HOOK_REGISTRY: OnceLock<HookRegistry<GlobalObj, GlobalObj, GlobalObj>> = OnceLock::new();
 static DEX_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PINNED_DEXES: OnceLock<Mutex<Vec<Box<[u8]>>>> = OnceLock::new();
+/// One child loader per hooker class loader defines every generated stub class.
+static STUB_LOADERS: Mutex<Vec<(GlobalObj, GlobalObj)>> = parking_lot::const_mutex(Vec::new());
+static HOOK_BATCH: Mutex<HookBatch> = parking_lot::const_mutex(HookBatch::new());
+/// Lets hot JNI paths skip the batch lock when nothing is queued.
+static HOOKS_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Defers the ART install of hooks registered on the owning thread so a module's whole load
+/// callback pays one suspend-all and one JIT caller scan.
+struct HookBatch {
+    owner_tid: i32,
+    depth: u32,
+    pending: Vec<PendingHook>,
+}
+
+struct PendingHook {
+    key: usize,
+    target: GlobalObj,
+    hook: GlobalObj,
+    backup: GlobalObj,
+}
+
+impl HookBatch {
+    const fn new() -> Self {
+        Self { owner_tid: 0, depth: 0, pending: Vec::new() }
+    }
+}
+
+fn current_tid() -> i32 {
+    unsafe { libc::gettid() }
+}
 
 fn art_ops() -> Option<&'static KaitArtOps> {
     ART_OPS.get().map(|p| unsafe { &*p.0 })
@@ -673,6 +710,155 @@ unsafe fn publish_snapshot(
 
 // --- Native Hook Installation (Kait DEX + ROM-Native ART Seam) ---
 
+/// Returns a local ref to the shared stub loader for `hooker_cl`, creating it once.
+unsafe fn stub_loader_for(env: *mut JNIEnv, hooker_cl: jobject) -> jobject {
+    let f = unsafe { jni_fn(env) };
+    let cache = jni_cache();
+    let mut loaders = STUB_LOADERS.lock();
+    for &(parent, child) in loaders.iter() {
+        if unsafe { (f.IsSameObject.unwrap())(env, parent.as_raw(), hooker_cl) } == JNI_TRUE {
+            return unsafe { (f.NewLocalRef.unwrap())(env, child.as_raw()) };
+        }
+    }
+    // Empty dex path: classes come from DexFile.loadClass, so nothing is probed on disk.
+    let empty = unsafe { (f.NewStringUTF.unwrap())(env, b"\0".as_ptr() as *const c_char) };
+    let pcl_args = [jvalue { l: empty }, jvalue { l: hooker_cl }];
+    let child = unsafe {
+        (f.NewObjectA.unwrap())(env, cache.cls_path_cl.0, cache.mid_path_cl_init.0, pcl_args.as_ptr())
+    };
+    unsafe { (f.DeleteLocalRef.unwrap())(env, empty) };
+    if child.is_null() || unsafe { clear_exception(env) } {
+        return ptr::null_mut();
+    }
+    let g_parent = unsafe { (f.NewGlobalRef.unwrap())(env, hooker_cl) };
+    let g_child = unsafe { (f.NewGlobalRef.unwrap())(env, child) };
+    if !g_parent.is_null() && !g_child.is_null() {
+        loaders.push((GlobalObj::from_raw(g_parent), GlobalObj::from_raw(g_child)));
+    }
+    child
+}
+
+/// Installs the ART hook now, or queues it while this thread holds an open hook batch.
+unsafe fn commit_art_hook(
+    env: *mut JNIEnv,
+    ops: &KaitArtOps,
+    target: jobject,
+    hook: jobject,
+    backup: jobject,
+) -> bool {
+    {
+        let mut batch = HOOK_BATCH.lock();
+        if batch.depth > 0 && batch.owner_tid == current_tid() {
+            let f = unsafe { jni_fn(env) };
+            let key = unsafe { (ops.get_art_method_ptr)(env, target) };
+            let g_target = unsafe { (f.NewGlobalRef.unwrap())(env, target) };
+            let g_hook = unsafe { (f.NewGlobalRef.unwrap())(env, hook) };
+            let g_backup = unsafe { (f.NewGlobalRef.unwrap())(env, backup) };
+            if key != 0 && !g_target.is_null() && !g_hook.is_null() && !g_backup.is_null() {
+                batch.pending.push(PendingHook {
+                    key,
+                    target: GlobalObj::from_raw(g_target),
+                    hook: GlobalObj::from_raw(g_hook),
+                    backup: GlobalObj::from_raw(g_backup),
+                });
+                HOOKS_PENDING.store(true, Ordering::Release);
+                return true;
+            }
+            unsafe {
+                for g in [g_target, g_hook, g_backup] {
+                    if !g.is_null() {
+                        (f.DeleteGlobalRef.unwrap())(env, g);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { (ops.hook_method)(env, target, hook, backup) == JNI_TRUE }
+}
+
+/// Installs every queued hook with one `hook_methods` call. Safe from any thread.
+unsafe fn flush_hook_batch(env: *mut JNIEnv) {
+    if !HOOKS_PENDING.load(Ordering::Acquire) {
+        return;
+    }
+    let pending = {
+        let mut batch = HOOK_BATCH.lock();
+        HOOKS_PENDING.store(false, Ordering::Release);
+        if batch.pending.is_empty() {
+            return;
+        }
+        std::mem::take(&mut batch.pending)
+    };
+    let Some(ops) = art_ops() else { return };
+    let f = unsafe { jni_fn(env) };
+    let cache = jni_cache();
+    let n = pending.len() as jsize;
+    let mk = || unsafe {
+        (f.NewObjectArray.unwrap())(env, n, cache.cls_object.0, ptr::null_mut())
+    };
+    let (targets, hooks, backups) = (mk(), mk(), mk());
+    let results = unsafe { (f.NewBooleanArray.unwrap())(env, n) };
+    let mut flags = vec![JNI_FALSE; pending.len()];
+    if !targets.is_null() && !hooks.is_null() && !backups.is_null() && !results.is_null() {
+        for (i, p) in pending.iter().enumerate() {
+            unsafe {
+                (f.SetObjectArrayElement.unwrap())(env, targets, i as jsize, p.target.as_raw());
+                (f.SetObjectArrayElement.unwrap())(env, hooks, i as jsize, p.hook.as_raw());
+                (f.SetObjectArrayElement.unwrap())(env, backups, i as jsize, p.backup.as_raw());
+            }
+        }
+        unsafe {
+            (ops.hook_methods)(env, targets, hooks, backups, results);
+            (f.GetBooleanArrayRegion.unwrap())(env, results, 0, n, flags.as_mut_ptr());
+        }
+    }
+    unsafe { clear_exception(env) };
+    for (p, ok) in pending.iter().zip(flags.iter()) {
+        if *ok != JNI_TRUE {
+            log_e!("deferred ART hook install failed; dropping hook");
+            registry().forget(p.key);
+        }
+        unsafe {
+            (f.DeleteGlobalRef.unwrap())(env, p.target.as_raw());
+            (f.DeleteGlobalRef.unwrap())(env, p.hook.as_raw());
+            (f.DeleteGlobalRef.unwrap())(env, p.backup.as_raw());
+        }
+    }
+    unsafe {
+        for a in [targets, hooks, backups, results as jobject] {
+            if !a.is_null() {
+                (f.DeleteLocalRef.unwrap())(env, a);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn jni_begin_hook_batch(_env: *mut JNIEnv, _cls: jclass) {
+    let tid = current_tid();
+    let mut batch = HOOK_BATCH.lock();
+    if batch.depth == 0 {
+        batch.owner_tid = tid;
+    } else if batch.owner_tid != tid {
+        return; // another thread owns the batch; this thread hooks immediately
+    }
+    batch.depth += 1;
+}
+
+unsafe extern "C" fn jni_end_hook_batch(env: *mut JNIEnv, _cls: jclass) {
+    {
+        let mut batch = HOOK_BATCH.lock();
+        if batch.depth == 0 || batch.owner_tid != current_tid() {
+            return;
+        }
+        batch.depth -= 1;
+        if batch.depth > 0 {
+            return;
+        }
+        batch.owner_tid = 0;
+    }
+    unsafe { flush_hook_batch(env) };
+}
+
 unsafe fn install_art_hook(
     env: *mut JNIEnv,
     target_method: jobject,
@@ -781,22 +967,9 @@ unsafe fn install_art_hook(
         return None;
     }
 
-    // Create child PathClassLoader(".", hooker_cl) and load the generated class.
-    let dot = unsafe { (f.NewStringUTF.unwrap())(env, b".\0".as_ptr() as *const c_char) };
-    let pcl_args = [jvalue { l: dot }, jvalue { l: hooker_cl }];
-    let child_cl = unsafe {
-        (f.NewObjectA.unwrap())(
-            env,
-            cache.cls_path_cl.0,
-            cache.mid_path_cl_init.0,
-            pcl_args.as_ptr(),
-        )
-    };
-    unsafe {
-        (f.DeleteLocalRef.unwrap())(env, dot);
-        (f.DeleteLocalRef.unwrap())(env, hooker_cl);
-    }
-    if child_cl.is_null() || unsafe { clear_exception(env) } {
+    let child_cl = unsafe { stub_loader_for(env, hooker_cl) };
+    unsafe { (f.DeleteLocalRef.unwrap())(env, hooker_cl) };
+    if child_cl.is_null() {
         unsafe { (f.DeleteLocalRef.unwrap())(env, java_dex) };
         return None;
     }
@@ -902,9 +1075,9 @@ unsafe fn install_art_hook(
     }
 
     // Install the ROM-native ART hook (zero Dobby, zero memfd, selective JIT caller deopt).
-    let ok = unsafe { (ops.hook_method)(env, target_method, reflected_hook, reflected_backup) };
+    let ok = unsafe { commit_art_hook(env, ops, target_method, reflected_hook, reflected_backup) };
     unsafe { (f.DeleteLocalRef.unwrap())(env, reflected_hook) };
-    if ok != JNI_TRUE {
+    if !ok {
         unsafe {
             (f.DeleteLocalRef.unwrap())(env, reflected_backup);
             (f.DeleteLocalRef.unwrap())(env, hooker_obj);
@@ -983,6 +1156,7 @@ unsafe extern "C" fn jni_unhook_method(
     if hook_method.is_null() || callback.is_null() {
         return JNI_FALSE;
     }
+    unsafe { flush_hook_batch(env) };
     let key = unsafe { (ops.get_art_method_ptr)(env, hook_method) };
     if key == 0 {
         return JNI_FALSE;
@@ -1046,6 +1220,7 @@ unsafe extern "C" fn jni_deoptimize_method(
     _cls: jclass,
     method: jobject,
 ) -> jboolean {
+    unsafe { flush_hook_batch(env) };
     match art_ops() {
         Some(ops) => unsafe { (ops.deoptimize_method)(env, method) },
         None => JNI_FALSE,
@@ -1060,6 +1235,7 @@ unsafe extern "C" fn jni_invoke_original_method(
     args: jobjectArray,
 ) -> jobject {
     let Some(ops) = art_ops() else { return ptr::null_mut() };
+    unsafe { flush_hook_batch(env) };
     let key = unsafe { (ops.get_art_method_ptr)(env, hook_method) };
     let method_to_invoke = registry()
         .backup_of(key)
@@ -1181,6 +1357,7 @@ unsafe extern "C" fn jni_invoke_original(
     mut thiz: jobject,
     args: jobjectArray,
 ) -> jobject {
+    unsafe { flush_hook_batch(env) };
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
     if let Some(ops) = art_ops() {
@@ -1963,6 +2140,8 @@ unsafe fn register_all_bridges(env: *mut JNIEnv, loader: jobject) -> bool {
             "()[Ljava/lang/String;",
             jni_legacy_api_prefixes
         ),
+        jni_method!("beginHookBatch", "()V", jni_begin_hook_batch),
+        jni_method!("endHookBatch", "()V", jni_end_hook_batch),
     ];
 
     let res_methods = [
@@ -2034,7 +2213,8 @@ pub unsafe extern "C" fn yasvara_kait_attach(
     }
     let _ = ART_OPS.set(SendConstPtr(ops as *const KaitArtOps));
 
-    // 2. Open /system_ext/framework/yasvara-kait.jar with DexClassLoader.
+    // 2. Open /system_ext/framework/yasvara-kait.jar with PathClassLoader under the boot loader,
+    //    so the class loader context is PCL[] and the preopted odex is accepted.
     let Some(cls_cl) = (unsafe { find_global_class(env, b"java/lang/ClassLoader\0") }) else {
         return JNI_FALSE;
     };
@@ -2049,14 +2229,24 @@ pub unsafe extern "C" fn yasvara_kait_attach(
         unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_cl) };
         return JNI_FALSE;
     };
-    let parent_cl = unsafe { (f.CallStaticObjectMethodA.unwrap())(env, cls_cl, mid_get_sys, ptr::null()) };
+    let system_cl = unsafe { (f.CallStaticObjectMethodA.unwrap())(env, cls_cl, mid_get_sys, ptr::null()) };
+    let mid_get_parent =
+        unsafe { get_mid(env, cls_cl, b"getParent\0", b"()Ljava/lang/ClassLoader;\0") };
     unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_cl) };
-    if parent_cl.is_null() || unsafe { clear_exception(env) } {
+    if system_cl.is_null() || mid_get_parent.is_none() || unsafe { clear_exception(env) } {
         log_e!("cannot obtain system ClassLoader");
         return JNI_FALSE;
     }
+    let parent_cl = unsafe {
+        (f.CallObjectMethodA.unwrap())(env, system_cl, mid_get_parent.unwrap(), ptr::null())
+    };
+    unsafe { (f.DeleteLocalRef.unwrap())(env, system_cl) };
+    if parent_cl.is_null() || unsafe { clear_exception(env) } {
+        log_e!("cannot obtain boot ClassLoader");
+        return JNI_FALSE;
+    }
 
-    let Some(cls_dcl) = (unsafe { find_global_class(env, b"dalvik/system/DexClassLoader\0") }) else {
+    let Some(cls_dcl) = (unsafe { find_global_class(env, b"dalvik/system/PathClassLoader\0") }) else {
         unsafe { (f.DeleteLocalRef.unwrap())(env, parent_cl) };
         return JNI_FALSE;
     };
@@ -2065,7 +2255,7 @@ pub unsafe extern "C" fn yasvara_kait_attach(
             env,
             cls_dcl,
             b"<init>\0",
-            b"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/ClassLoader;)V\0",
+            b"(Ljava/lang/String;Ljava/lang/ClassLoader;)V\0",
         )
     }) else {
         unsafe {
@@ -2075,12 +2265,7 @@ pub unsafe extern "C" fn yasvara_kait_attach(
         return JNI_FALSE;
     };
     let jpath = unsafe { (f.NewStringUTF.unwrap())(env, FRAMEWORK_JAR.as_ptr() as *const c_char) };
-    let dcl_args = [
-        jvalue { l: jpath },
-        jvalue { l: ptr::null_mut() },
-        jvalue { l: ptr::null_mut() },
-        jvalue { l: parent_cl },
-    ];
+    let dcl_args = [jvalue { l: jpath }, jvalue { l: parent_cl }];
     let loader = unsafe { (f.NewObjectA.unwrap())(env, cls_dcl, mid_dcl_init, dcl_args.as_ptr()) };
     unsafe {
         (f.DeleteLocalRef.unwrap())(env, jpath);

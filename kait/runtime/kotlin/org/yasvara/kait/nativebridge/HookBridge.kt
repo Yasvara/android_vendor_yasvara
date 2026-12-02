@@ -7,6 +7,22 @@ import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
 
 object HookBridge {
+    /** Defers ART installs of hooks made on this thread until the matching [endHookBatch]. */
+    @JvmStatic external fun beginHookBatch()
+
+    @JvmStatic external fun endHookBatch()
+
+    /** Runs [block] as one hook batch: one suspend-all for every hook it registers. */
+    @JvmStatic
+    inline fun <T> batched(block: () -> T): T {
+        beginHookBatch()
+        try {
+            return block()
+        } finally {
+            endHookBatch()
+        }
+    }
+
     @JvmStatic
     external fun hookMethod(
         useModernApi: Boolean,

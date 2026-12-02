@@ -69,6 +69,7 @@ java_test_host {
         "runtime/kotlin/org/yasvara/kait/impl/hooks/KaitChain.kt",
         "runtime/kotlin/org/yasvara/kait/impl/hooks/KaitHookHandle.kt",
         "runtime/kotlin/org/yasvara/kait/impl/hooks/KaitNativeHooker.kt",
+        "runtime/java/org/yasvara/kait/impl/hooks/ReflectInvoke.java",
         "tests/host/src/**/*.kt",
         "tests/host/stubs/**/*.java",
     ],

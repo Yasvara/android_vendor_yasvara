@@ -285,7 +285,7 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
         return try {
             val b = backup
             if (b != null) {
-                b.invoke(tObj, *tArgs)
+                ReflectInvoke.invoke(b, tObj, tArgs)
             } else {
                 HookBridge.invokeOriginalMethod(method, tObj, *tArgs)
             }

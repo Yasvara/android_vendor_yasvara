@@ -192,6 +192,11 @@ impl<T: Clone, B: Clone, H: Clone> HookRegistry<T, B, H> {
         Some((old, guard.hooker_ref.clone(), guard.snapshot()))
     }
 
+    /// Drops `method_key` after a deferred ART install failed.
+    pub fn forget(&self, method_key: usize) -> bool {
+        self.map.write().remove(&method_key).is_some()
+    }
+
     pub fn backup_of(&self, method_key: usize) -> Option<B> {
         let entry = self.get(method_key)?;
         let guard = entry.lock();

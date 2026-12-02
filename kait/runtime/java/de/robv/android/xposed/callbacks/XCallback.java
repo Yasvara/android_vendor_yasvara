@@ -3,6 +3,7 @@ package de.robv.android.xposed.callbacks;
 import android.os.Bundle;
 
 import org.yasvara.kait.impl.core.KaitDeopter;
+import org.yasvara.kait.nativebridge.HookBridge;
 
 import java.io.Serializable;
 
@@ -124,10 +125,13 @@ abstract public class XCallback {
             throw new IllegalStateException("This object was not created for use with callAll");
 
         for (int i = 0; i < param.callbacks.length; i++) {
+            HookBridge.beginHookBatch();
             try {
                 param.callbacks[i].call(param);
             } catch (Throwable t) {
                 XposedBridge.log(t);
+            } finally {
+                HookBridge.endHookBatch();
             }
         }
     }

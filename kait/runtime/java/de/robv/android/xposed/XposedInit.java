@@ -21,6 +21,7 @@ import android.util.ArrayMap;
 import org.yasvara.kait.impl.core.KaitDeopter;
 import org.yasvara.kait.impl.core.KaitModuleManager;
 import org.yasvara.kait.impl.core.KaitServiceClient;
+import org.yasvara.kait.nativebridge.HookBridge;
 import org.yasvara.kait.impl.core.KaitAppService;
 import org.yasvara.kait.impl.utils.KaitModuleClassLoader;
 import org.yasvara.kait.nativebridge.NativeAPI;
@@ -269,7 +270,12 @@ public final class XposedInit {
                     IXposedHookZygoteInit.StartupParam param = new IXposedHookZygoteInit.StartupParam();
                     param.modulePath = apk;
                     param.startsSystemServer = startsSystemServer;
-                    ((IXposedHookZygoteInit) moduleInstance).initZygote(param);
+                    HookBridge.beginHookBatch();
+                    try {
+                        ((IXposedHookZygoteInit) moduleInstance).initZygote(param);
+                    } finally {
+                        HookBridge.endHookBatch();
+                    }
                     count++;
                 }
 

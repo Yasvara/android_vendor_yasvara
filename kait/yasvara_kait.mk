@@ -10,3 +10,6 @@ PRODUCT_PACKAGES += \
     libyasvara_kait \
     yasvara-kait \
     YasvaraKetikHook
+
+# Hook dispatch runs in every scoped process: AOT-compile it instead of verify-only.
+PRODUCT_DEXPREOPT_SPEED_APPS += yasvara-kait

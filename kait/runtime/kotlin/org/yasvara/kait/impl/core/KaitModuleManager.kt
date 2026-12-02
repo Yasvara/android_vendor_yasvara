@@ -21,6 +21,7 @@ import org.yasvara.kait.impl.KaitContext
 import org.yasvara.kait.impl.KaitLifecycleManager
 import org.yasvara.kait.impl.hooks.KaitHookBuilder
 import org.yasvara.kait.impl.utils.KaitModuleClassLoader
+import org.yasvara.kait.nativebridge.HookBridge
 import org.yasvara.kait.nativebridge.NativeAPI
 
 /**
@@ -78,7 +79,7 @@ object KaitModuleManager {
                 override fun getProcessName(): String = processName
             }
         entries.forEach { entry ->
-            runCatching { entry.onModuleLoaded(param) }
+            runCatching { HookBridge.batched { entry.onModuleLoaded(param) } }
                 .onFailure { e ->
                     Log.e(TAG, "Error in onModuleLoaded for ${entry.javaClass.name}", e)
                 }
