@@ -17,8 +17,8 @@ fn usage() {
          \n\
          Commands:\n\
            status\n\
-           scan <pkg> [--algo lz4|lz4hc|zstd] [--level N] [--cluster 16k|32k|64k|128k] [--full]\n\
-           compress <pkg> [--algo lz4|lz4hc|zstd] [--level N] [--cluster 16k|32k|64k|128k] [--full|--tier1|--all] [--force-running]\n\
+           scan <pkg> [--algo lz4|lz4hc|zstd] [--level N] [--cluster 16k|32k|64k|128k|256k] [--full]\n\
+           compress <pkg> [--algo lz4|lz4hc|zstd] [--level N] [--cluster 16k|32k|64k|128k|256k] [--full|--tier1|--all] [--force-running]\n\
            decompress <pkg> [--full|--tier1|--all] [--force-running]\n\
            release <path>\n\
            policy get | set <pkg> <off|fast|balanced|max|custom> [--algo ...] [--level N] [--cluster ...] [--full|--tier1]\n\
@@ -139,6 +139,8 @@ fn main() -> ExitCode {
                 allow_running,
                 thermal_pause_mc: pol.thermal_pause_mc,
                 progress: None,
+                permits: None,
+                active_jobs: None,
             };
             let rep = engine::compress_package(&roots, pkg, prof, scopes, &pol, &ctl);
             println!("{}", rep.to_json());
@@ -162,6 +164,8 @@ fn main() -> ExitCode {
                 allow_running,
                 thermal_pause_mc: pol.thermal_pause_mc,
                 progress: None,
+                permits: None,
+                active_jobs: None,
             };
             let rep = engine::decompress_package(&roots, pkg, scopes, &ctl);
             println!("{}", rep.to_json());

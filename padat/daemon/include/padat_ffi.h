@@ -19,6 +19,7 @@ int32_t padat_set_policy_json(const char* json);
 
 void padat_set_paused(bool paused);
 void padat_cancel_job(void);
+void padat_cancel_package(const char* pkg);
 
 char* padat_scan_package_json(const char* pkg, uint8_t algo, uint8_t level,
                               uint16_t cluster_kb, uint32_t scope_mask);

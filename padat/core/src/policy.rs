@@ -41,9 +41,9 @@ impl CompAlgo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompProfile {
     pub algo: CompAlgo,
-    /// 0 for LZ4, 3..=12 for LZ4HC, 1..=9 for ZSTD.
+    /// 0 for LZ4, 3..=12 for LZ4HC, 1..=22 for ZSTD.
     pub level: u8,
-    /// 16, 32, 64, or 128 KB.
+    /// 16, 32, 64, 128, or 256 KB.
     pub cluster_kb: u16,
 }
 
@@ -69,12 +69,13 @@ impl CompProfile {
             0..=24 => 16,
             25..=48 => 32,
             49..=96 => 64,
-            _ => 128,
+            97..=192 => 128,
+            _ => 256,
         };
         self.level = match self.algo {
             CompAlgo::Lz4 => 0,
             CompAlgo::Lz4Hc => self.level.clamp(3, 12),
-            CompAlgo::Zstd => self.level.clamp(1, 9),
+            CompAlgo::Zstd => self.level.clamp(1, 22),
         };
         self
     }
@@ -89,6 +90,7 @@ impl CompProfile {
             32 => 3,
             64 => 4,
             128 => 5,
+            256 => 6,
             _ => 2,
         }
     }
@@ -380,12 +382,12 @@ fn parse_profile_obj(o: &BTreeMap<String, JsonVal>, fallback: CompProfile) -> Co
     let level = o
         .get("level")
         .and_then(JsonVal::as_i64)
-        .map(|v| v.clamp(0, 12) as u8)
+        .map(|v| v.clamp(0, 22) as u8)
         .unwrap_or(fallback.level);
     let cluster_kb = o
         .get("cluster_kb")
         .and_then(JsonVal::as_i64)
-        .map(|v| v.clamp(16, 128) as u16)
+        .map(|v| v.clamp(16, 256) as u16)
         .unwrap_or(fallback.cluster_kb);
     CompProfile {
         algo,
@@ -649,5 +651,36 @@ mod tests {
         assert_eq!(hio.log_cluster_size, 3);
         assert_eq!(hio.level, 7);
         assert_eq!(CompProfile::from_v2_ioctl(hio), Some(hc));
+
+        let ultra = CompProfile {
+            algo: CompAlgo::Zstd,
+            level: 22,
+            cluster_kb: 256,
+        };
+        let uio = ultra.to_v2_ioctl();
+        assert_eq!(uio.algorithm, COMPRESS_ZSTD);
+        assert_eq!(uio.log_cluster_size, 6);
+        assert_eq!(uio.level, 22);
+        assert_eq!(CompProfile::from_v2_ioctl(uio), Some(ultra));
+    }
+
+    #[test]
+    fn json_round_trip_ultra_zstd_l22_256k() {
+        let mut p = Policy::default();
+        p.packages.insert(
+            "com.example.reader".into(),
+            PackagePolicy {
+                preset: Preset::Custom,
+                profile: CompProfile {
+                    algo: CompAlgo::Zstd,
+                    level: 22,
+                    cluster_kb: 256,
+                },
+                scopes: Scopes::TIER1_ONLY,
+            },
+        );
+        let j = p.to_json();
+        let p2 = Policy::from_json(&j).expect("parse ultra");
+        assert_eq!(p, p2);
     }
 }

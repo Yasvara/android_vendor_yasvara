@@ -9,7 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ioctl::{
@@ -20,8 +20,8 @@ use crate::probe::{self, ProbeVerdict, BLOCKED_DIR_SEGMENTS};
 
 const COPY_BUF_SIZE: usize = 1024 * 1024; // 1 MB sequential I/O chunks
 const SMALL_FILE_FAST_MAX: u64 = 256 * 1024; // <= 256 KB: single read -> in-memory probe -> write
-const ASYNC_FLUSH_THRESHOLD: u64 = 8 * 1024 * 1024; // >= 8 MB: overlap writeback every 4 MB
-const ASYNC_FLUSH_WINDOW: u64 = 4 * 1024 * 1024;
+const ASYNC_FLUSH_THRESHOLD: u64 = 4 * 1024 * 1024; // >= 4 MB: overlap kernel ZSTD writeback earlier
+const ASYNC_FLUSH_WINDOW: u64 = 2 * 1024 * 1024;
 // Linux arch-specific open(2) flags (arch/arm64/include/uapi/asm/fcntl.h vs asm-generic/fcntl.h).
 // NOTE: On ARM/AArch64, 0o00200000 is O_DIRECT and 0o00400000 is O_LARGEFILE! Passing x86_64
 // constants on AArch64 caused every directory open(O_DIRECTORY) to fail with EINVAL.
@@ -295,6 +295,7 @@ pub struct PackageStats {
     pub candidate_files: u64,
     pub est_extra_savings_bytes: u64,
     pub detected_profile: Option<CompProfile>,
+    pub mixed_profile: bool,
     pub breakdown: PackageBreakdown,
 }
 
@@ -310,7 +311,7 @@ impl PackageStats {
             None => "null".to_string(),
         };
         format!(
-            "{{\"package\":\"{}\",\"is_running\":{},\"logical_bytes\":{},\"physical_bytes\":{},\"saved_bytes\":{},\"compressed_files\":{},\"total_files\":{},\"candidate_files\":{},\"est_extra_savings_bytes\":{},\"skipped_incompressible\":{},\"skipped_verity\":{},\"skipped_excluded\":{},\"detected_profile\":{},\"buckets\":{}}}",
+            "{{\"package\":\"{}\",\"is_running\":{},\"logical_bytes\":{},\"physical_bytes\":{},\"saved_bytes\":{},\"compressed_files\":{},\"total_files\":{},\"candidate_files\":{},\"est_extra_savings_bytes\":{},\"skipped_incompressible\":{},\"skipped_verity\":{},\"skipped_excluded\":{},\"detected_profile\":{},\"mixed_profile\":{},\"buckets\":{}}}",
             escape_json(&self.package),
             self.is_running,
             self.logical_bytes,
@@ -324,6 +325,7 @@ impl PackageStats {
             self.skipped_verity,
             self.skipped_excluded,
             prof_json,
+            self.mixed_profile,
             self.breakdown.to_json(),
         )
     }
@@ -395,36 +397,54 @@ impl RunReport {
     }
 }
 
+/// Bounded global worker-permit semaphore shared across concurrent app jobs so multiple apps can
+/// run in parallel without oversubscribing CPU cores or kernel F2FS ZSTD workspace memory.
+pub struct WorkerPermitPool {
+    state: Mutex<usize>,
+    cvar: Condvar,
+}
+
+pub struct WorkerPermit<'a> {
+    pool: &'a WorkerPermitPool,
+}
+
+impl WorkerPermitPool {
+    pub fn new(max_permits: usize) -> Self {
+        Self {
+            state: Mutex::new(max_permits.max(1)),
+            cvar: Condvar::new(),
+        }
+    }
+
+    pub fn acquire(&self) -> WorkerPermit<'_> {
+        let mut avail = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while *avail == 0 {
+            avail = self.cvar.wait(avail).unwrap_or_else(|e| e.into_inner());
+        }
+        *avail -= 1;
+        WorkerPermit { pool: self }
+    }
+}
+
+impl Drop for WorkerPermit<'_> {
+    fn drop(&mut self) {
+        let mut avail = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        *avail += 1;
+        self.pool.cvar.notify_one();
+    }
+}
+
 pub struct RunControl<'a> {
     pub cancel: &'a AtomicBool,
     pub paused: &'a AtomicBool,
     pub allow_running: bool,
     pub thermal_pause_mc: i32,
     pub progress: Option<&'a JobProgress>,
+    pub permits: Option<&'a WorkerPermitPool>,
+    pub active_jobs: Option<&'a AtomicUsize>,
 }
 
-/// Reads system/kernel F2FS compression status and live job progress as JSON.
-pub fn status_json(paused: bool, progress: &JobProgress) -> String {
-    let kernel_support = Path::new("/sys/fs/f2fs/features/compression").exists();
-    let features = fs::read_to_string("/dev/sys/fs/by-name/userdata/features")
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let userdata_support = features.split(',').any(|f| f.trim() == "compression");
-    let read_u64 = |name: &str| -> u64 {
-        fs::read_to_string(format!("/dev/sys/fs/by-name/userdata/{name}"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(0)
-    };
-    let written = read_u64("compr_written_block");
-    let saved = read_u64("compr_saved_block");
-    let auto_res = read_u64("compr_auto_reserved");
-    let auto_res_en = read_u64("compress_auto_reserve");
-    let new_inodes = read_u64("compr_new_inode");
-    let cache_pct = read_u64("compress_percent");
-    let temp_mc = read_battery_temp_mc().unwrap_or(0);
-
+fn job_progress_to_json(progress: &JobProgress) -> String {
     let busy = progress.busy.load(Ordering::Relaxed);
     let active_pkg = progress
         .active_package
@@ -467,7 +487,93 @@ pub fn status_json(paused: bool, progress: &JobProgress) -> String {
     };
 
     format!(
-        "{{\"kernel_compression\":{},\"userdata_compression\":{},\"compress_auto_reserve\":{},\"compr_written_blocks\":{},\"compr_saved_blocks\":{},\"compr_auto_reserved\":{},\"compr_new_inodes\":{},\"compress_percent\":{},\"battery_temp_mc\":{},\"busy\":{},\"paused\":{},\"pause_reason\":\"{}\",\"active_package\":\"{}\",\"active_action\":\"{}\",\"total_files\":{},\"done_files\":{},\"compressed_files\":{},\"skipped_files\":{},\"error_files\":{},\"total_bytes\":{},\"done_bytes\":{},\"saved_bytes\":{},\"elapsed_ms\":{},\"speed_bps\":{},\"current_file\":\"{}\"}}",
+        "{{\"package\":\"{}\",\"action\":\"{}\",\"pause_reason\":\"{}\",\"total_files\":{},\"done_files\":{},\"compressed_files\":{},\"skipped_files\":{},\"error_files\":{},\"total_bytes\":{},\"done_bytes\":{},\"saved_bytes\":{},\"elapsed_ms\":{},\"speed_bps\":{},\"current_file\":\"{}\"}}",
+        escape_json(&active_pkg),
+        escape_json(&active_action),
+        escape_json(&pause_reason),
+        total_files,
+        done_files,
+        compressed_files,
+        skipped_files,
+        error_files,
+        total_bytes,
+        done_bytes,
+        saved_bytes,
+        elapsed_ms,
+        speed_bps,
+        escape_json(&current_file),
+    )
+}
+
+/// Reads system/kernel F2FS compression status and live multi-job progress as JSON.
+pub fn status_json_multi(paused: bool, jobs: &[&JobProgress], max_concurrent: usize) -> String {
+    let kernel_support = Path::new("/sys/fs/f2fs/features/compression").exists();
+    let features = fs::read_to_string("/dev/sys/fs/by-name/userdata/features")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let userdata_support = features.split(',').any(|f| f.trim() == "compression");
+    let read_u64 = |name: &str| -> u64 {
+        fs::read_to_string(format!("/dev/sys/fs/by-name/userdata/{name}"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let written = read_u64("compr_written_block");
+    let saved = read_u64("compr_saved_block");
+    let auto_res = read_u64("compr_auto_reserved");
+    let auto_res_en = read_u64("compress_auto_reserve");
+    let new_inodes = read_u64("compr_new_inode");
+    let cache_pct = read_u64("compress_percent");
+    let temp_mc = read_battery_temp_mc().unwrap_or(0);
+
+    let busy = !jobs.is_empty();
+    let primary = jobs.first().copied();
+    let active_pkg = primary
+        .and_then(|p| p.active_package.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let active_action = primary
+        .and_then(|p| p.active_action.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let current_file = primary
+        .and_then(|p| p.current_file.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+    let pause_reason = primary
+        .and_then(|p| p.pause_reason.lock().ok().map(|g| g.clone()))
+        .unwrap_or_default();
+
+    let total_files = primary.map(|p| p.total_files.load(Ordering::Relaxed)).unwrap_or(0);
+    let done_files = primary.map(|p| p.done_files.load(Ordering::Relaxed)).unwrap_or(0);
+    let compressed_files = primary
+        .map(|p| p.compressed_files.load(Ordering::Relaxed))
+        .unwrap_or(0);
+    let skipped_files = primary.map(|p| p.skipped_files.load(Ordering::Relaxed)).unwrap_or(0);
+    let error_files = primary.map(|p| p.error_files.load(Ordering::Relaxed)).unwrap_or(0);
+    let total_bytes = primary.map(|p| p.total_bytes.load(Ordering::Relaxed)).unwrap_or(0);
+    let done_bytes = primary.map(|p| p.done_bytes.load(Ordering::Relaxed)).unwrap_or(0);
+    let saved_bytes = primary.map(|p| p.saved_bytes.load(Ordering::Relaxed)).unwrap_or(0);
+    let elapsed_ms = primary
+        .filter(|p| p.busy.load(Ordering::Relaxed))
+        .map(|p| mono_ms().saturating_sub(p.start_ms.load(Ordering::Relaxed)))
+        .unwrap_or(0);
+    let speed_bps = if elapsed_ms >= 200 {
+        done_bytes.saturating_mul(1000) / elapsed_ms
+    } else {
+        0
+    };
+
+    let mut jobs_arr = String::with_capacity(jobs.len() * 256 + 2);
+    jobs_arr.push('[');
+    for (i, j) in jobs.iter().enumerate() {
+        if i > 0 {
+            jobs_arr.push(',');
+        }
+        jobs_arr.push_str(&job_progress_to_json(j));
+    }
+    jobs_arr.push(']');
+
+    format!(
+        "{{\"kernel_compression\":{},\"userdata_compression\":{},\"compress_auto_reserve\":{},\"compr_written_blocks\":{},\"compr_saved_blocks\":{},\"compr_auto_reserved\":{},\"compr_new_inodes\":{},\"compress_percent\":{},\"battery_temp_mc\":{},\"busy\":{},\"paused\":{},\"pause_reason\":\"{}\",\"active_package\":\"{}\",\"active_action\":\"{}\",\"total_files\":{},\"done_files\":{},\"compressed_files\":{},\"skipped_files\":{},\"error_files\":{},\"total_bytes\":{},\"done_bytes\":{},\"saved_bytes\":{},\"elapsed_ms\":{},\"speed_bps\":{},\"current_file\":\"{}\",\"active_job_count\":{},\"max_concurrent_jobs\":{},\"active_jobs\":{}}}",
         kernel_support,
         userdata_support,
         auto_res_en != 0,
@@ -493,7 +599,19 @@ pub fn status_json(paused: bool, progress: &JobProgress) -> String {
         elapsed_ms,
         speed_bps,
         escape_json(&current_file),
+        jobs.len(),
+        max_concurrent,
+        jobs_arr,
     )
+}
+
+/// Reads system/kernel F2FS compression status and single-job progress as JSON.
+pub fn status_json(paused: bool, progress: &JobProgress) -> String {
+    if progress.busy.load(Ordering::Relaxed) {
+        status_json_multi(paused, &[progress], 1)
+    } else {
+        status_json_multi(paused, &[], 1)
+    }
 }
 
 fn discover_battery_thermal_path() -> Option<PathBuf> {
@@ -701,7 +819,35 @@ fn is_blocked_dir_name(name: &str) -> bool {
 
 #[derive(Default)]
 struct ProfileProbe {
-    found: Option<CompProfile>,
+    /// Distinct observed `(profile, total_uncomp_bytes, file_count)` buckets (typically 1-3).
+    entries: Vec<(CompProfile, u64, u64)>,
+}
+
+impl ProfileProbe {
+    fn record(&mut self, prof: CompProfile, bytes: u64) {
+        let weight = bytes.max(1);
+        for (p, b, c) in &mut self.entries {
+            if *p == prof {
+                *b = b.saturating_add(weight);
+                *c = c.saturating_add(1);
+                return;
+            }
+        }
+        self.entries.push((prof, weight, 1));
+    }
+
+    /// Returns the dominant on-disk compression profile weighted by compressed logical bytes
+    /// (tie-broken by file count), preventing a single stray LZ4 file from poisoning detection.
+    fn dominant(&self) -> Option<CompProfile> {
+        self.entries
+            .iter()
+            .max_by_key(|&&(_, bytes, count)| (bytes, count))
+            .map(|&(p, _, _)| p)
+    }
+
+    fn is_mixed(&self) -> bool {
+        self.entries.len() > 1
+    }
 }
 
 fn dir_has_compr_flag(dir: &Path) -> bool {
@@ -721,6 +867,7 @@ fn record_stat_file(
     logical_raw: u64,
     physical: u64,
     dir_has_compr: bool,
+    dir_sampled_prof: &mut Option<CompProfile>,
     probe: Option<&mut ProfileProbe>,
 ) {
     let Some(pr) = probe else {
@@ -734,18 +881,25 @@ fn record_stat_file(
         bucket.add_uncompressed(logical_raw, physical);
         return;
     }
-    // Directory already tagged FS_COMPR_FL and package profile already known: skip per-file ioctl
-    // so 70k-file compressed games stay ~1s total.
-    if dir_has_compr && pr.found.is_some() {
-        bucket.add_compressed(uncomp_disk, physical);
-        return;
+    // Directory already tagged FS_COMPR_FL and at least one compressed file in THIS directory has
+    // already been sampled: skip per-file ioctl so 70k-file compressed games stay ~1s total while
+    // still weighting every directory's profile accurately.
+    if dir_has_compr {
+        if let Some(dp) = *dir_sampled_prof {
+            pr.record(dp, uncomp_disk);
+            bucket.add_compressed(uncomp_disk, physical);
+            return;
+        }
     }
     // Verify genuine F2FS compression (filters out sparse uncompressed files like Spotify/AyuGram)
     // and capture real on-disk algorithm/level/cluster size.
     if let Ok(f) = OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path) {
         if let Ok(opt) = ioctl::get_compress_option_v2(f.as_raw_fd()) {
-            if pr.found.is_none() {
-                pr.found = CompProfile::from_v2_ioctl(opt);
+            if let Some(prof) = CompProfile::from_v2_ioctl(opt) {
+                pr.record(prof, uncomp_disk);
+                if dir_has_compr {
+                    *dir_sampled_prof = Some(prof);
+                }
             }
             bucket.add_compressed(uncomp_disk, physical);
             return;
@@ -761,6 +915,7 @@ fn stat_tree_into(dir: &Path, bucket: &mut ScopeBucket, mut probe: Option<&mut P
     } else {
         false
     };
+    let mut dir_sampled_prof: Option<CompProfile> = None;
     for ent in rd.flatten() {
         // Check d_type first (zero extra syscall!) to skip symlinks, FIFOs, and sockets
         // without triggering lstat() or SELinux getattr denials on app_data_file sockets/pipes.
@@ -781,6 +936,7 @@ fn stat_tree_into(dir: &Path, bucket: &mut ScopeBucket, mut probe: Option<&mut P
                         meta.len(),
                         meta.blocks() * 512,
                         dir_compr,
+                        &mut dir_sampled_prof,
                         probe.as_deref_mut(),
                     );
                 }
@@ -803,6 +959,7 @@ fn stat_tree_into(dir: &Path, bucket: &mut ScopeBucket, mut probe: Option<&mut P
                 meta.len(),
                 meta.blocks() * 512,
                 dir_compr,
+                &mut dir_sampled_prof,
                 probe.as_deref_mut(),
             );
         }
@@ -810,17 +967,18 @@ fn stat_tree_into(dir: &Path, bucket: &mut ScopeBucket, mut probe: Option<&mut P
 }
 
 /// Computes complete 6-bucket storage breakdown matching Android Settings App Info,
-/// verifying real F2FS compression (zero fake sparse-file savings) and real on-disk profile.
+/// verifying real F2FS compression (zero fake sparse-file savings) and dominant on-disk profile.
 pub fn compute_package_breakdown_with_profile(
     roots: &RootPaths,
     pkg: &str,
-) -> (PackageBreakdown, Option<CompProfile>) {
+) -> (PackageBreakdown, Option<CompProfile>, bool) {
     let mut bd = PackageBreakdown::default();
     let mut probe = ProfileProbe::default();
 
     // 1. /data/app/... -> apk_lib + art_oat
     if let Some(code_dir) = find_app_code_dir(roots, pkg) {
         let code_compr = dir_has_compr_flag(&code_dir);
+        let mut code_sampled_prof: Option<CompProfile> = None;
         if let Ok(rd) = fs::read_dir(&code_dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
@@ -843,6 +1001,7 @@ pub fn compute_package_breakdown_with_profile(
                         meta.len(),
                         meta.blocks() * 512,
                         code_compr,
+                        &mut code_sampled_prof,
                         Some(&mut probe),
                     );
                 }
@@ -854,6 +1013,7 @@ pub fn compute_package_breakdown_with_profile(
     let ext_root = roots.ext_data.join(pkg);
     if let Ok(rd) = fs::read_dir(&ext_root) {
         let ext_compr = dir_has_compr_flag(&ext_root);
+        let mut ext_sampled_prof: Option<CompProfile> = None;
         for ent in rd.flatten() {
             let p = ent.path();
             let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -877,6 +1037,7 @@ pub fn compute_package_breakdown_with_profile(
                     meta.len(),
                     meta.blocks() * 512,
                     ext_compr,
+                    &mut ext_sampled_prof,
                     Some(&mut probe),
                 );
             }
@@ -920,7 +1081,7 @@ pub fn compute_package_breakdown_with_profile(
         stat_tree_into(&user_de_root, &mut bd.cache_other, None);
     }
 
-    (bd, probe.found)
+    (bd, probe.dominant(), probe.is_mixed())
 }
 
 pub fn compute_package_breakdown(roots: &RootPaths, pkg: &str) -> PackageBreakdown {
@@ -1167,7 +1328,7 @@ pub fn stat_package_fast(
             .any(|s| s == pkg || s.starts_with(&format!("{pkg}:"))),
         None => is_package_running(roots, pkg),
     };
-    let (bd, detected_profile) = compute_package_breakdown_with_profile(roots, pkg);
+    let (bd, detected_profile, mixed_profile) = compute_package_breakdown_with_profile(roots, pkg);
     PackageStats {
         package: pkg.to_string(),
         is_running,
@@ -1177,6 +1338,7 @@ pub fn stat_package_fast(
         compressed_files: bd.total_compressed_files(),
         total_files: bd.total_files(),
         detected_profile,
+        mixed_profile,
         breakdown: bd,
         ..Default::default()
     }
@@ -1224,7 +1386,7 @@ pub fn scan_package(
     scopes: Scopes,
     policy: &Policy,
 ) -> PackageStats {
-    let (bd, detected_profile) = compute_package_breakdown_with_profile(roots, pkg);
+    let (bd, detected_profile, mixed_profile) = compute_package_breakdown_with_profile(roots, pkg);
     let mut stats = PackageStats {
         package: pkg.to_string(),
         is_running: is_package_running(roots, pkg),
@@ -1234,6 +1396,7 @@ pub fn scan_package(
         compressed_files: bd.total_compressed_files(),
         total_files: bd.total_files(),
         detected_profile,
+        mixed_profile,
         breakdown: bd,
         ..Default::default()
     };
@@ -1468,6 +1631,14 @@ fn run_compress_or_sync(
                         local.cancelled = true;
                         break;
                     }
+                    // Acquire a global CPU/IO permit BEFORE claiming a work item so multiple
+                    // concurrent apps dynamically share the 6 big/mid cores with zero tail-stall
+                    // and zero kernel ZSTD workspace oversubscription.
+                    let _permit = ctl.permits.map(|p| p.acquire());
+                    if check_cancel_or_pause(ctl) {
+                        local.cancelled = true;
+                        break;
+                    }
                     let i = idx_ref.fetch_add(1, Ordering::Relaxed);
                     if i >= items_ref.len() {
                         break;
@@ -1531,8 +1702,13 @@ fn run_compress_or_sync(
         }
     }
 
-    // Single filesystem sync ONCE at job completion (1 F2FS checkpoint instead of 2 per file!).
-    if rep.compressed_files > 0 || rep.released_files > 0 || rep.decompressed_files > 0 {
+    // Coalesced filesystem checkpoint: when multiple apps compress in parallel, only the last
+    // finishing job runs `syncfs` so concurrent apps never stall each other on per-app checkpoints!
+    let is_last_active = ctl
+        .active_jobs
+        .map(|a| a.load(Ordering::Acquire) <= 1)
+        .unwrap_or(true);
+    if is_last_active && (rep.compressed_files > 0 || rep.released_files > 0 || rep.decompressed_files > 0) {
         if let Ok(f) = File::open(&roots.data_app) {
             ioctl::sync_filesystem(f.as_raw_fd());
         }
@@ -1620,6 +1796,14 @@ pub fn decompress_package(
                         local.cancelled = true;
                         break;
                     }
+                    // Acquire a global CPU/IO permit BEFORE claiming a work item so multiple
+                    // concurrent apps dynamically share the 6 big/mid cores with zero tail-stall
+                    // and zero kernel ZSTD workspace oversubscription.
+                    let _permit = ctl.permits.map(|p| p.acquire());
+                    if check_cancel_or_pause(ctl) {
+                        local.cancelled = true;
+                        break;
+                    }
                     let i = idx_ref.fetch_add(1, Ordering::Relaxed);
                     if i >= items_ref.len() {
                         break;
@@ -1657,7 +1841,11 @@ pub fn decompress_package(
         }
     }
 
-    if rep.decompressed_files > 0 {
+    let is_last_active = ctl
+        .active_jobs
+        .map(|a| a.load(Ordering::Acquire) <= 1)
+        .unwrap_or(true);
+    if is_last_active && rep.decompressed_files > 0 {
         if let Ok(f) = File::open(&roots.data_app) {
             ioctl::sync_filesystem(f.as_raw_fd());
         }
@@ -2353,5 +2541,27 @@ mod tests {
         assert!(!ext_dir.join(".bundle.padat.123.2.tmp").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn profile_probe_picks_dominant_by_bytes_and_flags_mixed() {
+        let mut p = ProfileProbe::default();
+        assert_eq!(p.dominant(), None);
+        assert!(!p.is_mixed());
+
+        let zstd9 = CompProfile {
+            algo: CompAlgo::Zstd,
+            level: 9,
+            cluster_kb: 128,
+        };
+        // Even if a small stray LZ4 file is encountered first, larger ZSTD files must win.
+        p.record(CompProfile::FAST, 32 * 1024);
+        assert_eq!(p.dominant(), Some(CompProfile::FAST));
+        assert!(!p.is_mixed());
+
+        p.record(zstd9, 4 * 1024 * 1024);
+        p.record(zstd9, 2 * 1024 * 1024);
+        assert_eq!(p.dominant(), Some(zstd9));
+        assert!(p.is_mixed());
     }
 }

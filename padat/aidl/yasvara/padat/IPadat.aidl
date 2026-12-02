@@ -52,6 +52,9 @@ interface IPadat {
     /** Pauses or resumes active background compression (e.g. game launch or thermal throttle). */
     oneway void setPaused(boolean paused);
 
-    /** Cancels the currently running compression/decompression job at the next chunk boundary. */
+    /** Cancels all currently running compression/decompression jobs at the next chunk boundary. */
     oneway void cancelJob();
+
+    /** Cancels a single active package job without interrupting other parallel jobs. */
+    oneway void cancelPackage(in @utf8InCpp String pkg);
 }

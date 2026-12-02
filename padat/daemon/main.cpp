@@ -31,7 +31,7 @@ using android::sp;
 using android::binder::LazyServiceRegistrar;
 using android::binder::Status;
 
-constexpr int64_t kIdleExitSeconds = 20;
+constexpr int64_t kIdleExitSeconds = 30;
 
 int64_t monoNowSec() {
     using namespace std::chrono;
@@ -216,6 +216,15 @@ public:
         return Status::ok();
     }
 
+    Status cancelPackage(const std::string& pkg) override {
+        if (!callerAuthorized()) {
+            return Status::fromExceptionCode(Status::EX_SECURITY, "padatd: unauthorized caller");
+        }
+        touch();
+        padat_cancel_package(pkg.c_str());
+        return Status::ok();
+    }
+
 private:
     void touch() { mLastActivitySec.store(monoNowSec(), std::memory_order_relaxed); }
 
@@ -228,10 +237,10 @@ private:
 int main() {
     android::base::InitLogging(nullptr, android::base::LogdLogger(android::base::SYSTEM));
 
-    // Allow 4 concurrent Binder threads so `statusJson`, `setPaused`, `cancelJob`,
-    // `applyDirProfile`, and `getPolicyJson` never queue behind long compression/sync jobs.
+    // Allow 8 concurrent Binder threads so up to 3 parallel compress/decompress RPCs never
+    // block `statusJson`, `setPaused`, `cancelJob`, `cancelPackage`, `applyDirProfile`, or policy I/O.
     sp<ProcessState> ps(ProcessState::self());
-    ps->setThreadPoolMaxThreadCount(4);
+    ps->setThreadPoolMaxThreadCount(8);
     ps->startThreadPool();
 
     auto service = sp<PadatBinderService>::make();
@@ -248,8 +257,16 @@ int main() {
             std::this_thread::sleep_for(std::chrono::seconds(5));
             if (service->isIdleForExit()) {
                 mallopt(M_PURGE, 0);
-                (void)LazyServiceRegistrar::getInstance().tryUnregister();
-                LOG(INFO) << "padatd idle exit (0 KB idle)";
+                const bool unregistered = LazyServiceRegistrar::getInstance().tryUnregister();
+                // Re-verify idle state after unregister attempt so an incoming RPC is never cut off.
+                if (!service->isIdleForExit()) {
+                    if (unregistered) {
+                        (void)LazyServiceRegistrar::getInstance().registerService(
+                                service, "yasvara.padat");
+                    }
+                    continue;
+                }
+                LOG(INFO) << "padatd idle exit (0 KB idle, unregistered=" << unregistered << ")";
                 _exit(0);
             }
         }
