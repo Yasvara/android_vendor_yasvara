@@ -1,4 +1,13 @@
 __pycache__/
 *.pyc
 target/
+**/target/
+build/
+.gradle/
+*.rlib
+*.rmeta
+*.o
+*.d
+.DS_Store
+
 
