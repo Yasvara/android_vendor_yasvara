@@ -17,12 +17,16 @@ use std::thread;
 use std::time::Duration;
 
 use crate::codec::{register_bz2_decoder, register_xz_decoder, register_zstd_decoder, DecompressFn};
-use crate::cow_ota::{run_ota, OtaEnvironment, OtaPhase, OtaProgress};
+use crate::cow_ota::{
+    find_active_vab_snapshot_device, run_ota, OtaEnvironment, OtaPhase, OtaProgress,
+};
 use crate::crypto::{
     register_platform_rsa_verifier, register_platform_sha256, PlatformRsaVerifyFn,
     PlatformSha256FinalFn, PlatformSha256InitFn, PlatformSha256OneshotFn, PlatformSha256UpdateFn,
 };
-use crate::lp::{parse_geometry, parse_slot_metadata, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR};
+use crate::lp::{
+    merge_intervals, parse_geometry, parse_slot_metadata, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
+};
 use crate::overlay::{clean_overlays, inspect_overlays, DEFAULT_OVERLAY_ROOT, DEFAULT_PROC_MOUNTS};
 use crate::slot::{
     json_escape, write_recovery_theme_atomic, BootControlOps, OtaOptions, RecoveryThemeSeed,
@@ -259,6 +263,13 @@ pub fn build_slot_info_json(env: &OtaEnvironment, bootctl: &dyn BootControlOps) 
     let b_ok = bootctl.is_slot_successful(1).unwrap_or(false);
     let merge = bootctl.snapshot_merge_status();
 
+    let ovl = inspect_overlays(&env.proc_mounts_path, &env.scratch_overlay_root);
+    let cur_suf = if cur == 0 { "_a" } else { "_b" };
+    let other_suf = if cur == 0 { "_b" } else { "_a" };
+    let cow_live = merge != "none"
+        || find_active_vab_snapshot_device(&env.mapper_dir, &env.proc_mounts_path, other_suf)
+            .is_some();
+
     let mut super_total = 0u64;
     let mut super_active_used = 0u64;
     let mut super_free = 0u64;
@@ -270,24 +281,49 @@ pub fn build_slot_info_json(env: &OtaEnvironment, bootctl: &dyn BootControlOps) 
             if let Ok(geom) = parse_geometry(&hdr) {
                 if let Ok(meta) = parse_slot_metadata(&hdr, &geom, cur) {
                     super_total = meta.super_size_bytes();
-                    active_parts = meta.partitions.len();
-                    let cur_suf = if cur == 0 { "_a" } else { "_b" };
+                    let first_sector = meta
+                        .block_devices
+                        .first()
+                        .map(|b| b.first_logical_sector)
+                        .unwrap_or(0);
+                    let super_sectors = super_total / LP_SECTOR_SIZE;
+                    let mut occupied: Vec<(u64, u64)> = Vec::new();
                     for p in &meta.partitions {
-                        if p.name.ends_with(cur_suf) || p.name == "scratch" {
+                        let is_cow = meta.is_cow_partition(p);
+                        if !is_cow {
+                            active_parts += 1;
+                        }
+                        let is_used = if is_cow {
+                            cow_live
+                        } else if p.name == "scratch" {
+                            ovl.scratch_mounted
+                        } else {
+                            p.name.ends_with(cur_suf) || !p.name.ends_with(other_suf)
+                        };
+                        if is_used {
                             for e in meta.partition_extents(p) {
-                                if e.target_type == LP_TARGET_TYPE_LINEAR {
-                                    super_active_used += e.num_sectors * LP_SECTOR_SIZE;
+                                if e.target_type == LP_TARGET_TYPE_LINEAR && e.target_source == 0 {
+                                    let s = e.target_data.max(first_sector);
+                                    let end = (e.target_data + e.num_sectors).min(super_sectors);
+                                    if s < end {
+                                        occupied.push((s, end));
+                                    }
                                 }
                             }
                         }
                     }
+                    let merged_sectors: u64 = merge_intervals(occupied)
+                        .into_iter()
+                        .map(|(s, e)| e - s)
+                        .sum();
+                    let reserved_bytes = first_sector.min(super_sectors) * LP_SECTOR_SIZE;
+                    super_active_used = reserved_bytes + merged_sectors * LP_SECTOR_SIZE;
                     super_free = super_total.saturating_sub(super_active_used);
                 }
             }
         }
     }
 
-    let ovl = inspect_overlays(&env.proc_mounts_path, &env.scratch_overlay_root);
     format!(
         "{{\"version\":\"{}\",\"current_slot\":{},\"current_suffix\":\"{}\",\
          \"active_boot_slot\":{},\"slot_a_bootable\":{},\"slot_a_successful\":{},\

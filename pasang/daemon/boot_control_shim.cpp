@@ -117,7 +117,12 @@ int32_t hook_snapshot_merge_status() {
 
 ssize_t hook_zstd_decompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t dst_cap) {
     if (!src || !dst) return -22;
-    size_t ret = ZSTD_decompress(dst, dst_cap, src, src_len);
+    // Reuse a per-thread ZSTD_DCtx (~128 KiB) across the ~2,800+ payload ops to avoid
+    // thousands of malloc/free + context-init cycles on worker threads.
+    thread_local std::unique_ptr<ZSTD_DCtx, decltype(&ZSTD_freeDCtx)> dctx(
+        ZSTD_createDCtx(), ZSTD_freeDCtx);
+    size_t ret = dctx ? ZSTD_decompressDCtx(dctx.get(), dst, dst_cap, src, src_len)
+                      : ZSTD_decompress(dst, dst_cap, src, src_len);
     if (ZSTD_isError(ret)) {
         LOG(ERROR) << "ZSTD_decompress failed: " << ZSTD_getErrorName(ret);
         return -5;

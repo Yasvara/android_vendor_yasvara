@@ -12,15 +12,15 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
 use crate::avb;
 use crate::codec::decode_op_into;
 use crate::crypto::{hex_encode, sha256_bytes, sha256_prefix16, verify_metadata_signatures, Sha256};
-use crate::dedup::{build_extent_alias_runs, ActiveBlockIndex, BlockKey};
+use crate::dedup::{build_extent_alias_runs, zero_block_key, ActiveBlockIndex, BlockKey};
 use crate::lp::{
     align_up, parse_geometry, parse_slot_metadata, plan_ota_inactive_slot, slot_suffix,
     ExtentLimits, LogicalRun, LpExtent, LpMetadata, OtaPartitionExtentSpec, OtaSuperPlan,
@@ -38,6 +38,7 @@ use crate::slot::{
 pub struct OtaEnvironment {
     pub super_device: PathBuf,
     pub by_name_dir: PathBuf,
+    pub mapper_dir: PathBuf,
     pub metadata_dir: PathBuf,
     pub scratch_overlay_root: PathBuf,
     pub proc_mounts_path: PathBuf,
@@ -54,6 +55,7 @@ impl OtaEnvironment {
         Self {
             super_device: PathBuf::from("/dev/block/by-name/super"),
             by_name_dir: PathBuf::from("/dev/block/by-name"),
+            mapper_dir: PathBuf::from("/dev/block/mapper"),
             metadata_dir: PathBuf::from("/metadata/pasang"),
             scratch_overlay_root: PathBuf::from("/mnt/scratch/overlay"),
             proc_mounts_path: PathBuf::from("/proc/mounts"),
@@ -62,6 +64,51 @@ impl OtaEnvironment {
             ab_partitions: read_ab_ota_partitions(),
         }
     }
+}
+
+/// Inspect `/dev/block/mapper` and `/proc/mounts` for an actively mapped Virtual A/B snapshot
+/// (merging, unverified, or an in-progress `update_engine` write targeting `target_suffix`).
+///
+/// Note: After a VAB merge finishes (`Update state: none`), `first_stage_mount` still creates
+/// idle unmounted `<part><active_suffix>-cow` dm-linear nodes because AOSP `libsnapshot` leaves
+/// `Group: cow` entries in `super` until the next OTA. Those idle active-slot `-cow` nodes are
+/// safe to reclaim; active snapshots always create `-base`, `-src`, `-user-cow`, `-cow-img`,
+/// `-inner`, or `<target_suffix>-cow` mapper nodes.
+pub(crate) fn find_active_vab_snapshot_device(
+    mapper_dir: &Path,
+    proc_mounts_path: &Path,
+    target_suffix: &str,
+) -> Option<String> {
+    let target_cow_suffix = format!("{target_suffix}-cow");
+    if let Ok(rd) = fs::read_dir(mapper_dir) {
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        for name in names {
+            if name.ends_with("-base")
+                || name.ends_with("-src")
+                || name.ends_with("-user-cow")
+                || name.ends_with("-cow-img")
+                || name.ends_with("-inner")
+                || name.ends_with(&target_cow_suffix)
+            {
+                return Some(name);
+            }
+        }
+    }
+    if let Ok(mounts) = fs::read_to_string(proc_mounts_path) {
+        for line in mounts.lines() {
+            let Some(src) = line.split_whitespace().next() else {
+                continue;
+            };
+            if src.ends_with("-cow") || src.ends_with("-user-cow") || src.ends_with("-cow-img") {
+                return Some(src.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn read_ab_ota_partitions() -> Vec<String> {
@@ -382,533 +429,755 @@ pub struct OtaApplyResult {
     pub committed_slot: u32,
 }
 
-/// Stream-decode a partition's operations across up to 8 worker threads (~32 MiB peak RAM!)
-/// using lock-free `pread` (`FileExt::read_at`) to verify blob SHA-256, decompress ZSTD/XZ/BZ2,
-/// and compute all 4 KiB block keys in parallel without buffering the full partition image!
-fn stream_index_partition_blocks(
-    payload_file: &mut File,
-    manifest: &PayloadManifest,
-    pu: &PartitionUpdate,
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<BlockKey>, String> {
-    let bs = manifest.block_size as usize;
-    let total_blocks = (align_up(pu.new_info.size, manifest.block_size) / manifest.block_size) as usize;
-    let zkey = crate::dedup::zero_block_key();
-    let keys = vec![zkey; total_blocks];
+/// Default double-buffered read chunk size for pipelined extent & partition scans (4 MiB).
+const SCAN_CHUNK: u64 = 4 * 1024 * 1024;
 
-    #[cfg(unix)]
-    {
-        let workers = thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 8))
-            .unwrap_or(4)
-            .min(pu.operations.len().max(1));
-        if workers > 1 && pu.operations.len() > 1 {
-            let next_op = AtomicUsize::new(0);
-            let first_err: Mutex<Option<String>> = Mutex::new(None);
-            let keys_mu: Mutex<Vec<BlockKey>> = Mutex::new(keys);
-            let file_ref: &File = &*payload_file;
+#[derive(Clone, Copy)]
+struct ProgressCtx<'a> {
+    state: Option<&'a Mutex<OtaProgress>>,
+    started: Instant,
+}
 
-            let read_exact_at = |offset: u64, dst: &mut [u8]| -> std::io::Result<()> {
-                let mut pos = 0usize;
-                while pos < dst.len() {
-                    let n = file_ref.read_at(&mut dst[pos..], offset + pos as u64)?;
-                    if n == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "unexpected EOF in payload",
-                        ));
-                    }
-                    pos += n;
-                }
-                Ok(())
-            };
-
-            thread::scope(|s| {
-                for _ in 0..workers {
-                    s.spawn(|| {
-                        let mut blob_buf: Vec<u8> = Vec::new();
-                        let mut op_buf: Vec<u8> = Vec::new();
-                        let mut local_pairs: Vec<(usize, BlockKey)> = Vec::new();
-                        loop {
-                            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some("OTA cancelled by user".into());
-                                }
-                                break;
-                            }
-                            if first_err.lock().unwrap().is_some() {
-                                break;
-                            }
-                            let oi = next_op.fetch_add(1, Ordering::Relaxed);
-                            if oi >= pu.operations.len() {
-                                break;
-                            }
-                            let op = &pu.operations[oi];
-                            if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
-                                continue;
-                            }
-                            if op.op_type == OpType::SourceCopy {
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(format!(
-                                        "{}: op#{oi} SOURCE_COPY requires delta base (use full payload or .pidx Range)",
-                                        pu.name
-                                    ));
-                                }
-                                break;
-                            }
-
-                            let dst_bytes = (op.total_dst_blocks() as usize) * bs;
-                            blob_buf.resize(op.data_length as usize, 0);
-                            if let Err(e) =
-                                read_exact_at(manifest.data_blob_offset + op.data_offset, &mut blob_buf)
-                            {
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(format!("read blob {} op#{oi}: {e}", pu.name));
-                                }
-                                break;
-                            }
-                            if let Some(exp_hash) = op.data_sha256 {
-                                if sha256_bytes(&blob_buf) != exp_hash {
-                                    let mut g = first_err.lock().unwrap();
-                                    if g.is_none() {
-                                        *g = Some(format!(
-                                            "{}: op#{oi} blob SHA-256 mismatch (corrupt OTA file)",
-                                            pu.name
-                                        ));
-                                    }
-                                    break;
-                                }
-                            }
-                            op_buf.resize(dst_bytes, 0);
-                            if let Err(e) = decode_op_into(op.op_type, &blob_buf, &mut op_buf) {
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(format!("{} op#{oi}: {e}", pu.name));
-                                }
-                                break;
-                            }
-
-                            local_pairs.clear();
-                            let mut pos = 0usize;
-                            for ext in &op.dst_extents {
-                                for b in 0..ext.num_blocks as usize {
-                                    let blk_idx = ext.start_block as usize + b;
-                                    if blk_idx < total_blocks && pos + bs <= op_buf.len() {
-                                        local_pairs.push((blk_idx, sha256_prefix16(&op_buf[pos..pos + bs])));
-                                    }
-                                    pos += bs;
-                                }
-                            }
-                            if !local_pairs.is_empty() {
-                                let mut kg = keys_mu.lock().unwrap();
-                                for &(idx, key) in &local_pairs {
-                                    kg[idx] = key;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-
-            if let Some(err) = first_err.into_inner().unwrap() {
-                return Err(err);
+impl ProgressCtx<'_> {
+    fn update(&self, f: impl FnOnce(&mut OtaProgress)) {
+        if let Some(p) = self.state {
+            if let Ok(mut g) = p.lock() {
+                g.elapsed_ms = self.started.elapsed().as_millis() as u64;
+                f(&mut g);
             }
-            return Ok(keys_mu.into_inner().unwrap());
         }
     }
+}
 
-    // Single-threaded fallback
-    let mut keys = keys;
-    let mut op_buf: Vec<u8> = Vec::new();
-    let mut blob_buf: Vec<u8> = Vec::new();
+fn set_first_error(slot: &Mutex<Option<String>>, msg: String) {
+    let mut g = slot.lock().unwrap();
+    if g.is_none() {
+        *g = Some(msg);
+    }
+}
 
-    for (oi, op) in pu.operations.iter().enumerate() {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("OTA cancelled by user".into());
-        }
-        if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
-            continue;
-        }
-        if op.op_type == OpType::SourceCopy {
-            return Err(format!(
-                "{}: op#{oi} SOURCE_COPY requires delta base (use full payload or .pidx Range)",
-                pu.name
+#[cfg(unix)]
+fn read_exact_at(file: &File, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let mut pos = 0usize;
+    while pos < dst.len() {
+        let n = file.read_at(&mut dst[pos..], offset + pos as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF",
             ));
         }
-
-        let dst_bytes = (op.total_dst_blocks() as usize) * bs;
-        blob_buf.resize(op.data_length as usize, 0);
-        payload_file
-            .seek(SeekFrom::Start(manifest.data_blob_offset + op.data_offset))
-            .map_err(|e| format!("seek blob {} op#{oi}: {e}", pu.name))?;
-        payload_file
-            .read_exact(&mut blob_buf)
-            .map_err(|e| format!("read blob {} op#{oi}: {e}", pu.name))?;
-
-        if let Some(exp_hash) = op.data_sha256 {
-            if sha256_bytes(&blob_buf) != exp_hash {
-                return Err(format!(
-                    "{}: op#{oi} blob SHA-256 mismatch (corrupt OTA file)",
-                    pu.name
-                ));
-            }
-        }
-
-        op_buf.resize(dst_bytes, 0);
-        decode_op_into(op.op_type, &blob_buf, &mut op_buf)
-            .map_err(|e| format!("{} op#{oi}: {e}", pu.name))?;
-
-        let mut pos = 0usize;
-        for ext in &op.dst_extents {
-            for b in 0..ext.num_blocks as usize {
-                let blk_idx = ext.start_block as usize + b;
-                if blk_idx < keys.len() && pos + bs <= op_buf.len() {
-                    keys[blk_idx] = sha256_prefix16(&op_buf[pos..pos + bs]);
-                }
-                pos += bs;
-            }
-        }
+        pos += n;
     }
-    Ok(keys)
+    Ok(())
 }
 
-/// Stream-write ONLY the non-aliased `write_segments` of a dynamic partition directly from
-/// `payload_file` into `super_rw` using ~2 MiB peak RAM (skipping decode completely for any
-/// operation whose blocks are 100% aliased or zeroed!).
-fn stream_write_dynamic_partition(
-    payload_file: &mut File,
-    super_rw: &mut File,
-    manifest: &PayloadManifest,
-    pu: &PartitionUpdate,
-    write_segments: &[crate::lp::PhysicalWriteSegment],
-    total_written: &mut u64,
-    total_bytes_to_write: u64,
-    write_start: Instant,
-    update_prog: &dyn Fn(&dyn Fn(&mut OtaProgress)),
+#[cfg(unix)]
+fn write_zeros_at(file: &File, mut offset: u64, mut len: u64, zero: &[u8]) -> std::io::Result<()> {
+    while len > 0 {
+        let n = len.min(zero.len() as u64) as usize;
+        file.write_all_at(&zero[..n], offset)?;
+        offset += n as u64;
+        len -= n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> std::io::Result<()> {
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at(_file: &File, _dst: &mut [u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positional read requires unix",
+    ))
+}
+
+#[cfg(not(unix))]
+fn write_all_at(_file: &File, _buf: &[u8], _offset: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positional write requires unix",
+    ))
+}
+
+#[cfg(not(unix))]
+fn write_zeros_at(_file: &File, _offset: u64, _len: u64, _zero: &[u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "positional write requires unix",
+    ))
+}
+
+#[inline]
+fn ensure_buf(buf: &mut Vec<u8>, len: usize) {
+    if buf.len() < len {
+        buf.resize(len, 0);
+    }
+}
+
+#[inline]
+fn is_all_zero(blk: &[u8]) -> bool {
+    let rem = blk.len() % 8;
+    let body = &blk[..blk.len() - rem];
+    let tail = &blk[blk.len() - rem..];
+    body.chunks_exact(8)
+        .all(|c| u64::from_ne_bytes(c.try_into().unwrap()) == 0)
+        && tail.iter().all(|&b| b == 0)
+}
+
+#[derive(Debug, Clone)]
+struct ScanChunk {
+    off: u64,
+    len: usize,
+    hash_len: usize,
+    key_sector: Option<u64>,
+    zero: bool,
+}
+
+#[derive(Debug, Default)]
+struct ScanResult {
+    full_hash: Option<[u8; 32]>,
+    keys: Vec<(BlockKey, u64)>,
+}
+
+fn block_keys_into(data: &[u8], sec0: u64, out: &mut Vec<(BlockKey, u64)>) {
+    for (bi, blk) in data.chunks_exact(LP_BLOCK_SIZE as usize).enumerate() {
+        if !is_all_zero(blk) {
+            out.push((
+                sha256_prefix16(blk),
+                sec0 + (bi as u64) * LP_SECTORS_PER_BLOCK,
+            ));
+        }
+    }
+}
+
+fn read_scan_chunk(file: &File, c: &ScanChunk, buf: &mut Vec<u8>) -> Result<(), String> {
+    if c.zero {
+        ensure_buf(buf, c.len);
+        buf[..c.len].fill(0);
+    } else if c.len > 0 {
+        ensure_buf(buf, c.len);
+        read_exact_at(file, &mut buf[..c.len], c.off)
+            .map_err(|e| format!("read @{}: {e}", c.off))?;
+    }
+    Ok(())
+}
+
+/// Pipelined single-pass reader over `(is_zero, offset_bytes, len_bytes, key_start_sector)`.
+/// Spawns at most 1 persistent reader thread (and 1 persistent SHA-256 thread when both
+/// full-image hash and 4 KiB block keys are needed) across all chunks — zero per-chunk spawns.
+fn scan_byte_ranges(
+    file: &File,
+    ranges: &[(bool, u64, u64, Option<u64>)],
+    hash_size: Option<u64>,
+    _key_workers: usize,
     cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
-    if write_segments.is_empty() {
-        return Ok(());
+) -> Result<ScanResult, String> {
+    let mut chunks = Vec::new();
+    let mut rem_hash = hash_size.unwrap_or(0);
+    let mut total_blocks = 0usize;
+
+    for &(zero, base_off, total_len, key_sec_base) in ranges {
+        let mut done = 0u64;
+        while done < total_len {
+            let len = (total_len - done).min(SCAN_CHUNK);
+            let h = len.min(rem_hash);
+            rem_hash -= h;
+            if key_sec_base.is_none() && h == 0 {
+                done += len;
+                continue;
+            }
+            let read_len = if zero {
+                0
+            } else if key_sec_base.is_some() {
+                len
+            } else {
+                h
+            };
+            if key_sec_base.is_some() {
+                total_blocks += (len / LP_BLOCK_SIZE) as usize;
+            }
+            chunks.push(ScanChunk {
+                off: base_off + done,
+                len: read_len as usize,
+                hash_len: h as usize,
+                key_sector: key_sec_base.map(|s| s + done / LP_SECTOR_SIZE),
+                zero,
+            });
+            done += len;
+        }
     }
-    let bs = manifest.block_size;
-    let bs_u = bs as usize;
-
-    // Build compact block -> super_byte_offset map ONLY for blocks that actually need writing.
-    let total_blocks = (align_up(pu.new_info.size, bs) / bs) as usize;
-    let mut blk_to_super: Vec<u64> = vec![u64::MAX; total_blocks];
-    for seg in write_segments {
-        let start_blk = (seg.logical_byte_offset / bs) as usize;
-        let nblks = (seg.length_bytes / bs) as usize;
-        for i in 0..nblks {
-            if start_blk + i < blk_to_super.len() {
-                blk_to_super[start_blk + i] = seg.super_byte_offset + (i as u64) * bs;
-            }
-        }
+    if hash_size.is_some() && rem_hash != 0 {
+        return Err(format!("Extents shorter than partition size by {rem_hash} bytes"));
     }
 
-    let mut blob_buf: Vec<u8> = Vec::new();
-    let mut op_buf: Vec<u8> = Vec::new();
-    let zero_blk = vec![0u8; bs_u];
+    let mut keys: Vec<(BlockKey, u64)> = Vec::with_capacity(total_blocks);
 
-    for (oi, op) in pu.operations.iter().enumerate() {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("OTA cancelled by user".into());
-        }
-        // Check if ANY block in this op maps to a physical write segment; if none, skip decoding!
-        let needs_any = op.dst_extents.iter().any(|ext| {
-            let s = ext.start_block as usize;
-            let e = (s + ext.num_blocks as usize).min(blk_to_super.len());
-            blk_to_super[s..e].iter().any(|&p| p != u64::MAX)
-        });
-        if !needs_any {
-            continue;
-        }
-
-        if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
-            for ext in &op.dst_extents {
-                for b in 0..ext.num_blocks as usize {
-                    let blk_idx = ext.start_block as usize + b;
-                    if blk_idx < blk_to_super.len() && blk_to_super[blk_idx] != u64::MAX {
-                        super_rw
-                            .seek(SeekFrom::Start(blk_to_super[blk_idx]))
-                            .map_err(|e| format!("seek super zero: {e}"))?;
-                        super_rw
-                            .write_all(&zero_blk)
-                            .map_err(|e| format!("write super zero: {e}"))?;
-                        blk_to_super[blk_idx] = u64::MAX;
-                        *total_written += bs;
-                    }
-                }
+    // Inline path for 0/1 chunk or pure-hash reads: zero thread spawn / channel overhead,
+    // relying on kernel sequential readahead when multiple partitions run in parallel.
+    if chunks.len() <= 1 || total_blocks == 0 {
+        let mut sha = hash_size.map(|_| Sha256::new());
+        let mut buf = Vec::new();
+        for c in &chunks {
+            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                return Err("OTA cancelled by user".into());
             }
-            continue;
-        }
-
-        let dst_bytes = (op.total_dst_blocks() as usize) * bs_u;
-        blob_buf.resize(op.data_length as usize, 0);
-        payload_file
-            .seek(SeekFrom::Start(manifest.data_blob_offset + op.data_offset))
-            .map_err(|e| format!("seek blob {} op#{oi}: {e}", pu.name))?;
-        payload_file
-            .read_exact(&mut blob_buf)
-            .map_err(|e| format!("read blob {} op#{oi}: {e}", pu.name))?;
-        if let Some(exp_hash) = op.data_sha256 {
-            if sha256_bytes(&blob_buf) != exp_hash {
-                return Err(format!("{}: op#{oi} blob SHA-256 mismatch", pu.name));
-            }
-        }
-
-        op_buf.resize(dst_bytes, 0);
-        decode_op_into(op.op_type, &blob_buf, &mut op_buf)
-            .map_err(|e| format!("{} op#{oi}: {e}", pu.name))?;
-
-        // Coalesce contiguous runs of blocks inside this op to issue big sequential writes!
-        let mut src_off = 0usize;
-        for ext in &op.dst_extents {
-            let mut b = 0usize;
-            let n = ext.num_blocks as usize;
-            while b < n {
-                let blk_idx = ext.start_block as usize + b;
-                let super_off = if blk_idx < blk_to_super.len() {
-                    blk_to_super[blk_idx]
+            read_scan_chunk(file, c, &mut buf)?;
+            if let Some(h) = sha.as_mut() {
+                if c.zero {
+                    h.update_zeros(c.hash_len as u64);
                 } else {
-                    u64::MAX
-                };
-                if super_off == u64::MAX {
-                    b += 1;
-                    src_off += bs_u;
-                    continue;
+                    h.update(&buf[..c.hash_len]);
                 }
-                // Extend contiguous run in both logical op_buf and physical super_off
-                let run_start_src = src_off;
-                let mut run_blks = 1usize;
-                while b + run_blks < n {
-                    let next_idx = ext.start_block as usize + b + run_blks;
-                    if next_idx < blk_to_super.len()
-                        && blk_to_super[next_idx] == super_off + (run_blks as u64) * bs
-                    {
-                        run_blks += 1;
+            }
+            if let Some(sec0) = c.key_sector {
+                block_keys_into(&buf[..c.len], sec0, &mut keys);
+            }
+        }
+        return Ok(ScanResult {
+            full_hash: sha.map(|h| h.finalize()),
+            keys,
+        });
+    }
+
+    let want_both = hash_size.is_some() && total_blocks > 0;
+    let nbufs = if want_both { 3usize } else { 2usize };
+    let (read_tx, read_rx) = mpsc::sync_channel::<Result<(usize, Vec<u8>), String>>(nbufs);
+    let (free_tx, free_rx) = mpsc::sync_channel::<Vec<u8>>(nbufs + 1);
+    for _ in 0..nbufs {
+        let _ = free_tx.send(Vec::new());
+    }
+
+    let full_hash: Result<Option<[u8; 32]>, String> = thread::scope(|s| {
+        let chunks_ref = &chunks;
+        s.spawn(move || {
+            for (ci, c) in chunks_ref.iter().enumerate() {
+                if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    let _ = read_tx.send(Err("OTA cancelled by user".into()));
+                    return;
+                }
+                let Ok(mut buf) = free_rx.recv() else {
+                    return;
+                };
+                if let Err(e) = read_scan_chunk(file, c, &mut buf) {
+                    let _ = read_tx.send(Err(e));
+                    return;
+                }
+                if read_tx.send(Ok((ci, buf))).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let sha_pair = if want_both {
+            let (sha_tx, sha_rx) = mpsc::sync_channel::<(usize, bool, Arc<Vec<u8>>)>(1);
+            let free_tx_sha = free_tx.clone();
+            let handle = s.spawn(move || {
+                let mut h = Sha256::new();
+                while let Ok((hlen, zero, arc_buf)) = sha_rx.recv() {
+                    if zero {
+                        h.update_zeros(hlen as u64);
                     } else {
-                        break;
+                        h.update(&arc_buf[..hlen]);
+                    }
+                    if let Ok(b) = Arc::try_unwrap(arc_buf) {
+                        let _ = free_tx_sha.try_send(b);
                     }
                 }
-                let run_bytes = run_blks * bs_u;
-                super_rw
-                    .seek(SeekFrom::Start(super_off))
-                    .map_err(|e| format!("seek super@{super_off}: {e}"))?;
-                super_rw
-                    .write_all(&op_buf[run_start_src..run_start_src + run_bytes])
-                    .map_err(|e| format!("write super {}: {e}", pu.name))?;
-                for r in 0..run_blks {
-                    blk_to_super[ext.start_block as usize + b + r] = u64::MAX;
-                }
-                *total_written += run_bytes as u64;
-                b += run_blks;
-                src_off += run_bytes;
-            }
-        }
-
-        let elapsed_s = write_start.elapsed().as_secs_f64().max(0.001);
-        let written_now = *total_written;
-        let bps = (written_now as f64 / elapsed_s) as u64;
-        let eta = if bps > 0 && total_bytes_to_write > written_now {
-            ((total_bytes_to_write - written_now) / bps) as i64
+                h.finalize()
+            });
+            Some((sha_tx, handle))
         } else {
-            0
+            None
         };
-        update_prog(&|g| {
-            g.bytes_written = written_now;
-            g.speed_bps = bps;
-            g.eta_seconds = eta;
-        });
-    }
 
-    // Zero-fill any allocated blocks not explicitly covered by a payload op (e.g. sparse tail holes).
-    let mut b = 0usize;
-    while b < blk_to_super.len() {
-        let super_off = blk_to_super[b];
-        if super_off == u64::MAX {
-            b += 1;
-            continue;
+        let mut sha = if !want_both {
+            hash_size.map(|_| Sha256::new())
+        } else {
+            None
+        };
+
+        let mut loop_res: Result<(), String> = Ok(());
+        for c in chunks_ref {
+            if cancel.is_some_and(|f| f.load(Ordering::Acquire)) {
+                loop_res = Err("OTA cancelled by user".into());
+                break;
+            }
+            let (_, buf) = match read_rx.recv() {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
+                    loop_res = Err(e);
+                    break;
+                }
+                Err(_) => {
+                    loop_res = Err("reader thread terminated".into());
+                    break;
+                }
+            };
+
+            if let Some((ref sha_tx, _)) = sha_pair {
+                let arc = Arc::new(buf);
+                if sha_tx.send((c.hash_len, c.zero, Arc::clone(&arc))).is_err() {
+                    loop_res = Err("hash worker terminated".into());
+                    break;
+                }
+                if let Some(sec0) = c.key_sector {
+                    block_keys_into(&arc[..c.len], sec0, &mut keys);
+                }
+                if let Ok(b) = Arc::try_unwrap(arc) {
+                    let _ = free_tx.try_send(b);
+                }
+            } else {
+                if let Some(h) = sha.as_mut() {
+                    if c.zero {
+                        h.update_zeros(c.hash_len as u64);
+                    } else {
+                        h.update(&buf[..c.hash_len]);
+                    }
+                }
+                if let Some(sec0) = c.key_sector {
+                    block_keys_into(&buf[..c.len], sec0, &mut keys);
+                }
+                let _ = free_tx.try_send(buf);
+            }
         }
-        let mut run_blks = 1usize;
-        while b + run_blks < blk_to_super.len()
-            && blk_to_super[b + run_blks] == super_off + (run_blks as u64) * bs
-        {
-            run_blks += 1;
-        }
-        super_rw
-            .seek(SeekFrom::Start(super_off))
-            .map_err(|e| format!("seek super tail zero@{super_off}: {e}"))?;
-        let mut rem_blks = run_blks;
-        while rem_blks > 0 {
-            super_rw
-                .write_all(&zero_blk)
-                .map_err(|e| format!("write super tail zero {}: {e}", pu.name))?;
-            rem_blks -= 1;
-            *total_written += bs;
-        }
-        b += run_blks;
-    }
-    Ok(())
+
+        // Disconnect channels before joining scoped threads so early error/cancel wakes reader cleanly.
+        drop(read_rx);
+        drop(free_tx);
+        let sha_digest = sha_pair.map(|(sha_tx, handle)| {
+            drop(sha_tx);
+            handle.join().ok()
+        });
+
+        loop_res?;
+        Ok(match sha_digest {
+            Some(Some(d)) => Some(d),
+            Some(None) => return Err("hash worker panicked".into()),
+            None => sha.map(|h| h.finalize()),
+        })
+    });
+
+    Ok(ScanResult {
+        full_hash: full_hash?,
+        keys,
+    })
 }
 
-/// Stream-write a raw inactive A/B partition (`boot`, `dtbo`, `vendor_boot`, `modem`, etc.)
-/// op-by-op using ~2 MiB peak RAM + `fsync`.
-fn stream_write_raw_partition(
-    payload_file: &mut File,
-    dev_path: &Path,
-    manifest: &PayloadManifest,
-    pu: &PartitionUpdate,
-    total_written: &mut u64,
-    write_start: Instant,
-    update_prog: &dyn Fn(&dyn Fn(&mut OtaProgress)),
-    cancel: Option<&AtomicBool>,
-) -> Result<(), String> {
-    let bs = manifest.block_size;
-    let bs_u = bs as usize;
-    let mut dev = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(dev_path)
-        .map_err(|e| format!("open rw {}: {e}", dev_path.display()))?;
-
-    let mut blob_buf: Vec<u8> = Vec::new();
-    let mut op_buf: Vec<u8> = Vec::new();
-    let zero_chunk = vec![0u8; 256 * 1024];
-
-    for (oi, op) in pu.operations.iter().enumerate() {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("OTA cancelled by user".into());
-        }
-        if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
-            for ext in &op.dst_extents {
-                let start_off = ext.start_block * bs;
-                if start_off >= pu.new_info.size {
-                    continue;
-                }
-                let mut rem = (ext.num_blocks * bs).min(pu.new_info.size - start_off);
-                dev.seek(SeekFrom::Start(start_off))
-                    .map_err(|e| format!("seek raw zero {}: {e}", dev_path.display()))?;
-                while rem > 0 {
-                    let take = (rem as usize).min(zero_chunk.len());
-                    dev.write_all(&zero_chunk[..take])
-                        .map_err(|e| format!("write raw zero {}: {e}", dev_path.display()))?;
-                    rem -= take as u64;
-                    *total_written += take as u64;
-                }
-            }
-            continue;
-        }
-
-        let dst_bytes = (op.total_dst_blocks() as usize) * bs_u;
-        blob_buf.resize(op.data_length as usize, 0);
-        payload_file
-            .seek(SeekFrom::Start(manifest.data_blob_offset + op.data_offset))
-            .map_err(|e| format!("seek raw blob {} op#{oi}: {e}", pu.name))?;
-        payload_file
-            .read_exact(&mut blob_buf)
-            .map_err(|e| format!("read raw blob {} op#{oi}: {e}", pu.name))?;
-        if let Some(exp_hash) = op.data_sha256 {
-            if sha256_bytes(&blob_buf) != exp_hash {
-                return Err(format!("{}: raw op#{oi} blob SHA-256 mismatch", pu.name));
-            }
-        }
-        op_buf.resize(dst_bytes, 0);
-        decode_op_into(op.op_type, &blob_buf, &mut op_buf)
-            .map_err(|e| format!("{} raw op#{oi}: {e}", pu.name))?;
-
-        let mut src_off = 0usize;
-        for ext in &op.dst_extents {
-            let start_off = ext.start_block * bs;
-            let len_full = (ext.num_blocks as usize) * bs_u;
-            if start_off < pu.new_info.size {
-                let write_len = (len_full as u64).min(pu.new_info.size - start_off) as usize;
-                dev.seek(SeekFrom::Start(start_off))
-                    .map_err(|e| format!("seek raw {}: {e}", dev_path.display()))?;
-                dev.write_all(&op_buf[src_off..src_off + write_len])
-                    .map_err(|e| format!("write raw {}: {e}", dev_path.display()))?;
-                *total_written += write_len as u64;
-            }
-            src_off += len_full;
-        }
-        let elapsed_s = write_start.elapsed().as_secs_f64().max(0.001);
-        let written_now = *total_written;
-        let bps = (written_now as f64 / elapsed_s) as u64;
-        update_prog(&|g| {
-            g.bytes_written = written_now;
-            g.speed_bps = bps;
-        });
-    }
-    dev.sync_data()
-        .map_err(|e| format!("fsync {}: {e}", dev_path.display()))?;
-    Ok(())
-}
-
-/// Verify a dynamic partition by reading its virtual image through its exact planned `LpExtent` list
-/// (combining active-slot `Alias` sectors + `ZERO` extents + newly written `super` sectors)!
-fn verify_dynamic_extents_sha256(
-    super_file: &mut File,
+fn scan_lp_extents(
+    super_file: &File,
     extents: &[LpExtent],
-    exact_size: u64,
-) -> Result<[u8; 32], String> {
-    let mut h = Sha256::new();
-    let mut rem = exact_size;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-
+    hash_size: Option<u64>,
+    want_keys: bool,
+    key_workers: usize,
+    cancel: Option<&AtomicBool>,
+) -> Result<ScanResult, String> {
+    let mut ranges = Vec::with_capacity(extents.len());
     for ext in extents {
-        if rem == 0 {
-            break;
-        }
-        let ext_bytes = (ext.num_sectors * LP_SECTOR_SIZE).min(rem);
-        match ext.target_type {
-            LP_TARGET_TYPE_ZERO => {
-                h.update_zeros(ext_bytes);
-                rem -= ext_bytes;
-            }
-            LP_TARGET_TYPE_LINEAR => {
-                super_file
-                    .seek(SeekFrom::Start(ext.target_data * LP_SECTOR_SIZE))
-                    .map_err(|e| format!("verify seek super: {e}"))?;
-                let mut left = ext_bytes;
-                while left > 0 {
-                    let take = (left as usize).min(buf.len());
-                    super_file
-                        .read_exact(&mut buf[..take])
-                        .map_err(|e| format!("verify read super: {e}"))?;
-                    h.update(&buf[..take]);
-                    left -= take as u64;
-                }
-                rem -= ext_bytes;
-            }
+        let zero = match ext.target_type {
+            LP_TARGET_TYPE_LINEAR => false,
+            LP_TARGET_TYPE_ZERO => true,
             other => return Err(format!("Unknown LpExtent target_type {other}")),
-        }
+        };
+        let key_sec = (want_keys
+            && !zero
+            && ext.target_source == 0
+            && ext.target_data % LP_SECTORS_PER_BLOCK == 0
+            && ext.num_sectors % LP_SECTORS_PER_BLOCK == 0)
+            .then_some(ext.target_data);
+        ranges.push((
+            zero,
+            ext.target_data * LP_SECTOR_SIZE,
+            ext.num_sectors * LP_SECTOR_SIZE,
+            key_sec,
+        ));
     }
-    if rem != 0 {
-        return Err(format!("Extents shorter than partition size by {rem} bytes"));
-    }
-    Ok(h.finalize())
+    scan_byte_ranges(super_file, &ranges, hash_size, key_workers, cancel)
 }
 
 fn read_raw_partition_hash(dev_path: &Path, exact_size: u64) -> Result<[u8; 32], String> {
-    let mut f = File::open(dev_path).map_err(|e| format!("open {}: {e}", dev_path.display()))?;
-    let mut h = Sha256::new();
-    let mut rem = exact_size;
-    let mut buf = vec![0u8; 4 * 1024 * 1024];
-    while rem > 0 {
-        let take = (rem as usize).min(buf.len());
-        f.read_exact(&mut buf[..take])
-            .map_err(|e| format!("read {}: {e}", dev_path.display()))?;
-        h.update(&buf[..take]);
-        rem -= take as u64;
-    }
-    Ok(h.finalize())
+    let f = File::open(dev_path).map_err(|e| format!("open {}: {e}", dev_path.display()))?;
+    let res = scan_byte_ranges(&f, &[(false, 0, exact_size, None)], Some(exact_size), 1, None)
+        .map_err(|e| format!("read {}: {e}", dev_path.display()))?;
+    Ok(res.full_hash.unwrap())
 }
 
-/// Active-slot extents, new size and new SHA-256 of a whole-partition alias candidate.
-type Layer1Job = (Vec<LpExtent>, u64, [u8; 32]);
+/// Decode all non-zero operations of `pus` in ONE shared worker pool (payload `data_offset` order,
+/// preserving sequential disk readahead) and return each partition's 4 KiB block keys.
+fn index_payload_blocks_multi(
+    payload_file: &File,
+    manifest: &PayloadManifest,
+    pus: &[&PartitionUpdate],
+    workers: usize,
+    prog: ProgressCtx<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Vec<BlockKey>>, String> {
+    let bs = manifest.block_size as usize;
+    let zkey = zero_block_key();
+    let keys: Vec<Mutex<Vec<BlockKey>>> = pus
+        .iter()
+        .map(|pu| {
+            let n = (align_up(pu.new_info.size, manifest.block_size) / manifest.block_size) as usize;
+            Mutex::new(vec![zkey; n])
+        })
+        .collect();
+
+    let mut jobs: Vec<(u64, usize, usize)> = Vec::new();
+    for (pi, pu) in pus.iter().enumerate() {
+        for (oi, op) in pu.operations.iter().enumerate() {
+            match op.op_type {
+                OpType::Zero | OpType::Discard => {}
+                OpType::SourceCopy => {
+                    return Err(format!(
+                        "{}: op#{oi} SOURCE_COPY requires delta base (use full payload or .pidx Range)",
+                        pu.name
+                    ));
+                }
+                _ => jobs.push((op.data_offset, pi, oi)),
+            }
+        }
+    }
+    if jobs.is_empty() {
+        return Ok(keys.into_iter().map(|m| m.into_inner().unwrap()).collect());
+    }
+    jobs.sort_unstable_by_key(|j| j.0);
+
+    let next_job = AtomicUsize::new(0);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    let last_prog_ms = AtomicU64::new(0);
+    let done_jobs = AtomicUsize::new(0);
+    let total_jobs = jobs.len();
+
+    thread::scope(|s| {
+        for _ in 0..workers.clamp(1, jobs.len()) {
+            s.spawn(|| {
+                let mut blob_buf: Vec<u8> = Vec::new();
+                let mut op_buf: Vec<u8> = Vec::new();
+                let mut pairs: Vec<(usize, BlockKey)> = Vec::new();
+                loop {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        set_first_error(&first_err, "OTA cancelled by user".into());
+                        break;
+                    }
+                    if first_err.lock().unwrap().is_some() {
+                        break;
+                    }
+                    let ji = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(_, pi, oi)) = jobs.get(ji) else {
+                        break;
+                    };
+                    let pu = pus[pi];
+                    let op = &pu.operations[oi];
+
+                    let blob_len = op.data_length as usize;
+                    ensure_buf(&mut blob_buf, blob_len);
+                    let blob_slice = &mut blob_buf[..blob_len];
+                    if let Err(e) = read_exact_at(
+                        payload_file,
+                        blob_slice,
+                        manifest.data_blob_offset + op.data_offset,
+                    ) {
+                        set_first_error(&first_err, format!("read blob {} op#{oi}: {e}", pu.name));
+                        break;
+                    }
+                    if let Some(exp_hash) = op.data_sha256 {
+                        if sha256_bytes(blob_slice) != exp_hash {
+                            set_first_error(
+                                &first_err,
+                                format!("{}: op#{oi} blob SHA-256 mismatch (corrupt OTA file)", pu.name),
+                            );
+                            break;
+                        }
+                    }
+                    let dst_bytes = (op.total_dst_blocks() as usize) * bs;
+                    ensure_buf(&mut op_buf, dst_bytes);
+                    let op_slice = &mut op_buf[..dst_bytes];
+                    if let Err(e) = decode_op_into(op.op_type, blob_slice, op_slice) {
+                        set_first_error(&first_err, format!("{} op#{oi}: {e}", pu.name));
+                        break;
+                    }
+
+                    pairs.clear();
+                    let mut pos = 0usize;
+                    for ext in &op.dst_extents {
+                        for b in 0..ext.num_blocks as usize {
+                            if pos + bs <= dst_bytes {
+                                let blk = &op_slice[pos..pos + bs];
+                                if !is_all_zero(blk) {
+                                    pairs.push((ext.start_block as usize + b, sha256_prefix16(blk)));
+                                }
+                            }
+                            pos += bs;
+                        }
+                    }
+                    if !pairs.is_empty() {
+                        let mut kg = keys[pi].lock().unwrap();
+                        let len = kg.len();
+                        for &(idx, key) in &pairs {
+                            if idx < len {
+                                kg[idx] = key;
+                            }
+                        }
+                    }
+
+                    let finished = done_jobs.fetch_add(1, Ordering::Relaxed) + 1;
+                    let now_ms = prog.started.elapsed().as_millis() as u64;
+                    let prev = last_prog_ms.load(Ordering::Relaxed);
+                    if (now_ms.saturating_sub(prev) >= 50 || finished == total_jobs)
+                        && last_prog_ms
+                            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                            .is_ok()
+                    {
+                        let p = (finished * pus.len()) / total_jobs.max(1);
+                        prog.update(|g| {
+                            g.phase = OtaPhase::Planning;
+                            g.current_partition = format!("{} ({}/{})", pu.name, p.min(pus.len()), pus.len());
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    Ok(keys.into_iter().map(|m| m.into_inner().unwrap()).collect())
+}
+
+struct DynWriteTarget<'a> {
+    pu: &'a PartitionUpdate,
+    label: String,
+    blk_to_super: Vec<u64>,
+}
+
+struct RawWriteTarget<'a> {
+    pu: &'a PartitionUpdate,
+    label: String,
+    dev: File,
+}
+
+enum WriteJob {
+    DynZero { tid: usize, off: u64, len: u64 },
+    DynOp { tid: usize, ti: usize, oi: usize, sort_key: u64 },
+    RawOp { tid: usize, ri: usize, oi: usize, sort_key: u64 },
+}
+
+impl WriteJob {
+    fn target_id(&self) -> usize {
+        match *self {
+            Self::DynZero { tid, .. } | Self::DynOp { tid, .. } | Self::RawOp { tid, .. } => tid,
+        }
+    }
+
+    fn sort_key(&self) -> u64 {
+        match *self {
+            Self::DynZero { off, .. } => off,
+            Self::DynOp { sort_key, .. } | Self::RawOp { sort_key, .. } => sort_key,
+        }
+    }
+}
+
+fn decode_op_checked(
+    payload_file: &File,
+    manifest: &PayloadManifest,
+    pu: &PartitionUpdate,
+    oi: usize,
+    bs_u: usize,
+    blob_buf: &mut Vec<u8>,
+    op_buf: &mut Vec<u8>,
+) -> Result<(), String> {
+    let op = &pu.operations[oi];
+    let blob_len = op.data_length as usize;
+    ensure_buf(blob_buf, blob_len);
+    let blob_slice = &mut blob_buf[..blob_len];
+    read_exact_at(payload_file, blob_slice, manifest.data_blob_offset + op.data_offset)
+        .map_err(|e| format!("read blob {} op#{oi}: {e}", pu.name))?;
+    if let Some(exp_hash) = op.data_sha256 {
+        if sha256_bytes(blob_slice) != exp_hash {
+            return Err(format!("{}: op#{oi} blob SHA-256 mismatch", pu.name));
+        }
+    }
+    let dst_bytes = (op.total_dst_blocks() as usize) * bs_u;
+    ensure_buf(op_buf, dst_bytes);
+    decode_op_into(op.op_type, blob_slice, &mut op_buf[..dst_bytes])
+        .map_err(|e| format!("{} op#{oi}: {e}", pu.name))?;
+    Ok(())
+}
+
+fn build_write_jobs(
+    dyn_targets: &[DynWriteTarget],
+    raw_targets: &[RawWriteTarget],
+    bs: u64,
+    data_blob_offset: u64,
+) -> (Vec<WriteJob>, Vec<usize>) {
+    let total_targets = dyn_targets.len() + raw_targets.len();
+    let mut jobs = Vec::new();
+    let mut op_counts = vec![0usize; total_targets];
+
+    for (ti, t) in dyn_targets.iter().enumerate() {
+        let tid = ti;
+        let n = t.blk_to_super.len();
+        let mut covered = vec![false; n];
+        for (oi, op) in t.pu.operations.iter().enumerate() {
+            let mut needs = false;
+            for ext in &op.dst_extents {
+                let s = (ext.start_block as usize).min(n);
+                let e = (s + ext.num_blocks as usize).min(n);
+                for b in s..e {
+                    covered[b] = true;
+                    needs |= t.blk_to_super[b] != u64::MAX;
+                }
+            }
+            if needs {
+                let key = if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
+                    0
+                } else {
+                    data_blob_offset + op.data_offset + 1
+                };
+                jobs.push(WriteJob::DynOp { tid, ti, oi, sort_key: key });
+                op_counts[tid] += 1;
+            }
+        }
+        // Zero-fill any allocated blocks not covered by a payload op (e.g. sparse tail holes).
+        let mut b = 0usize;
+        while b < n {
+            let off = t.blk_to_super[b];
+            if off == u64::MAX || covered[b] {
+                b += 1;
+                continue;
+            }
+            let mut run = 1usize;
+            while b + run < n
+                && !covered[b + run]
+                && t.blk_to_super[b + run] == off + (run as u64) * bs
+            {
+                run += 1;
+            }
+            jobs.push(WriteJob::DynZero {
+                tid,
+                off,
+                len: (run as u64) * bs,
+            });
+            op_counts[tid] += 1;
+            b += run;
+        }
+    }
+
+    for (ri, t) in raw_targets.iter().enumerate() {
+        let tid = dyn_targets.len() + ri;
+        for (oi, op) in t.pu.operations.iter().enumerate() {
+            let key = if op.op_type == OpType::Zero || op.op_type == OpType::Discard {
+                0
+            } else {
+                data_blob_offset + op.data_offset + 1
+            };
+            jobs.push(WriteJob::RawOp { tid, ri, oi, sort_key: key });
+            op_counts[tid] += 1;
+        }
+    }
+
+    jobs.sort_unstable_by_key(|j| (matches!(j, WriteJob::DynZero { .. }) as u8, j.sort_key()));
+    (jobs, op_counts)
+}
+
+struct FlashCtx<'a> {
+    payload_file: &'a File,
+    super_rw: &'a File,
+    manifest: &'a PayloadManifest,
+    dyn_targets: &'a [DynWriteTarget<'a>],
+    raw_targets: &'a [RawWriteTarget<'a>],
+}
+
+fn execute_write_job<'t>(
+    job: &WriteJob,
+    ctx: &FlashCtx<'t>,
+    blob_buf: &mut Vec<u8>,
+    op_buf: &mut Vec<u8>,
+    zero_buf: &[u8],
+) -> Result<(u64, &'t str), String> {
+    let bs = ctx.manifest.block_size;
+    let bs_u = bs as usize;
+    match *job {
+        WriteJob::DynZero { tid, off, len } => {
+            write_zeros_at(ctx.super_rw, off, len, zero_buf)
+                .map_err(|e| format!("write super tail zero@{off}: {e}"))?;
+            Ok((len, ctx.dyn_targets[tid].label.as_str()))
+        }
+        WriteJob::DynOp { ti, oi, .. } => {
+            let t = &ctx.dyn_targets[ti];
+            let op = &t.pu.operations[oi];
+            let is_zero = op.op_type == OpType::Zero || op.op_type == OpType::Discard;
+            if !is_zero {
+                decode_op_checked(ctx.payload_file, ctx.manifest, t.pu, oi, bs_u, blob_buf, op_buf)?;
+            }
+            let map = &t.blk_to_super;
+            let mut written = 0u64;
+            let mut src_off = 0usize;
+            for ext in &op.dst_extents {
+                let n = ext.num_blocks as usize;
+                let mut b = 0usize;
+                while b < n {
+                    let idx = ext.start_block as usize + b;
+                    let super_off = map.get(idx).copied().unwrap_or(u64::MAX);
+                    if super_off == u64::MAX {
+                        b += 1;
+                        src_off += bs_u;
+                        continue;
+                    }
+                    let mut run = 1usize;
+                    while b + run < n
+                        && map.get(idx + run).copied() == Some(super_off + (run as u64) * bs)
+                    {
+                        run += 1;
+                    }
+                    let run_bytes = run * bs_u;
+                    if is_zero {
+                        write_zeros_at(ctx.super_rw, super_off, run_bytes as u64, zero_buf)
+                    } else {
+                        write_all_at(ctx.super_rw, &op_buf[src_off..src_off + run_bytes], super_off)
+                    }
+                    .map_err(|e| format!("write super {}: {e}", t.pu.name))?;
+                    written += run_bytes as u64;
+                    b += run;
+                    src_off += run_bytes;
+                }
+            }
+            Ok((written, t.label.as_str()))
+        }
+        WriteJob::RawOp { ri, oi, .. } => {
+            let t = &ctx.raw_targets[ri];
+            let op = &t.pu.operations[oi];
+            let size = t.pu.new_info.size;
+            let is_zero = op.op_type == OpType::Zero || op.op_type == OpType::Discard;
+            if !is_zero {
+                decode_op_checked(ctx.payload_file, ctx.manifest, t.pu, oi, bs_u, blob_buf, op_buf)?;
+            }
+            let mut written = 0u64;
+            let mut src_off = 0usize;
+            for ext in &op.dst_extents {
+                let start_off = ext.start_block * bs;
+                let full_len = (ext.num_blocks as usize) * bs_u;
+                if start_off < size {
+                    let write_len = (full_len as u64).min(size - start_off);
+                    if is_zero {
+                        write_zeros_at(&t.dev, start_off, write_len, zero_buf)
+                    } else {
+                        write_all_at(&t.dev, &op_buf[src_off..src_off + write_len as usize], start_off)
+                    }
+                    .map_err(|e| format!("write raw {}: {e}", t.label))?;
+                    written += write_len;
+                }
+                src_off += full_len;
+            }
+            Ok((written, t.label.as_str()))
+        }
+    }
+}
 
 /// Runs `f` over `items` on up to `workers` threads, preserving order.
 fn parallel_map<T: Sync, R: Send>(items: &[T], workers: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -936,7 +1205,7 @@ fn io_workers(opts: &OtaOptions) -> usize {
 }
 
 const PLAN_CACHE_MAGIC: &[u8; 4] = b"YSPC";
-const PLAN_CACHE_VERSION: u32 = 1;
+const PLAN_CACHE_VERSION: u32 = 2;
 
 type CachedDynamicPlan = (Vec<OtaPartitionExtentSpec>, usize, u64);
 
@@ -1065,24 +1334,19 @@ pub fn run_ota(
     cancel: Option<&AtomicBool>,
 ) -> Result<OtaApplyResult, String> {
     let t0 = Instant::now();
+    let prog = ProgressCtx {
+        state: progress,
+        started: t0,
+    };
     let check_cancel = || -> Result<(), String> {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            if let Some(p) = progress {
-                if let Ok(mut g) = p.lock() {
-                    g.phase = OtaPhase::Cancelled;
-                }
-            }
+            prog.update(|g| g.phase = OtaPhase::Cancelled);
             return Err("OTA cancelled by user".into());
         }
         Ok(())
     };
     let update_prog = |f: &dyn Fn(&mut OtaProgress)| {
-        if let Some(p) = progress {
-            if let Ok(mut g) = p.lock() {
-                g.elapsed_ms = t0.elapsed().as_millis() as u64;
-                f(&mut g);
-            }
-        }
+        prog.update(f);
     };
 
     // ====================================================================
@@ -1122,6 +1386,26 @@ pub fn run_ota(
         .map_err(|e| format!("read 1 MiB super header: {e}"))?;
     let geom = parse_geometry(&super_hdr)?;
     let active_meta: LpMetadata = parse_slot_metadata(&super_hdr, &geom, active_slot)?;
+
+    // Safety gate before reclaiming any Virtual A/B `cow` partitions in `active_meta`:
+    // 1. Refuse if device-mapper exposes any active VAB snapshot node (`-base`, `-src`,
+    //    `-user-cow`, `-cow-img`, `-inner`, or target-slot `-cow`).
+    // 2. If `active_meta` contains `cow` partitions, require BootControl `merge_status == "none"`
+    //    (do not reclaim on `"unknown"` where HAL status could not be confirmed).
+    if let Some(active_snap) =
+        find_active_vab_snapshot_device(&env.mapper_dir, &env.proc_mounts_path, target_suffix)
+    {
+        return Err(format!(
+            "Active Virtual A/B snapshot device `{active_snap}` is mapped; wait for snapshot merge or pending update to finish"
+        ));
+    }
+    if active_meta.partitions.iter().any(|p| active_meta.is_cow_partition(p))
+        && merge_status != "none"
+    {
+        return Err(format!(
+            "Super contains Virtual A/B COW partitions but snapshot merge status is `{merge_status}` (must be `none` to reclaim COW space)"
+        ));
+    }
 
     // Snapshot original 1 MiB super metadata before mutating anything
     if opts.backup_last_good && !opts.dry_run {
@@ -1220,114 +1504,231 @@ pub fn run_ota(
     let (dynamic_specs, whole_skipped_count, dyn_bytes_skipped_whole) = if let Some(c) = cached_specs {
         c
     } else {
-        // Layer-1 candidates are read and hashed in parallel. A cache entry that disagrees with the
-        // new hash proves a change without reading; a cache entry that agrees is still verified,
-        // since super can be rewritten behind pasang (kernel CoW install, recovery flash).
-        let layer1_jobs: Vec<Option<Layer1Job>> = dynamic_updates
+        // Single-pass `super` scan per candidate dynamic partition:
+        // - `known_same` (cache agrees): verify full SHA-256 first, compute 4 KiB keys only on unexpected mismatch.
+        // - `known_changed` / ineligible: compute 4 KiB keys only (skip full SHA-256).
+        // - cache miss: compute BOTH full SHA-256 and 4 KiB keys simultaneously in one pipelined read pass!
+        struct SuperScanJob<'a> {
+            di: usize,
+            name: &'a str,
+            exts: &'a [LpExtent],
+            new_size: u64,
+            new_hash: Option<[u8; 32]>,
+            eligible_l1: bool,
+            need_hash: bool,
+            need_keys: bool,
+        }
+
+        let mut scan_jobs: Vec<SuperScanJob<'_>> = Vec::new();
+        let active_parts: Vec<Option<&[LpExtent]>> = dynamic_updates
             .iter()
-            .map(|pu| {
-                let new_hash = pu.new_info.hash?;
+            .enumerate()
+            .map(|(di, pu)| {
                 let ap = active_meta
                     .partitions
                     .iter()
                     .find(|p| p.name == format!("{}{active_suffix}", pu.name))?;
                 let exts = active_meta.partition_extents(ap);
-                let all_linear = exts.iter().all(|e| e.target_type == LP_TARGET_TYPE_LINEAR);
+                let all_linear = exts
+                    .iter()
+                    .all(|e| e.target_type == LP_TARGET_TYPE_LINEAR && e.target_source == 0);
                 let active_sz: u64 = exts.iter().map(|e| e.num_sectors * LP_SECTOR_SIZE).sum();
-                if !all_linear || active_sz != align_up(pu.new_info.size, LP_BLOCK_SIZE) {
-                    return None;
+                let eligible_l1 = pu.new_info.hash.is_some()
+                    && all_linear
+                    && active_sz == align_up(pu.new_info.size, LP_BLOCK_SIZE);
+                let cached = slot_cache.slot_map(active_slot).get(&pu.name);
+                let known_changed = eligible_l1
+                    && cached.is_some_and(|c| {
+                        c.size != pu.new_info.size || Some(c.sha256) != pu.new_info.hash
+                    });
+                let known_same = eligible_l1
+                    && cached.is_some_and(|c| {
+                        c.size == pu.new_info.size && Some(c.sha256) == pu.new_info.hash
+                    });
+                let need_hash = eligible_l1 && !known_changed;
+                let need_keys = opts.enable_extent_aliasing && !known_same;
+                if need_hash || need_keys {
+                    scan_jobs.push(SuperScanJob {
+                        di,
+                        name: &pu.name,
+                        exts,
+                        new_size: pu.new_info.size,
+                        new_hash: pu.new_info.hash,
+                        eligible_l1,
+                        need_hash,
+                        need_keys,
+                    });
                 }
-                let known_changed = slot_cache
-                    .slot_map(active_slot)
-                    .get(&pu.name)
-                    .is_some_and(|c| c.size != pu.new_info.size || c.sha256 != new_hash);
-                if known_changed {
-                    return None;
-                }
-                Some((exts.to_vec(), pu.new_info.size, new_hash))
+                Some(exts)
             })
             .collect();
-        update_prog(&|g| g.current_partition = "layer1-verify".into());
-        let layer1_match: Vec<bool> = parallel_map(&layer1_jobs, io_workers(opts), |job| {
-            let Some((exts, size, hash)) = job else {
-                return false;
-            };
-            File::open(&env.super_device)
-                .ok()
-                .and_then(|mut f| verify_dynamic_extents_sha256(&mut f, exts, *size).ok())
-                .is_some_and(|h| h == *hash)
-        });
+
+        // Largest-first prevents huge partitions (`odm`/`vendor`) from creating straggler tail latency.
+        scan_jobs.sort_unstable_by(|a, b| b.new_size.cmp(&a.new_size));
+
+        let n_dyn = dynamic_updates.len();
+        let mut l1_match = vec![false; n_dyn];
+        let mut scanned_pairs: Vec<Option<Vec<(BlockKey, u64)>>> = vec![None; n_dyn];
+
+        if !scan_jobs.is_empty() {
+            prog.update(|g| {
+                g.phase = OtaPhase::Indexing;
+                g.current_partition = "scan-super".into();
+            });
+            let workers = io_workers(opts);
+            let part_workers = workers.min(scan_jobs.len()).clamp(1, 4);
+            let scan_done = AtomicUsize::new(0);
+            let scan_total = scan_jobs.len();
+
+            let scan_results: Vec<Result<(usize, bool, Vec<(BlockKey, u64)>), String>> =
+                parallel_map(&scan_jobs, part_workers, |job| {
+                    let hash_sz = job.need_hash.then_some(job.new_size);
+                    let mut sr = scan_lp_extents(
+                        &super_ro,
+                        job.exts,
+                        hash_sz,
+                        job.need_keys,
+                        1,
+                        cancel,
+                    )?;
+                    let matched = job.eligible_l1 && sr.full_hash == job.new_hash;
+                    if matched {
+                        sr.keys.clear();
+                    } else if opts.enable_extent_aliasing && !job.need_keys {
+                        // Cache predicted match, but `super` was altered externally: fetch keys now.
+                        sr = scan_lp_extents(
+                            &super_ro,
+                            job.exts,
+                            None,
+                            true,
+                            1,
+                            cancel,
+                        )?;
+                    }
+                    let done = scan_done.fetch_add(1, Ordering::Relaxed) + 1;
+                    prog.update(|g| {
+                        g.phase = OtaPhase::Indexing;
+                        g.current_partition = format!("{} ({done}/{scan_total})", job.name);
+                        g.partitions_done = done.min(n_dyn);
+                    });
+                    Ok((job.di, matched, sr.keys))
+                });
+            check_cancel()?;
+
+            for res in scan_results {
+                let (di, matched, pairs) = res?;
+                l1_match[di] = matched;
+                if !matched && !pairs.is_empty() {
+                    scanned_pairs[di] = Some(pairs);
+                } else if !matched && opts.enable_extent_aliasing && active_parts[di].is_some() {
+                    scanned_pairs[di] = Some(pairs);
+                }
+            }
+        }
+
+        let mut to_index_dis: Vec<usize> = Vec::new();
+        let mut to_index_pus: Vec<&PartitionUpdate> = Vec::new();
+        if opts.enable_extent_aliasing {
+            for (di, pu) in dynamic_updates.iter().enumerate() {
+                if !l1_match[di] && active_parts[di].is_some() {
+                    to_index_dis.push(di);
+                    to_index_pus.push(pu);
+                }
+            }
+        }
+
+        let mut payload_keys_by_di: Vec<Option<Vec<BlockKey>>> = vec![None; n_dyn];
+        if !to_index_pus.is_empty() {
+            prog.update(|g| {
+                g.phase = OtaPhase::Planning;
+                g.current_partition = "index-payload".into();
+            });
+            let multi = index_payload_blocks_multi(
+                &payload_file,
+                &manifest,
+                &to_index_pus,
+                io_workers(opts),
+                prog,
+                cancel,
+            )?;
+            for (di, keys) in to_index_dis.into_iter().zip(multi) {
+                payload_keys_by_di[di] = Some(keys);
+            }
+        }
         check_cancel()?;
 
-        let mut dynamic_specs: Vec<OtaPartitionExtentSpec> = Vec::with_capacity(dynamic_updates.len());
+        // Build per-partition ActiveBlockIndex + coalesce LogicalRuns in parallel across cores!
+        let mut match_jobs: Vec<(usize, Vec<(BlockKey, u64)>, Vec<BlockKey>, u64)> = Vec::new();
+        for di in 0..n_dyn {
+            if !l1_match[di] && opts.enable_extent_aliasing {
+                if let (Some(pairs), Some(new_keys), Some(exts)) = (
+                    scanned_pairs[di].take(),
+                    payload_keys_by_di[di].take(),
+                    active_parts[di],
+                ) {
+                    let est_blocks =
+                        exts.iter().map(|e| e.num_sectors).sum::<u64>() / LP_SECTORS_PER_BLOCK;
+                    match_jobs.push((di, pairs, new_keys, est_blocks));
+                }
+            }
+        }
+        match_jobs.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+        let mut matched_runs: Vec<Option<Vec<LogicalRun>>> = vec![None; n_dyn];
+        if !match_jobs.is_empty() {
+            let built: Vec<(usize, Vec<LogicalRun>)> =
+                parallel_map(&match_jobs, io_workers(opts), |(di, pairs, new_keys, est_blocks)| {
+                    let mut map = std::collections::HashMap::with_capacity_and_hasher(
+                        pairs.len(),
+                        std::hash::BuildHasherDefault::default(),
+                    );
+                    for &(k, sec) in pairs {
+                        map.entry(k).or_insert(sec);
+                    }
+                    let part_index = ActiveBlockIndex {
+                        map,
+                        total_blocks_indexed: *est_blocks,
+                    };
+                    let (runs, _stats) =
+                        build_extent_alias_runs(new_keys, &part_index, opts.min_alias_blocks);
+                    (*di, runs)
+                });
+            for (di, runs) in built {
+                matched_runs[di] = Some(runs);
+            }
+        }
+        drop(match_jobs);
+
+        let mut dynamic_specs: Vec<OtaPartitionExtentSpec> = Vec::with_capacity(n_dyn);
         let mut whole_skipped_count = 0usize;
         let mut dyn_bytes_skipped_whole = 0u64;
 
         for (di, pu) in dynamic_updates.iter().enumerate() {
             check_cancel()?;
-            update_prog(&|g| {
-                g.phase = OtaPhase::Indexing;
-                g.current_partition = format!("{} ({}/{})", pu.name, di + 1, dynamic_updates.len());
-                g.partitions_done = di;
-            });
-            let active_name = format!("{}{active_suffix}", pu.name);
-            let active_part = active_meta
-                .partitions
-                .iter()
-                .find(|p| p.name == active_name);
-
-            // Layer 1: Whole-Partition Exact SHA-256 Match -> 100% Alias, 0 bytes decoded/written!
-            let mut whole_aliased = false;
-            if let (Some(ap), true) = (active_part, layer1_match[di]) {
-                let active_exts = active_meta.partition_extents(ap);
-                {
-                    let runs: Vec<LogicalRun> = active_exts
-                        .iter()
-                        .map(|e| LogicalRun::Alias {
-                            phys_start_sector: e.target_data,
-                            num_sectors: e.num_sectors,
-                        })
-                        .collect();
-                    dynamic_specs.push(OtaPartitionExtentSpec {
-                        base_name: pu.name.clone(),
-                        total_bytes: pu.new_info.size,
-                        runs,
-                    });
-                    whole_skipped_count += 1;
-                    dyn_bytes_skipped_whole += pu.new_info.size;
-                    whole_aliased = true;
-                }
-            }
-
-            if whole_aliased {
+            if let (Some(active_exts), true) = (active_parts[di], l1_match[di]) {
+                let runs: Vec<LogicalRun> = active_exts
+                    .iter()
+                    .map(|e| LogicalRun::Alias {
+                        phys_start_sector: e.target_data,
+                        num_sectors: e.num_sectors,
+                    })
+                    .collect();
+                dynamic_specs.push(OtaPartitionExtentSpec {
+                    base_name: pu.name.clone(),
+                    total_bytes: pu.new_info.size,
+                    runs,
+                });
+                whole_skipped_count += 1;
+                dyn_bytes_skipped_whole += pu.new_info.size;
                 continue;
             }
 
             let padded_blocks = align_up(pu.new_info.size, LP_BLOCK_SIZE) / LP_BLOCK_SIZE;
-            let runs = if opts.enable_extent_aliasing {
-                if let Some(ap) = active_part {
-                    update_prog(&|g| g.phase = OtaPhase::Indexing);
-                    let exts = active_meta.partition_extents(ap);
-                    let est_blocks = (exts.iter().map(|e| e.num_sectors).sum::<u64>() / LP_SECTORS_PER_BLOCK) as usize;
-                    let mut part_index = ActiveBlockIndex::with_capacity(est_blocks);
-                    part_index.index_super_extents_parallel(&mut super_ro, exts)?;
-                    check_cancel()?;
-
-                    update_prog(&|g| g.phase = OtaPhase::Planning);
-                    let new_keys = stream_index_partition_blocks(&mut payload_file, &manifest, pu, cancel)?;
-                    let (runs, _stats) =
-                        build_extent_alias_runs(&new_keys, &part_index, opts.min_alias_blocks);
-                    runs
-                } else {
-                    vec![LogicalRun::Allocate {
-                        num_sectors: padded_blocks * LP_SECTORS_PER_BLOCK,
-                    }]
-                }
-            } else {
+            let runs = matched_runs[di].take().unwrap_or_else(|| {
                 vec![LogicalRun::Allocate {
                     num_sectors: padded_blocks * LP_SECTORS_PER_BLOCK,
                 }]
-            };
+            });
 
             dynamic_specs.push(OtaPartitionExtentSpec {
                 base_name: pu.name.clone(),
@@ -1541,13 +1942,14 @@ pub fn run_ota(
     }
 
     // ====================================================================
-    // STEP 5: Stream-Write Delta Segments to Free `super` Sectors & Raw Inactive Partitions
+    // STEP 5: Parallel Stream-Write Delta Segments & Raw Inactive Partitions
     // ====================================================================
     update_prog(&|g| g.phase = OtaPhase::Flashing);
     let write_start = Instant::now();
     let mut total_written = 0u64;
     let mut parts_done = whole_skipped_count;
-    let mut completed_for_resume: Vec<String> = resume_done.into_iter().collect();
+    let resume_mu: Mutex<Vec<String>> = Mutex::new(resume_done.into_iter().collect());
+    let _ = fs::create_dir_all(&env.metadata_dir);
 
     let mut super_rw = OpenOptions::new()
         .read(true)
@@ -1555,196 +1957,330 @@ pub fn run_ota(
         .open(&env.super_device)
         .map_err(|e| format!("open rw super {}: {e}", env.super_device.display()))?;
 
+    let mut dyn_targets: Vec<DynWriteTarget<'_>> = Vec::new();
     for pp in &super_plan.partitions {
         check_cancel()?;
         if pp.write_segments.is_empty() {
             continue;
         }
-        update_prog(&|g| {
-            g.current_partition = pp.target_name.clone();
-            g.partitions_done = parts_done;
-        });
-
         if let Some((_, src)) = carried_dynamic.iter().find(|(b, _)| *b == pp.base_name) {
+            update_prog(&|g| {
+                g.current_partition = pp.target_name.clone();
+                g.partitions_done = parts_done;
+            });
             copy_carried_segments(&mut super_rw, src, &pp.write_segments, &mut total_written)?;
             continue;
         }
-
         let pu = dynamic_updates
             .iter()
             .copied()
             .find(|u| u.name == pp.base_name)
             .ok_or_else(|| format!("Internal error: missing PartitionUpdate for {}", pp.base_name))?;
-
-        stream_write_dynamic_partition(
-            &mut payload_file,
-            &mut super_rw,
-            &manifest,
+        let bs = manifest.block_size;
+        let total_blocks = (align_up(pu.new_info.size, bs) / bs) as usize;
+        let mut blk_to_super = vec![u64::MAX; total_blocks];
+        for seg in &pp.write_segments {
+            let start_blk = (seg.logical_byte_offset / bs) as usize;
+            let nblks = (seg.length_bytes / bs) as usize;
+            for i in 0..nblks {
+                if start_blk + i < blk_to_super.len() {
+                    blk_to_super[start_blk + i] = seg.super_byte_offset + (i as u64) * bs;
+                }
+            }
+        }
+        dyn_targets.push(DynWriteTarget {
             pu,
-            &pp.write_segments,
-            &mut total_written,
-            total_bytes_to_write,
-            write_start,
-            &update_prog,
-            cancel,
-        )?;
-
-        parts_done += 1;
-        completed_for_resume.push(pp.base_name.clone());
-        let rs = ResumeState {
-            manifest_sha256: manifest.metadata_sha256,
-            target_slot,
-            completed_partitions: completed_for_resume.clone(),
-        };
-        let _ = fs::create_dir_all(&env.metadata_dir);
-        let _ = fs::write(&resume_path, rs.to_bytes());
-    }
-    super_rw
-        .sync_data()
-        .map_err(|e| format!("fsync super data: {e}"))?;
-
-    for (pu, dev_path) in &raw_to_write {
-        check_cancel()?;
-        update_prog(&|g| {
-            g.current_partition = format!("{}{target_suffix}", pu.name);
-            g.partitions_done = parts_done;
+            label: pp.target_name.clone(),
+            blk_to_super,
         });
-        stream_write_raw_partition(
-            &mut payload_file,
-            dev_path,
-            &manifest,
+    }
+
+    let mut raw_targets: Vec<RawWriteTarget<'_>> = Vec::with_capacity(raw_to_write.len());
+    for (pu, dev_path) in &raw_to_write {
+        let dev = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(dev_path)
+            .map_err(|e| format!("open rw {}: {e}", dev_path.display()))?;
+        raw_targets.push(RawWriteTarget {
             pu,
-            &mut total_written,
-            write_start,
-            &update_prog,
-            cancel,
-        )?;
-        parts_done += 1;
-        update_prog(&|g| g.partitions_done = parts_done);
-        completed_for_resume.push(pu.name.clone());
-        let rs = ResumeState {
-            manifest_sha256: manifest.metadata_sha256,
-            target_slot,
-            completed_partitions: completed_for_resume.clone(),
+            label: format!("{}{target_suffix}", pu.name),
+            dev,
+        });
+    }
+
+    let (write_jobs, op_counts) = build_write_jobs(
+        &dyn_targets,
+        &raw_targets,
+        manifest.block_size,
+        manifest.data_blob_offset,
+    );
+    let target_base_names: Vec<&str> = dyn_targets
+        .iter()
+        .map(|d| d.pu.name.as_str())
+        .chain(raw_targets.iter().map(|r| r.pu.name.as_str()))
+        .collect();
+    let rem_ops: Vec<AtomicUsize> = op_counts.iter().map(|&c| AtomicUsize::new(c)).collect();
+
+    // Mark any 0-op target (unlikely) done cleanly before launching the worker pool.
+    for (tid, &cnt) in op_counts.iter().enumerate() {
+        if cnt == 0 {
+            if tid >= dyn_targets.len() {
+                let ri = tid - dyn_targets.len();
+                raw_targets[ri]
+                    .dev
+                    .sync_data()
+                    .map_err(|e| format!("fsync {}: {e}", raw_targets[ri].label))?;
+            }
+            parts_done += 1;
+            resume_mu.lock().unwrap().push(target_base_names[tid].to_string());
+        }
+    }
+
+    if !write_jobs.is_empty() {
+        let next_job = AtomicUsize::new(0);
+        let written_atomic = AtomicU64::new(total_written);
+        let parts_done_atomic = AtomicUsize::new(parts_done);
+        let last_prog_ms = AtomicU64::new(0);
+        let first_err: Mutex<Option<String>> = Mutex::new(None);
+        let workers = io_workers(opts).min(write_jobs.len());
+
+        let flash_ctx = FlashCtx {
+            payload_file: &payload_file,
+            super_rw: &super_rw,
+            manifest: &manifest,
+            dyn_targets: &dyn_targets,
+            raw_targets: &raw_targets,
         };
-        let _ = fs::write(&resume_path, rs.to_bytes());
-    }
 
-    for (name, src, dst, size) in &raw_carry {
-        check_cancel()?;
-        update_prog(&|g| g.current_partition = format!("carry {name}{target_suffix}"));
-        copy_raw_partition(src, dst, *size, &mut total_written)?;
-    }
-
-    // ====================================================================
-    // STEP 6 & 7: Full Readback SHA-256 Verification + AVB Sanity Check
-    // ====================================================================
-    update_prog(&|g| {
-        g.phase = OtaPhase::Verifying;
-        g.current_partition = "readback-sha256".into();
-    });
-
-    if !opts.fast_verify {
-        // Verify all dynamic partitions in parallel (each opens its own RO super fd, hardware sha256-ce)
-        let dyn_jobs: Vec<(&crate::lp::PlannedDynamicPartition, u64, [u8; 32])> = super_plan
-            .partitions
-            .iter()
-            .filter_map(|pp| {
-                let pu = dynamic_updates.iter().find(|u| u.name == pp.base_name)?;
-                let exp = pu.new_info.hash?;
-                Some((pp, pu.new_info.size, exp))
-            })
-            .collect();
-        let next_v = AtomicUsize::new(0);
-        let v_err: Mutex<Option<String>> = Mutex::new(None);
-        let v_workers = thread::available_parallelism()
-            .map(|n| n.get().clamp(1, 4))
-            .unwrap_or(4)
-            .min(dyn_jobs.len().max(1));
         thread::scope(|s| {
-            for _ in 0..v_workers {
-                s.spawn(|| loop {
-                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                        let mut g = v_err.lock().unwrap();
-                        if g.is_none() {
-                            *g = Some("OTA cancelled by user".into());
-                        }
-                        break;
-                    }
-                    if v_err.lock().unwrap().is_some() {
-                        break;
-                    }
-                    let idx = next_v.fetch_add(1, Ordering::Relaxed);
-                    if idx >= dyn_jobs.len() {
-                        break;
-                    }
-                    let (pp, sz, exp_hash) = dyn_jobs[idx];
-                    update_prog(&|g| g.current_partition = format!("verify {}", pp.target_name));
-                    let mut sf = match File::open(&env.super_device) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let mut g = v_err.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(format!("open super verify {}: {e}", pp.target_name));
-                            }
+            for _ in 0..workers {
+                s.spawn(|| {
+                    let mut blob_buf: Vec<u8> = Vec::new();
+                    let mut op_buf: Vec<u8> = Vec::new();
+                    let zero_buf = vec![0u8; 256 * 1024];
+                    loop {
+                        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                            set_first_error(&first_err, "OTA cancelled by user".into());
                             break;
                         }
-                    };
-                    match verify_dynamic_extents_sha256(&mut sf, &pp.extents, sz) {
-                        Ok(got) if got == exp_hash => {}
-                        Ok(got) => {
-                            let mut g = v_err.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(format!(
-                                    "ABORT BEFORE COMMIT: readback SHA-256 mismatch on {} (exp={} got={})",
-                                    pp.target_name,
-                                    hex_encode(&exp_hash),
-                                    hex_encode(&got)
-                                ));
-                            }
+                        if first_err.lock().unwrap().is_some() {
                             break;
                         }
-                        Err(e) => {
-                            let mut g = v_err.lock().unwrap();
-                            if g.is_none() {
-                                *g = Some(e);
-                            }
+                        let ji = next_job.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = write_jobs.get(ji) else {
                             break;
+                        };
+                        match execute_write_job(
+                            job,
+                            &flash_ctx,
+                            &mut blob_buf,
+                            &mut op_buf,
+                            &zero_buf,
+                        ) {
+                            Ok((w, label)) => {
+                                let written_now =
+                                    written_atomic.fetch_add(w, Ordering::Relaxed) + w;
+                                let tid = job.target_id();
+                                let finished_part =
+                                    rem_ops[tid].fetch_sub(1, Ordering::AcqRel) == 1;
+                                let mut pd = parts_done_atomic.load(Ordering::Relaxed);
+                                if finished_part {
+                                    if tid >= dyn_targets.len() {
+                                        let ri = tid - dyn_targets.len();
+                                        if let Err(e) = raw_targets[ri].dev.sync_data() {
+                                            set_first_error(
+                                                &first_err,
+                                                format!("fsync {}: {e}", raw_targets[ri].label),
+                                            );
+                                            break;
+                                        }
+                                    }
+                                    pd = parts_done_atomic.fetch_add(1, Ordering::Relaxed) + 1;
+                                    let mut rg = resume_mu.lock().unwrap();
+                                    rg.push(target_base_names[tid].to_string());
+                                    let rs = ResumeState {
+                                        manifest_sha256: manifest.metadata_sha256,
+                                        target_slot,
+                                        completed_partitions: rg.clone(),
+                                    };
+                                    let _ = fs::write(&resume_path, rs.to_bytes());
+                                }
+                                let now_ms = write_start.elapsed().as_millis() as u64;
+                                let prev_ms = last_prog_ms.load(Ordering::Relaxed);
+                                if finished_part
+                                    || (now_ms.saturating_sub(prev_ms) >= 40
+                                        && last_prog_ms
+                                            .compare_exchange(
+                                                prev_ms,
+                                                now_ms,
+                                                Ordering::AcqRel,
+                                                Ordering::Relaxed,
+                                            )
+                                            .is_ok())
+                                {
+                                    let elapsed_s =
+                                        write_start.elapsed().as_secs_f64().max(0.001);
+                                    let bps = (written_now as f64 / elapsed_s) as u64;
+                                    let eta = if bps > 0 && total_bytes_to_write > written_now {
+                                        ((total_bytes_to_write - written_now) / bps) as i64
+                                    } else {
+                                        0
+                                    };
+                                    prog.update(|g| {
+                                        g.current_partition = label.to_string();
+                                        g.partitions_done = pd;
+                                        g.bytes_written = written_now;
+                                        g.speed_bps = bps;
+                                        g.eta_seconds = eta;
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                set_first_error(&first_err, e);
+                                break;
+                            }
                         }
                     }
                 });
             }
         });
-        if let Some(err) = v_err.into_inner().unwrap() {
+
+        if let Some(err) = first_err.into_inner().unwrap() {
             return Err(err);
         }
-        for (pu, dev_path) in &raw_to_write {
-            check_cancel()?;
-            update_prog(&|g| g.current_partition = format!("verify {}{target_suffix}", pu.name));
-            if let Some(exp_hash) = pu.new_info.hash {
-                let got = read_raw_partition_hash(dev_path, pu.new_info.size)?;
-                if got != exp_hash {
-                    return Err(format!(
-                        "ABORT BEFORE COMMIT: raw readback SHA-256 mismatch on {} (exp={} got={})",
-                        dev_path.display(),
-                        hex_encode(&exp_hash),
-                        hex_encode(&got)
-                    ));
-                }
-            }
-            // AVB footer/vbmeta structural sanity check on raw boot/vbmeta images
-            let mut rf = File::open(dev_path)
-                .map_err(|e| format!("open avb check {}: {e}", dev_path.display()))?;
-            let _ = avb::inspect_partition_avb(&mut rf, pu.new_info.size)?;
-        }
+        total_written = written_atomic.load(Ordering::Acquire);
+    }
+    drop(raw_targets);
+    super_rw
+        .sync_data()
+        .map_err(|e| format!("fsync super data: {e}"))?;
+
+    for (name, src, dst, size) in &raw_carry {
+        check_cancel()?;
+        prog.update(|g| g.current_partition = format!("carry {name}{target_suffix}"));
+        copy_raw_partition(src, dst, *size, &mut total_written)?;
     }
 
+    // ====================================================================
+    // STEP 6 & 7: Unified Largest-First Pipelined Readback SHA-256 + AVB Check
+    // ====================================================================
+    prog.update(|g| {
+        g.phase = OtaPhase::Verifying;
+        g.current_partition = "readback-sha256".into();
+    });
+
     if !opts.fast_verify {
-        for (name, _, dst, size) in &raw_carry {
-            let exp = raw_carried_hashes.iter().find(|h| &h.0 == name).map(|h| h.2);
-            if exp != Some(read_raw_partition_hash(dst, *size)?) {
-                return Err(format!("ABORT BEFORE COMMIT: carried {} readback mismatch", dst.display()));
+        enum VerifyTask<'a> {
+            Dynamic {
+                label: &'a str,
+                extents: &'a [LpExtent],
+                size: u64,
+                exp_hash: [u8; 32],
+            },
+            Raw {
+                label: String,
+                path: &'a Path,
+                size: u64,
+                exp_hash: Option<[u8; 32]>,
+                check_avb: bool,
+            },
+        }
+        impl VerifyTask<'_> {
+            fn size(&self) -> u64 {
+                match *self {
+                    Self::Dynamic { size, .. } | Self::Raw { size, .. } => size,
+                }
             }
+        }
+
+        let mut tasks: Vec<VerifyTask<'_>> = Vec::new();
+        for pp in &super_plan.partitions {
+            if let Some(pu) = dynamic_updates.iter().find(|u| u.name == pp.base_name) {
+                if let Some(exp_hash) = pu.new_info.hash {
+                    tasks.push(VerifyTask::Dynamic {
+                        label: &pp.target_name,
+                        extents: &pp.extents,
+                        size: pu.new_info.size,
+                        exp_hash,
+                    });
+                }
+            }
+        }
+        for (pu, dev_path) in &raw_to_write {
+            tasks.push(VerifyTask::Raw {
+                label: format!("{}{target_suffix}", pu.name),
+                path: dev_path.as_path(),
+                size: pu.new_info.size,
+                exp_hash: pu.new_info.hash,
+                check_avb: true,
+            });
+        }
+        for (name, _, dst, size) in &raw_carry {
+            let exp_hash = raw_carried_hashes.iter().find(|h| &h.0 == name).map(|h| h.2);
+            tasks.push(VerifyTask::Raw {
+                label: format!("carry {name}{target_suffix}"),
+                path: dst.as_path(),
+                size: *size,
+                exp_hash,
+                check_avb: false,
+            });
+        }
+
+        tasks.sort_unstable_by(|a, b| b.size().cmp(&a.size()));
+        let results: Vec<Result<(), String>> =
+            parallel_map(&tasks, io_workers(opts), |task| match task {
+                VerifyTask::Dynamic {
+                    label,
+                    extents,
+                    size,
+                    exp_hash,
+                } => {
+                    prog.update(|g| g.current_partition = format!("verify {label}"));
+                    let sr = scan_lp_extents(&super_ro, extents, Some(*size), false, 1, cancel)?;
+                    let got = sr.full_hash.unwrap();
+                    if got != *exp_hash {
+                        return Err(format!(
+                            "ABORT BEFORE COMMIT: readback SHA-256 mismatch on {label} (exp={} got={})",
+                            hex_encode(exp_hash),
+                            hex_encode(&got)
+                        ));
+                    }
+                    Ok(())
+                }
+                VerifyTask::Raw {
+                    label,
+                    path,
+                    size,
+                    exp_hash,
+                    check_avb,
+                } => {
+                    prog.update(|g| g.current_partition = format!("verify {label}"));
+                    let f = File::open(path)
+                        .map_err(|e| format!("open verify {}: {e}", path.display()))?;
+                    let sr = scan_byte_ranges(&f, &[(false, 0, *size, None)], Some(*size), 1, cancel)
+                        .map_err(|e| format!("read verify {}: {e}", path.display()))?;
+                    let got = sr.full_hash.unwrap();
+                    if let Some(exp) = exp_hash {
+                        if got != *exp {
+                            return Err(format!(
+                                "ABORT BEFORE COMMIT: raw readback SHA-256 mismatch on {} (exp={} got={})",
+                                path.display(),
+                                hex_encode(exp),
+                                hex_encode(&got)
+                            ));
+                        }
+                    }
+                    if *check_avb {
+                        let mut rf = File::open(path)
+                            .map_err(|e| format!("open avb check {}: {e}", path.display()))?;
+                        let _ = avb::inspect_partition_avb(&mut rf, *size)?;
+                    }
+                    Ok(())
+                }
+            });
+        for r in results {
+            r?;
         }
     }
 
@@ -2022,6 +2558,7 @@ mod tests {
         let env = OtaEnvironment {
             super_device: super_path.clone(),
             by_name_dir: by_name.clone(),
+            mapper_dir: dir.join("mapper"),
             metadata_dir: meta_dir.clone(),
             scratch_overlay_root: ovl_dir.clone(),
             proc_mounts_path: mounts_file,
@@ -2216,6 +2753,7 @@ mod tests {
         let env = OtaEnvironment {
             super_device: super_path,
             by_name_dir: by_name.clone(),
+            mapper_dir: dir.join("mapper"),
             metadata_dir: dir.join("metadata"),
             scratch_overlay_root: dir.join("overlay"),
             proc_mounts_path: dir.join("mounts"),
@@ -2325,5 +2863,191 @@ mod tests {
     fn test_end_to_end_live_cow_ota_clean_overlay_wipes_live_upperdirs() {
         let (_, names) = run_synthetic_ota("clean", false, true, false);
         assert!(!names.iter().any(|n| n == "scratch"));
+    }
+
+    struct ConfigurableBootControl {
+        cur: u32,
+        next: AtomicU32,
+        merge: String,
+    }
+    impl BootControlOps for ConfigurableBootControl {
+        fn current_slot(&self) -> Result<u32, String> {
+            Ok(self.cur)
+        }
+        fn active_boot_slot(&self) -> Result<u32, String> {
+            Ok(self.next.load(Ordering::Acquire))
+        }
+        fn is_slot_bootable(&self, _slot: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn is_slot_successful(&self, _slot: u32) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn set_active_boot_slot(&self, slot: u32) -> Result<(), String> {
+            self.next.store(slot, Ordering::Release);
+            Ok(())
+        }
+        fn mark_boot_successful(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot_merge_status(&self) -> String {
+            self.merge.clone()
+        }
+    }
+
+    #[test]
+    fn test_end_to_end_reclaims_stale_vab_cow_and_blocks_active_snapshots() {
+        let dir = std::env::temp_dir().join(format!("pasang-vab-cow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let by_name = dir.join("by-name");
+        let mapper = dir.join("mapper");
+        let meta_dir = dir.join("metadata");
+        let ovl_dir = dir.join("overlay");
+        let mounts_file = dir.join("mounts");
+        fs::create_dir_all(&by_name).unwrap();
+        fs::create_dir_all(&mapper).unwrap();
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(&mounts_file, "").unwrap();
+
+        // 12 MiB super (usable 11 MiB from sector 2048):
+        // - Active slot `_a`: vendor_a (4 MiB @ 2048..10240)
+        // - Stale VAB COW in `Group: cow`: vendor_a-cow (6 MiB @ 10240..22528)
+        // Free without reclaiming cow = 1 MiB (< 4 MiB needed); with reclaim = 7 MiB!
+        let super_size = 12 * 1024 * 1024u64;
+        let super_path = by_name.join("super");
+        let bd = LpBlockDevice {
+            first_logical_sector: 2048,
+            alignment: 1024 * 1024,
+            alignment_offset: 0,
+            size: super_size,
+            partition_name: "super".into(),
+            flags: 0,
+        };
+        let slot0 = LpMetadata {
+            major_version: 10,
+            minor_version: 2,
+            header_size: LP_HEADER_SIZE_V1_2 as u32,
+            flags: crate::lp::LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
+            reserved: vec![0u8; 124],
+            partitions: vec![
+                LpPartition {
+                    name: "vendor_a".into(),
+                    attributes: crate::lp::LP_PARTITION_ATTR_READONLY
+                        | crate::lp::LP_PARTITION_ATTR_UPDATED,
+                    first_extent_index: 0,
+                    num_extents: 1,
+                    group_index: 1,
+                },
+                LpPartition {
+                    name: "vendor_a-cow".into(),
+                    attributes: 0,
+                    first_extent_index: 1,
+                    num_extents: 1,
+                    group_index: 2,
+                },
+            ],
+            extents: vec![
+                LpExtent { num_sectors: 8192, target_type: LP_TARGET_TYPE_LINEAR, target_data: 2048, target_source: 0 },
+                LpExtent { num_sectors: 12288, target_type: LP_TARGET_TYPE_LINEAR, target_data: 10240, target_source: 0 },
+            ],
+            groups: vec![
+                LpGroup { name: "default".into(), flags: 0, maximum_size: 0 },
+                LpGroup { name: "qti_dynamic_partitions_a".into(), flags: 0, maximum_size: 10 * 1024 * 1024 },
+                LpGroup { name: crate::lp::LP_COW_GROUP_NAME.into(), flags: 0, maximum_size: 0 },
+            ],
+            block_devices: vec![bd.clone()],
+        };
+        let slot1 = LpMetadata {
+            major_version: 10,
+            minor_version: 2,
+            header_size: LP_HEADER_SIZE_V1_2 as u32,
+            flags: crate::lp::LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
+            reserved: vec![0u8; 124],
+            partitions: vec![],
+            extents: vec![],
+            groups: vec![LpGroup { name: "default".into(), flags: 0, maximum_size: 0 }],
+            block_devices: vec![bd],
+        };
+        let hdr = build_synthetic_super_header(super_size, &slot0, &slot1).unwrap();
+        let mut raw = vec![0u8; super_size as usize];
+        raw[..hdr.len()].copy_from_slice(&hdr);
+        raw[2048 * 512..2048 * 512 + 4 * 1024 * 1024].fill(0x41);
+        fs::write(&super_path, &raw).unwrap();
+
+        // Completely different 4 MiB vendor image (0% aliasing -> requires 4 MiB free in super!)
+        let new_vendor = vec![0x5Au8; 4 * 1024 * 1024];
+        let ota_bytes = build_synthetic_payload(4096, &["vendor"], &[("vendor", &new_vendor)]);
+        let ota_path = dir.join("update.bin");
+        fs::write(&ota_path, &ota_bytes).unwrap();
+
+        // Simulate idle unmounted `vendor_a-cow` left by first_stage_mount after VAB merge.
+        fs::write(mapper.join("vendor_a"), b"").unwrap();
+        fs::write(mapper.join("vendor_a-cow"), b"").unwrap();
+
+        let env = OtaEnvironment {
+            super_device: super_path.clone(),
+            by_name_dir: by_name,
+            mapper_dir: mapper.clone(),
+            metadata_dir: meta_dir,
+            scratch_overlay_root: ovl_dir,
+            proc_mounts_path: mounts_file,
+            otacerts_path: dir.join("missing_certs.zip"),
+            live_dm_occupied: vec![(2048, 10240)],
+            ab_partitions: Vec::new(),
+        };
+        let opts = OtaOptions {
+            allow_dev_key: true,
+            ..Default::default()
+        };
+
+        // 1. Refuse if BootControl merge status is "unknown" while super has COW partitions
+        let bc_unknown = ConfigurableBootControl {
+            cur: 0,
+            next: AtomicU32::new(0),
+            merge: "unknown".into(),
+        };
+        let err = run_ota(&env, &bc_unknown, &ota_path, &opts, None, None).unwrap_err();
+        assert!(err.contains("COW partitions"), "unexpected err: {err}");
+
+        // 2. Refuse if an active VAB snapshot mapper node exists (`-base` or target `_b-cow`)
+        let bc_none = ConfigurableBootControl {
+            cur: 0,
+            next: AtomicU32::new(0),
+            merge: "none".into(),
+        };
+        for active_node in ["vendor_a-base", "vendor_b-cow", "vendor_a-user-cow", "vendor_a-cow-img"] {
+            let p = mapper.join(active_node);
+            fs::write(&p, b"").unwrap();
+            let err = run_ota(&env, &bc_none, &ota_path, &opts, None, None).unwrap_err();
+            assert!(err.contains(active_node), "expected {active_node} block, got: {err}");
+            fs::remove_file(&p).unwrap();
+        }
+
+        // 3. Slot info JSON must match reclaimed free space (7 MiB) and exclude stale cow count
+        let slot_json = crate::ffi::build_slot_info_json(&env, &bc_none);
+        assert!(
+            slot_json.contains(&format!("\"super_free_bytes\":{}", 7 * 1024 * 1024)),
+            "slot_json={slot_json}"
+        );
+        assert!(
+            slot_json.contains("\"active_partition_count\":1"),
+            "slot_json={slot_json}"
+        );
+
+        // 4. With merge_status == "none" and only idle `vendor_a-cow`, OTA succeeds cleanly!
+        let res = run_ota(&env, &bc_none, &ota_path, &opts, None, None).unwrap();
+        assert_eq!(res.committed_slot, 1);
+        assert_eq!(res.plan.free_super_before, 7 * 1024 * 1024);
+        assert_eq!(res.plan.free_super_after, 3 * 1024 * 1024);
+        assert_eq!(bc_none.active_boot_slot().unwrap(), 1);
+
+        let sup = fs::read(&super_path).unwrap();
+        let geom = parse_geometry(&sup).unwrap();
+        let target = parse_slot_metadata(&sup, &geom, 1).unwrap();
+        assert_eq!(target.partitions.len(), 1);
+        assert_eq!(target.partitions[0].name, "vendor_b");
+        assert!(!target.groups.iter().any(|g| g.name == crate::lp::LP_COW_GROUP_NAME));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

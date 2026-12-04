@@ -6,7 +6,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Read, Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::crypto::{crc32, sha256_prefix16};
@@ -22,6 +26,33 @@ pub const PIDX_VERSION: u32 = 1;
 /// cuts index memory in half vs full 256-bit keys).
 pub type BlockKey = [u8; 16];
 
+/// Zero-overhead identity hasher for `BlockKey`: since keys are cryptographic SHA-256 digests,
+/// their first 64 bits are already uniformly distributed, eliminating millions of SipHash calls.
+#[derive(Default)]
+pub struct BlockKeyHasher(u64);
+
+impl Hasher for BlockKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.len() >= 8 {
+            self.0 = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+        } else {
+            let mut acc = 0u64;
+            for &b in bytes {
+                acc = (acc << 8) | (b as u64);
+            }
+            self.0 = acc;
+        }
+    }
+}
+
+pub type BlockKeyMap = HashMap<BlockKey, u64, BuildHasherDefault<BlockKeyHasher>>;
+
 /// Precomputed 128-bit SHA-256 prefix of an all-zero 4 KiB block.
 pub fn zero_block_key() -> BlockKey {
     const ZERO_4K: [u8; 4096] = [0u8; 4096];
@@ -32,15 +63,28 @@ pub fn zero_block_key() -> BlockKey {
 /// Maps `BlockKey` -> physical starting sector (`u64`, 8-sector / 4 KiB aligned).
 #[derive(Debug, Default, Clone)]
 pub struct ActiveBlockIndex {
-    pub map: HashMap<BlockKey, u64>,
+    pub map: BlockKeyMap,
     pub total_blocks_indexed: u64,
 }
 
 impl ActiveBlockIndex {
     pub fn with_capacity(blocks: usize) -> Self {
         Self {
-            map: HashMap::with_capacity(blocks),
+            map: HashMap::with_capacity_and_hasher(blocks, BuildHasherDefault::default()),
             total_blocks_indexed: 0,
+        }
+    }
+
+    /// Build an index directly from pre-scanned `(BlockKey, phys_sector)` pairs in logical order
+    /// (keeps the first/lowest physical sector for duplicate keys, matching sequential indexing).
+    pub fn from_pairs(pairs: Vec<(BlockKey, u64)>, total_blocks: u64) -> Self {
+        let mut map = HashMap::with_capacity_and_hasher(pairs.len(), BuildHasherDefault::default());
+        for (k, sec) in pairs {
+            map.entry(k).or_insert(sec);
+        }
+        Self {
+            map,
+            total_blocks_indexed: total_blocks,
         }
     }
 
@@ -93,8 +137,8 @@ impl ActiveBlockIndex {
         Ok(added)
     }
 
-    /// Multi-threaded 4 KiB active-slot indexer reading `super` in 8 MiB sequential bursts
-    /// and hashing 4 KiB blocks in parallel across CPU cores (`std::thread::scope`, 0 external crates).
+    /// Multi-threaded 4 KiB active-slot indexer reading `super` in 4 MiB chunks across a single
+    /// persistent worker pool (`std::thread::scope`, 0 per-chunk thread spawns).
     /// Produces the exact same deterministic lowest-physical-sector mapping as `index_super_extents`.
     pub fn index_super_extents_parallel(
         &mut self,
@@ -109,77 +153,91 @@ impl ActiveBlockIndex {
             return self.index_super_extents(super_file, extents);
         }
 
-        // 8 MiB chunk = 2048 × 4 KiB blocks -> evenly split across up to 8 threads
-        let mut buf = vec![0u8; 8 * 1024 * 1024];
-        let mut added = 0u64;
-
-        for ext in extents {
-            if ext.target_type != LP_TARGET_TYPE_LINEAR || ext.target_source != 0 {
-                continue;
-            }
-            if ext.target_data % LP_SECTORS_PER_BLOCK != 0
-                || ext.num_sectors % LP_SECTORS_PER_BLOCK != 0
-            {
-                continue;
-            }
-            let total_bytes = ext.num_sectors * LP_SECTOR_SIZE;
-            let base_byte = ext.target_data * LP_SECTOR_SIZE;
-            super_file
-                .seek(SeekFrom::Start(base_byte))
-                .map_err(|e| format!("seek super@{base_byte}: {e}"))?;
-
-            let mut done = 0u64;
-            while done < total_bytes {
-                let take = ((total_bytes - done) as usize).min(buf.len());
-                super_file
-                    .read_exact(&mut buf[..take])
-                    .map_err(|e| format!("read super@{}: {e}", base_byte + done))?;
-                let chunk_start_sec = ext.target_data + (done / LP_SECTOR_SIZE);
-                let nblks = take / (LP_BLOCK_SIZE as usize);
-                let per_worker = nblks.div_ceil(workers).max(1);
-                let slice = &buf[..nblks * (LP_BLOCK_SIZE as usize)];
-
-                let parts: Vec<Vec<(BlockKey, u64)>> = thread::scope(|s| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for wi in 0..workers {
-                        let b_start = wi * per_worker;
-                        if b_start >= nblks {
-                            break;
-                        }
-                        let b_end = (b_start + per_worker).min(nblks);
-                        let sub = &slice[b_start * (LP_BLOCK_SIZE as usize)
-                            ..b_end * (LP_BLOCK_SIZE as usize)];
-                        let sec0 = chunk_start_sec + (b_start as u64) * LP_SECTORS_PER_BLOCK;
-                        handles.push(s.spawn(move || {
-                            let mut out = Vec::with_capacity(b_end - b_start);
-                            for (bi, blk) in
-                                sub.chunks_exact(LP_BLOCK_SIZE as usize).enumerate()
-                            {
-                                let key = sha256_prefix16(blk);
-                                if key != zkey {
-                                    out.push((key, sec0 + (bi as u64) * LP_SECTORS_PER_BLOCK));
-                                }
-                            }
-                            out
-                        }));
-                    }
-                    handles
-                        .into_iter()
-                        .map(|h| h.join().unwrap_or_default())
-                        .collect()
-                });
-
-                for part in parts {
-                    for (key, phys_sector) in part {
-                        self.map.entry(key).or_insert(phys_sector);
-                    }
+        #[cfg(unix)]
+        {
+            const CHUNK_BLOCKS: u64 = (4 * 1024 * 1024) / LP_BLOCK_SIZE; // 1024 blocks = 4 MiB
+            let mut chunks: Vec<(u64, usize)> = Vec::new();
+            let mut added = 0u64;
+            for ext in extents {
+                if ext.target_type != LP_TARGET_TYPE_LINEAR || ext.target_source != 0 {
+                    continue;
                 }
-                added += nblks as u64;
-                done += take as u64;
+                if ext.target_data % LP_SECTORS_PER_BLOCK != 0
+                    || ext.num_sectors % LP_SECTORS_PER_BLOCK != 0
+                {
+                    continue;
+                }
+                let mut rem = ext.num_sectors / LP_SECTORS_PER_BLOCK;
+                let mut sec = ext.target_data;
+                while rem > 0 {
+                    let take = rem.min(CHUNK_BLOCKS);
+                    chunks.push((sec, take as usize));
+                    sec += take * LP_SECTORS_PER_BLOCK;
+                    rem -= take;
+                    added += take;
+                }
             }
+            if chunks.is_empty() {
+                return Ok(0);
+            }
+            let nchunks = chunks.len();
+            let next_chunk = AtomicUsize::new(0);
+            let file_ref: &File = &*super_file;
+            let results: Vec<std::sync::Mutex<Option<Result<Vec<(BlockKey, u64)>, String>>>> =
+                (0..nchunks).map(|_| std::sync::Mutex::new(None)).collect();
+
+            thread::scope(|s| {
+                for _ in 0..workers.min(nchunks) {
+                    s.spawn(|| {
+                        let mut buf = vec![0u8; (CHUNK_BLOCKS * LP_BLOCK_SIZE) as usize];
+                        loop {
+                            let ci = next_chunk.fetch_add(1, Ordering::Relaxed);
+                            if ci >= nchunks {
+                                break;
+                            }
+                            let (sec0, nblks) = chunks[ci];
+                            let nbytes = nblks * (LP_BLOCK_SIZE as usize);
+                            let base_byte = sec0 * LP_SECTOR_SIZE;
+                            let res = file_ref
+                                .read_exact_at(&mut buf[..nbytes], base_byte)
+                                .map_err(|e| format!("read super@{base_byte}: {e}"))
+                                .map(|()| {
+                                    let mut out = Vec::with_capacity(nblks);
+                                    for (bi, blk) in buf[..nbytes]
+                                        .chunks_exact(LP_BLOCK_SIZE as usize)
+                                        .enumerate()
+                                    {
+                                        let key = sha256_prefix16(blk);
+                                        if key != zkey {
+                                            out.push((
+                                                key,
+                                                sec0 + (bi as u64) * LP_SECTORS_PER_BLOCK,
+                                            ));
+                                        }
+                                    }
+                                    out
+                                });
+                            *results[ci].lock().unwrap() = Some(res);
+                        }
+                    });
+                }
+            });
+
+            for slot in results {
+                let pairs = slot
+                    .into_inner()
+                    .unwrap()
+                    .ok_or_else(|| "missing parallel index chunk".to_string())??;
+                for (key, phys_sector) in pairs {
+                    self.map.entry(key).or_insert(phys_sector);
+                }
+            }
+            self.total_blocks_indexed += added;
+            return Ok(added);
         }
-        self.total_blocks_indexed += added;
-        Ok(added)
+
+        #[cfg(not(unix))]
+        self.index_super_extents(super_file, extents)
     }
 
     /// Index an in-memory buffer placed at `phys_start_sector` (helper for tests & tools).
@@ -231,7 +289,7 @@ impl ActiveBlockIndex {
         if crc32(body) != expected_crc {
             return Err("PIDX index CRC32 mismatch".into());
         }
-        let mut map = HashMap::with_capacity(count);
+        let mut map = HashMap::with_capacity_and_hasher(count, BuildHasherDefault::default());
         for rec in body.chunks_exact(24) {
             let mut key = [0u8; 16];
             key.copy_from_slice(&rec[0..16]);
@@ -278,29 +336,40 @@ pub fn build_extent_alias_runs(
     min_alias_blocks: u64,
 ) -> (Vec<LogicalRun>, AliasPlanStats) {
     let zkey = zero_block_key();
-    let mut raw_runs: Vec<LogicalRun> = Vec::with_capacity(new_block_keys.len());
-
+    // Coalesce contiguous Alias / Allocate runs inline (avoids allocating a multi-MiB per-block Vec).
+    let mut coalesced: Vec<LogicalRun> = Vec::with_capacity(256);
     for key in new_block_keys {
-        if *key == zkey {
-            raw_runs.push(LogicalRun::Allocate {
-                num_sectors: LP_SECTORS_PER_BLOCK,
-            });
-        } else if let Some(&phys_sec) = active_index.map.get(key) {
-            raw_runs.push(LogicalRun::Alias {
-                phys_start_sector: phys_sec,
-                num_sectors: LP_SECTORS_PER_BLOCK,
-            });
+        if *key != zkey {
+            if let Some(&phys_sec) = active_index.map.get(key) {
+                if let Some(LogicalRun::Alias {
+                    phys_start_sector,
+                    num_sectors,
+                }) = coalesced.last_mut()
+                {
+                    if *phys_start_sector + *num_sectors == phys_sec {
+                        *num_sectors += LP_SECTORS_PER_BLOCK;
+                        continue;
+                    }
+                }
+                coalesced.push(LogicalRun::Alias {
+                    phys_start_sector: phys_sec,
+                    num_sectors: LP_SECTORS_PER_BLOCK,
+                });
+                continue;
+            }
+        }
+        if let Some(LogicalRun::Allocate { num_sectors }) = coalesced.last_mut() {
+            *num_sectors += LP_SECTORS_PER_BLOCK;
         } else {
-            raw_runs.push(LogicalRun::Allocate {
+            coalesced.push(LogicalRun::Allocate {
                 num_sectors: LP_SECTORS_PER_BLOCK,
             });
         }
     }
 
-    // Coalesce contiguous runs first, then promote sub-threshold Alias runs to Allocate
-    // (avoiding tiny 4 KiB dm-linear fragmentation) and re-coalesce!
+    // Promote sub-threshold Alias runs to Allocate (avoiding tiny 4 KiB dm-linear fragmentation)
+    // and re-coalesce!
     let min_alias_sectors = min_alias_blocks * LP_SECTORS_PER_BLOCK;
-    let mut coalesced = coalesce_runs(raw_runs);
     for r in &mut coalesced {
         if let LogicalRun::Alias { num_sectors, .. } = *r {
             if num_sectors < min_alias_sectors {

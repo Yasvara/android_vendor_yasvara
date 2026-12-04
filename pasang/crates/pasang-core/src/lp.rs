@@ -25,6 +25,11 @@ pub const LP_PARTITION_ATTR_READONLY: u32 = 1 << 0;
 pub const LP_PARTITION_ATTR_SLOT_SUFFIXED: u32 = 1 << 1;
 pub const LP_PARTITION_ATTR_UPDATED: u32 = 1 << 2;
 
+pub const LP_HEADER_FLAG_VIRTUAL_AB_DEVICE: u32 = 1 << 0;
+pub const LP_HEADER_FLAG_OVERLAYS_ACTIVE: u32 = 1 << 1;
+
+pub const LP_COW_GROUP_NAME: &str = "cow";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LpGeometry {
     pub metadata_max_size: u32,
@@ -113,6 +118,17 @@ impl LpMetadata {
 
     pub fn super_size_bytes(&self) -> u64 {
         self.block_devices.first().map(|b| b.size).unwrap_or(0)
+    }
+
+    pub fn partition_group_name(&self, part: &LpPartition) -> Option<&str> {
+        self.groups.get(part.group_index as usize).map(|g| g.name.as_str())
+    }
+
+    /// Returns `true` for Virtual A/B snapshot COW partitions (`Group: cow` or `*-cow`).
+    /// After a VAB merge completes (`Update state: none`), AOSP `libsnapshot` leaves these
+    /// entries in `super` metadata and reclaims them on the next OTA.
+    pub fn is_cow_partition(&self, part: &LpPartition) -> bool {
+        self.partition_group_name(part) == Some(LP_COW_GROUP_NAME) || part.name.ends_with("-cow")
     }
 }
 
@@ -631,9 +647,11 @@ pub struct OtaPartitionExtentSpec {
 /// Anti-fragmentation & extent budget limits for `dm-linear` Extent Aliasing.
 #[derive(Debug, Clone, Copy)]
 pub struct ExtentLimits {
-    /// Maximum `dm-linear` extents allowed per dynamic partition (default: 64).
+    /// Maximum `dm-linear` extents allowed per dynamic partition (default: 256).
     pub max_extents_per_part: usize,
-    /// Maximum total extents across all partitions in target slot (default: 256).
+    /// Maximum total extents across all partitions in target slot (default: 1024).
+    /// 1024 extents = 24.5 KiB (< 38% of Android's 64 KiB `metadata_max_size`) and adds
+    /// ~2 ns to `dm-linear`'s O(log N) binary search while preventing large alias demotions.
     pub max_total_extents: usize,
     /// Minimum contiguous Alias run length in 512B sectors (default: 512 = 256 KiB).
     pub min_alias_sectors: u64,
@@ -645,8 +663,8 @@ pub struct ExtentLimits {
 impl Default for ExtentLimits {
     fn default() -> Self {
         Self {
-            max_extents_per_part: 64,
-            max_total_extents: 256,
+            max_extents_per_part: 256,
+            max_total_extents: 1024,
             min_alias_sectors: 512, // 256 KiB
             allow_dm_zero: false,
         }
@@ -958,17 +976,25 @@ pub fn plan_ota_inactive_slot(
     //    - Active slot's suffixed partitions (ALL extents)
     //    - Live dm-linear extents (e.g., active mounted partitions + mounted scratch)
     //    - `scratch` partition extents if `preserve_scratch == true`
+    //    - Non-slot-suffixed partitions OTHER than stale Virtual A/B `cow` partitions
+    //      (AOSP `libsnapshot` intentionally leaves `Group: cow` / `*-cow` entries in
+    //      `super` after VAB merge finishes with `Update state: none` and reclaims them
+    //      on the next OTA; active snapshots are gated upstream in `run_ota`).
     let mut protected: Vec<(u64, u64)> = live_occupied.to_vec();
     let mut active_slot_readonly: Vec<(u64, u64)> = Vec::new();
-    let mut preserved_unslotted: Vec<(LpPartition, Vec<LpExtent>)> = Vec::new();
+    let mut preserved_unslotted: Vec<(LpPartition, Option<LpGroup>, Vec<LpExtent>)> = Vec::new();
 
     for p in &active_meta.partitions {
         let exts = active_meta.partition_extents(p);
+        let is_cow_part = active_meta.is_cow_partition(p);
         let is_scratch = p.name == "scratch";
         let is_active_part = p.name.ends_with(active_suffix);
         let is_target_part = p.name.ends_with(target_suffix);
 
-        if is_active_part {
+        if is_cow_part {
+            // Reclaim stale Virtual A/B COW extents (and never carry them to target_slot).
+            continue;
+        } else if is_active_part {
             for e in exts {
                 if e.target_type == LP_TARGET_TYPE_LINEAR && e.target_source == 0 {
                     let iv = (e.target_data, e.target_data + e.num_sectors);
@@ -983,7 +1009,8 @@ pub fn plan_ota_inactive_slot(
                         protected.push((e.target_data, e.target_data + e.num_sectors));
                     }
                 }
-                preserved_unslotted.push((p.clone(), exts.to_vec()));
+                let src_group = active_meta.groups.get(p.group_index as usize).cloned();
+                preserved_unslotted.push((p.clone(), src_group, exts.to_vec()));
             }
         } else if !is_target_part {
             // Other non-slot-suffixed partitions (preserve safely)
@@ -992,7 +1019,8 @@ pub fn plan_ota_inactive_slot(
                     protected.push((e.target_data, e.target_data + e.num_sectors));
                 }
             }
-            preserved_unslotted.push((p.clone(), exts.to_vec()));
+            let src_group = active_meta.groups.get(p.group_index as usize).cloned();
+            preserved_unslotted.push((p.clone(), src_group, exts.to_vec()));
         }
     }
 
@@ -1038,10 +1066,23 @@ pub fn plan_ota_inactive_slot(
         normalized_specs.push((spec.base_name.clone(), spec.total_bytes, runs));
     }
 
-    // Enforce global total extent budget across all partitions
+    // Enforce global total extent budget across all partitions (clamped safely to `metadata_max_size`)
+    let preserved_ext_count: usize = preserved_unslotted.iter().map(|(_, _, e)| e.len()).sum();
+    let fixed_meta_bytes = LP_HEADER_SIZE_V1_2
+        + (specs.len() + preserved_unslotted.len() + 2) * 52
+        + (active_meta.groups.len() + 4) * 48
+        + active_meta.block_devices.len().max(1) * 64
+        + 1024;
+    let max_meta_extents = (geom.metadata_max_size as usize)
+        .saturating_sub(fixed_meta_bytes)
+        / 24;
+    let effective_max_total = limits
+        .max_total_extents
+        .min(max_meta_extents.saturating_sub(preserved_ext_count).max(specs.len()));
+
     loop {
         let total_runs: usize = normalized_specs.iter().map(|(_, _, r)| r.len()).sum();
-        if total_runs <= limits.max_total_extents {
+        if total_runs <= effective_max_total {
             break;
         }
         // Demote the smallest Alias run across all partitions
@@ -1191,14 +1232,27 @@ pub fn plan_ota_inactive_slot(
         }
     }
 
-    // 5. Assemble target_slot LpMetadata (mirror groups cleanly from active_meta or existing target slot)
+    // 5. Assemble target_slot LpMetadata (mirror groups cleanly without any stale `cow` group)
     let base_target_meta = parse_slot_metadata(meta_buf, &geom, target_slot).unwrap_or_else(|_| {
         // Construct clean groups mirroring active slot
         active_meta.clone()
     });
-    let mut groups = base_target_meta.groups.clone();
+    let mut groups: Vec<LpGroup> = base_target_meta
+        .groups
+        .iter()
+        .filter(|g| g.name != LP_COW_GROUP_NAME)
+        .cloned()
+        .collect();
+    if groups.is_empty() {
+        groups.push(LpGroup {
+            name: "default".into(),
+            flags: 0,
+            maximum_size: 0,
+        });
+    }
     // Ensure target slot's dynamic group exists (e.g., `qti_dynamic_partitions_a` / `_b`)
-    let target_group_idx = find_or_build_target_group(&mut groups, active_suffix, target_suffix);
+    let target_group_idx =
+        find_or_build_target_group(&mut groups, &active_meta.groups, active_suffix, target_suffix);
 
     let mut new_parts: Vec<LpPartition> = Vec::new();
     let mut new_exts: Vec<LpExtent> = Vec::new();
@@ -1230,14 +1284,21 @@ pub fn plan_ota_inactive_slot(
         *grp_totals.entry(target_group_idx).or_insert(0) += bytes;
     }
 
-    // Preserve unslotted partitions (e.g. `scratch` if `preserve_scratch` was requested)
-    for (p, exts) in preserved_unslotted {
+    // Preserve unslotted partitions (e.g. `scratch` if `preserve_scratch` was requested),
+    // resolving each partition's group by name rather than assuming identical group indices.
+    for (p, src_group, exts) in preserved_unslotted {
         let first_idx = new_exts.len() as u32;
         let bytes: u64 = exts.iter().map(|e| e.num_sectors * LP_SECTOR_SIZE).sum();
-        let gi = if (p.group_index as usize) < groups.len() {
-            p.group_index
-        } else {
-            0
+        let gi = match src_group {
+            Some(sg) if sg.name != LP_COW_GROUP_NAME => {
+                if let Some((idx, _)) = groups.iter().enumerate().find(|(_, g)| g.name == sg.name) {
+                    idx as u32
+                } else {
+                    groups.push(sg);
+                    (groups.len() - 1) as u32
+                }
+            }
+            _ => 0,
         };
         new_exts.extend_from_slice(&exts);
         new_parts.push(LpPartition {
@@ -1263,12 +1324,19 @@ pub fn plan_ota_inactive_slot(
         }
     }
 
+    let has_scratch_in_target = new_parts.iter().any(|p| p.name == "scratch");
+    let target_flags = if has_scratch_in_target {
+        active_meta.flags
+    } else {
+        active_meta.flags & !LP_HEADER_FLAG_OVERLAYS_ACTIVE
+    };
+
     let total_extents = new_exts.len();
     let new_meta = LpMetadata {
         major_version: active_meta.major_version,
         minor_version: active_meta.minor_version,
         header_size: active_meta.header_size,
-        flags: active_meta.flags,
+        flags: target_flags,
         reserved: active_meta.reserved.clone(),
         partitions: new_parts,
         extents: new_exts,
@@ -1313,6 +1381,7 @@ pub fn plan_ota_inactive_slot(
 
 fn find_or_build_target_group(
     groups: &mut Vec<LpGroup>,
+    active_groups: &[LpGroup],
     active_suffix: &str,
     target_suffix: &str,
 ) -> u32 {
@@ -1323,12 +1392,13 @@ fn find_or_build_target_group(
     {
         return idx as u32;
     }
-    // Derive from active slot's suffixed group
-    if let Some(ag) = groups
+    // Derive from active slot's suffixed group (checking target metadata first, then active_meta)
+    let active_group = groups
         .iter()
+        .chain(active_groups.iter())
         .find(|g| g.name.ends_with(active_suffix))
-        .cloned()
-    {
+        .cloned();
+    if let Some(ag) = active_group {
         let prefix = ag.name.strip_suffix(active_suffix).unwrap_or(&ag.name);
         groups.push(LpGroup {
             name: format!("{prefix}{target_suffix}"),
@@ -1536,5 +1606,145 @@ mod tests {
         let err = plan_ota_inactive_slot(&super_hdr, 1, &specs, &[], false, ExtentLimits::default())
             .unwrap_err();
         assert!(err.contains("not inside active slot"));
+    }
+
+    #[test]
+    fn test_reclaims_stale_vab_cow_partitions_and_strips_cow_group() {
+        // Reproduces post-VAB-merge `super` layout (Update state: none) where AOSP libsnapshot
+        // left `*_a-cow` partitions in `Group: cow` occupying ~50% of `super` alongside `*_a`.
+        // 128 MiB super (262,144 sectors), usable from sector 2048 (127 MiB):
+        // - Active `_a`: system_a (24 MiB) + vendor_a (32 MiB) = 56 MiB
+        // - Stale `cow`: system_a-cow (24 MiB) + vendor_a-cow (32 MiB) = 56 MiB
+        // Free WITHOUT reclaiming cow = 15 MiB; free WITH reclaiming cow = 71 MiB.
+        let super_bytes = 128 * 1024 * 1024u64;
+        let bd = LpBlockDevice {
+            first_logical_sector: 2048,
+            alignment: 1024 * 1024,
+            alignment_offset: 0,
+            size: super_bytes,
+            partition_name: "super".into(),
+            flags: 0,
+        };
+        let slot0_groups = vec![
+            LpGroup { name: "default".into(), flags: 0, maximum_size: 0 },
+            LpGroup {
+                name: "qti_dynamic_partitions_a".into(),
+                flags: 0,
+                maximum_size: super_bytes - 4 * 1024 * 1024,
+            },
+            LpGroup { name: LP_COW_GROUP_NAME.into(), flags: 0, maximum_size: 0 },
+        ];
+        let lin = |n, at| LpExtent {
+            num_sectors: n,
+            target_type: LP_TARGET_TYPE_LINEAR,
+            target_data: at,
+            target_source: 0,
+        };
+        let ro_upd = LP_PARTITION_ATTR_READONLY | LP_PARTITION_ATTR_UPDATED;
+        let slot0 = LpMetadata {
+            major_version: 10,
+            minor_version: 2,
+            header_size: LP_HEADER_SIZE_V1_2 as u32,
+            flags: LP_HEADER_FLAG_VIRTUAL_AB_DEVICE | LP_HEADER_FLAG_OVERLAYS_ACTIVE,
+            reserved: vec![0u8; 124],
+            partitions: vec![
+                LpPartition { name: "system_a".into(), attributes: ro_upd, first_extent_index: 0, num_extents: 1, group_index: 1 },
+                LpPartition { name: "vendor_a".into(), attributes: ro_upd, first_extent_index: 1, num_extents: 1, group_index: 1 },
+                LpPartition { name: "system_a-cow".into(), attributes: 0, first_extent_index: 2, num_extents: 1, group_index: 2 },
+                LpPartition { name: "vendor_a-cow".into(), attributes: 0, first_extent_index: 3, num_extents: 1, group_index: 2 },
+            ],
+            extents: vec![
+                lin(49152, 2048),   // system_a: 24 MiB @ 2048..51200
+                lin(65536, 51200),  // vendor_a: 32 MiB @ 51200..116736
+                lin(49152, 116736), // system_a-cow: 24 MiB @ 116736..165888
+                lin(65536, 165888), // vendor_a-cow: 32 MiB @ 165888..231424
+            ],
+            groups: slot0_groups,
+            block_devices: vec![bd.clone()],
+        };
+        // Minimal slot 1 containing only `default` + stale `cow` (no `qti_dynamic_partitions_b` yet!)
+        let slot1 = LpMetadata {
+            major_version: 10,
+            minor_version: 2,
+            header_size: LP_HEADER_SIZE_V1_2 as u32,
+            flags: LP_HEADER_FLAG_VIRTUAL_AB_DEVICE,
+            reserved: vec![0u8; 124],
+            partitions: vec![],
+            extents: vec![],
+            groups: vec![
+                LpGroup { name: "default".into(), flags: 0, maximum_size: 0 },
+                LpGroup { name: LP_COW_GROUP_NAME.into(), flags: 0, maximum_size: 0 },
+            ],
+            block_devices: vec![bd],
+        };
+        let super_hdr = build_synthetic_super_header(super_bytes, &slot0, &slot1).unwrap();
+
+        // Request 40 MiB of brand-new delta allocations (> 15 MiB un-reclaimed free, < 71 MiB reclaimed!)
+        let specs = vec![
+            OtaPartitionExtentSpec {
+                base_name: "system".into(),
+                total_bytes: 24 * 1024 * 1024,
+                runs: vec![
+                    LogicalRun::Alias { phys_start_sector: 2048, num_sectors: 16384 }, // 8 MiB aliased
+                    LogicalRun::Allocate { num_sectors: 32768 },                       // 16 MiB delta
+                ],
+            },
+            OtaPartitionExtentSpec {
+                base_name: "vendor".into(),
+                total_bytes: 32 * 1024 * 1024,
+                runs: vec![
+                    LogicalRun::Alias { phys_start_sector: 51200, num_sectors: 16384 }, // 8 MiB aliased
+                    LogicalRun::Allocate { num_sectors: 49152 },                        // 24 MiB delta
+                ],
+            },
+        ];
+
+        let plan = plan_ota_inactive_slot(
+            &super_hdr,
+            0, // active = _a
+            &specs,
+            &[],
+            false,
+            ExtentLimits::default(),
+        )
+        .unwrap();
+
+        assert_eq!(plan.target_slot, 1);
+        assert_eq!(plan.free_bytes_before, 71 * 1024 * 1024);
+        assert_eq!(plan.total_bytes_to_write, 40 * 1024 * 1024);
+        assert_eq!(plan.free_bytes_after, 31 * 1024 * 1024);
+
+        let geom = parse_geometry(&plan.new_meta_buf).unwrap();
+        let target = parse_slot_metadata(&plan.new_meta_buf, &geom, 1).unwrap();
+        assert!(
+            !target.groups.iter().any(|g| g.name == LP_COW_GROUP_NAME),
+            "target slot must not retain stale cow group: {:?}",
+            target.groups
+        );
+        assert!(
+            !target.partitions.iter().any(|p| p.name.ends_with("-cow")),
+            "target slot must not retain stale -cow partitions: {:?}",
+            target.partitions
+        );
+        assert!(
+            target.groups.iter().any(|g| g.name == "qti_dynamic_partitions_b"),
+            "target group should be derived from active slot: {:?}",
+            target.groups
+        );
+        assert_eq!(target.flags, LP_HEADER_FLAG_VIRTUAL_AB_DEVICE);
+        for p in &target.partitions {
+            assert_eq!(p.attributes & LP_PARTITION_ATTR_UPDATED, 0);
+            assert_eq!(target.partition_group_name(p), Some("qti_dynamic_partitions_b"));
+        }
+        // Every newly written segment must stay strictly outside active `_a` (sectors 2048..116736)
+        for pp in &plan.partitions {
+            for seg in &pp.write_segments {
+                let s = seg.super_byte_offset / LP_SECTOR_SIZE;
+                assert!(s >= 116736, "write segment {s} overlapped active slot");
+            }
+        }
+        // Active slot `_a` metadata must remain completely intact for rollback safety
+        let active_after = parse_slot_metadata(&plan.new_meta_buf, &geom, 0).unwrap();
+        assert_eq!(active_after, slot0);
     }
 }
