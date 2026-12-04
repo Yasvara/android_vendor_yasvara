@@ -19,8 +19,8 @@
 //! The client queues its request without waiting for the verdict. The daemon still decides
 //! before reading a byte: an unenrolled caller's request is dropped unread, and the client reads
 //! the queued verdict before the ECONNRESET that the daemon's close() leaves behind. A request
-//! carries no mount namespace unless a verdict with `VF_WANTS_MNTNS` sent the client back to
-//! ask again with one.
+//! never carries a mount-namespace descriptor. `su -t PID` names the pid in this header, and a
+//! confined grant is joined by the daemon from the caller's pid (`SO_PEERCRED`).
 
 #![forbid(unsafe_code)]
 
@@ -42,10 +42,6 @@ pub const PROJECTED_SOCKET_PATH: &str = "/system/xbin/.s/ctl.sock";
 pub const MAGIC: u32 = 0x5553_4159; // "YASU"
 pub const VERSION: u16 = 1;
 
-/// Verdict `b` bit: the grant confines the caller to its own mount namespace, so the request
-/// must carry a descriptor of it. Without the bit the client sends none: on Android an app
-/// domain may not open `/proc/self/ns/mnt` at all (SELinux denies `read` on nsfs).
-pub const VF_WANTS_MNTNS: u32 = 1 << 31;
 /// Reported by `su -v` / `su -V`.
 pub const VERSION_NAME: &str = "1.0";
 pub const VERSION_CODE: u32 = 1;
@@ -73,10 +69,10 @@ pub const RF_HAS_CMD: u16 = 1 << 4;
 pub const RF_HAS_SHELL: u16 = 1 << 5;
 pub const RF_HAS_USER: u16 = 1 << 6;
 pub const RF_HAS_STDIO_FDS: u16 = 1 << 7;
-pub const RF_HAS_MNTNS_FD: u16 = 1 << 8;
-/// The mount namespace fd names a target (`su -t PID`), not the caller's own view.
-pub const RF_TARGET_NS: u16 = 1 << 9;
-const RF_KNOWN: u16 = (1 << 10) - 1;
+/// `su -t PID` for a pid other than 1. The pid is [`Request::target_pid`]; the daemon opens
+/// `/proc/<pid>/ns/mnt`. PID 1 is the daemon's own namespace and is not this flag.
+pub const RF_TARGET_NS: u16 = 1 << 8;
+const RF_KNOWN: u16 = (1 << 9) - 1;
 
 // Frame kinds.
 pub const KIND_VERDICT: u8 = 1;
@@ -240,7 +236,10 @@ pub struct Request {
     pub tier: u8,
     pub rows: u16,
     pub cols: u16,
+    /// Only the low 9 bits (`0o777`) are on the wire, in the `u16` at offset 18.
     pub umask: u32,
+    /// Target pid for [`RF_TARGET_NS`]. Zero when that flag is clear. Opened by the daemon.
+    pub target_pid: u32,
     pub shell: Vec<u8>,
     pub cmd: Vec<u8>,
     pub cwd: Vec<u8>,
@@ -281,8 +280,9 @@ impl Request {
         o.push(0);
         o.extend_from_slice(&self.rows.to_le_bytes());
         o.extend_from_slice(&self.cols.to_le_bytes());
-        o.extend_from_slice(&0u16.to_le_bytes());
-        o.extend_from_slice(&self.umask.to_le_bytes());
+        // umask is 9 bits; the following u32 is the target pid. Header stays 48 bytes.
+        o.extend_from_slice(&((self.umask & 0o777) as u16).to_le_bytes());
+        o.extend_from_slice(&self.target_pid.to_le_bytes());
         for len in [self.shell.len(), self.cmd.len(), self.cwd.len(), self.cgroup.len(), env.len(), args.len()] {
             o.extend_from_slice(&(len as u32).to_le_bytes());
         }
@@ -382,7 +382,8 @@ pub fn parse_header(h: &[u8]) -> Result<(Request, BlobLens), ParseError> {
         tier,
         rows: u16_at(h, 14),
         cols: u16_at(h, 16),
-        umask: u32_at(h, 20),
+        umask: (u16_at(h, 18) & 0o777) as u32,
+        target_pid: u32_at(h, 20),
         ..Request::default()
     };
     Ok((req, lens))
@@ -505,6 +506,7 @@ mod tests {
             rows: 24,
             cols: 80,
             umask: 0o22,
+            target_pid: 0,
             shell: b"/system/bin/sh".to_vec(),
             cmd: b"id; echo $0".to_vec(),
             cwd: b"/data/local/tmp".to_vec(),
@@ -536,6 +538,22 @@ mod tests {
         want.args.clear();
         want.env.clear();
         assert_eq!(parse_request(&want.encode()).unwrap(), want);
+    }
+
+    #[test]
+    fn umask_stays_nine_bits_and_target_pid_keeps_the_header_at_48() {
+        let mut r = sample();
+        r.umask = 0o022 | 0x1_0000;
+        r.target_pid = 4242;
+        r.flags |= RF_TARGET_NS;
+        let enc = r.encode();
+        assert!(enc.len() >= REQUEST_HEADER_LEN);
+        assert_eq!(u16_at(&enc, 18), 0o022);
+        assert_eq!(u32_at(&enc, 20), 4242);
+        let got = parse_request(&enc).unwrap();
+        assert_eq!(got.umask, 0o022);
+        assert_eq!(got.target_pid, 4242);
+        assert!(got.has(RF_TARGET_NS));
     }
 
     #[test]

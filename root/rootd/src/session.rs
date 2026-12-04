@@ -15,15 +15,15 @@ use std::time::{Duration, Instant};
 
 use yasvara_root_proto::grants::{GF_ALLOW_GLOBAL_NS, GF_LOG_FULL};
 use yasvara_root_proto::{
-    self as p, Frame, Reason, Request, RF_HAS_CMD, RF_HAS_MNTNS_FD, RF_HAS_SHELL, RF_HAS_STDIO_FDS, RF_HAS_USER,
-    RF_INTERACTIVE, RF_LOGIN, RF_MOUNT_MASTER, RF_PRESERVE_ENV, TIER_ROOT, TIER_SHELL, UID_SHELL,
+    self as p, Frame, Reason, Request, RF_HAS_CMD, RF_HAS_SHELL, RF_HAS_STDIO_FDS, RF_HAS_USER, RF_INTERACTIVE,
+    RF_LOGIN, RF_MOUNT_MASTER, RF_PRESERVE_ENV, TIER_ROOT, TIER_SHELL, UID_SHELL,
 };
 
 use crate::spawn;
 use crate::sys;
 use crate::Config;
 
-pub const MAX_FDS: usize = 4;
+pub const MAX_FDS: usize = 3;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// Reading a request that is already queued never waits; this only bounds a misbehaving peer.
 const QUEUED_READ: Duration = Duration::from_millis(100);
@@ -69,8 +69,7 @@ pub fn refuse(conn: RawFd, reason: Reason, fds: &[RawFd]) -> io::Result<()> {
 /// The first frame of an allowed connection, sent by the daemon's main loop before it forks the
 /// session. The client reads it after queueing its request.
 pub fn verdict_frame(grant: &GrantView) -> Frame {
-    let wants_ns = if grant.global_ns { 0 } else { p::VF_WANTS_MNTNS };
-    Frame::verdict(true, Reason::None, grant.tier, grant.flags | wants_ns)
+    Frame::verdict(true, Reason::None, grant.tier, grant.flags)
 }
 
 fn serve(conn: RawFd, caller: &Caller, grant: &GrantView, cfg: &Config) -> io::Result<()> {
@@ -79,7 +78,7 @@ fn serve(conn: RawFd, caller: &Caller, grant: &GrantView, cfg: &Config) -> io::R
         return Err(io::ErrorKind::TimedOut.into());
     }
     let (req, fds) = read_request(conn, deadline)?;
-    match req.ok_or(Reason::BadRequest).and_then(|r| admit(r, &fds, grant)) {
+    match req.ok_or(Reason::BadRequest).and_then(|r| admit(r, &fds, grant, caller.pid)) {
         Ok(adm) => serve_admitted(conn, caller, grant, cfg, adm, &fds),
         Err(reason) => refuse(conn, reason, &fds),
     }
@@ -147,21 +146,20 @@ pub struct Admitted {
     pub req: Request,
     pub tier: u8,
     pub target_uid: u32,
-    /// Stay in the daemon's (global) mount namespace instead of joining the caller's.
+    /// Stay in the daemon's (global) mount namespace instead of joining another pid's.
     pub global: bool,
-    pub mntns: Option<RawFd>,
+    /// Pid whose `/proc/<pid>/ns/mnt` the child joins when `!global`.
+    pub ns_pid: Option<u32>,
     pub stdio: Option<[RawFd; 3]>,
 }
 
-pub fn admit(req: Request, fds: &[RawFd], grant: &GrantView) -> Result<Admitted, Reason> {
-    // Which fds came, in a fixed order: [mount namespace] [stdin stdout stderr].
-    let want = req.has(RF_HAS_MNTNS_FD) as usize + if req.has(RF_HAS_STDIO_FDS) { 3 } else { 0 };
+pub fn admit(req: Request, fds: &[RawFd], grant: &GrantView, caller_pid: i32) -> Result<Admitted, Reason> {
+    // Stdio only. The mount namespace is a pid in the header, never a passed descriptor.
+    let want = if req.has(RF_HAS_STDIO_FDS) { 3 } else { 0 };
     if fds.len() != want || (req.has(RF_INTERACTIVE) && req.has(RF_HAS_STDIO_FDS)) {
         return Err(Reason::BadRequest);
     }
-    let mut it = fds.iter().copied();
-    let mntns = req.has(RF_HAS_MNTNS_FD).then(|| it.next().unwrap());
-    let stdio: Option<[RawFd; 3]> = req.has(RF_HAS_STDIO_FDS).then(|| [it.next().unwrap(), it.next().unwrap(), it.next().unwrap()]);
+    let stdio: Option<[RawFd; 3]> = req.has(RF_HAS_STDIO_FDS).then(|| [fds[0], fds[1], fds[2]]);
     if stdio.is_some_and(|s| s.iter().any(|&fd| !stdio_fd_ok(fd))) {
         return Err(Reason::BadRequest);
     }
@@ -189,17 +187,27 @@ pub fn admit(req: Request, fds: &[RawFd], grant: &GrantView) -> Result<Admitted,
         return Err(Reason::Tier);
     }
     // `su -t PID`: join that namespace instead. Root tier only, and only for a grant that
-    // may leave its own view anyway.
+    // may leave its own view anyway. The client never sends the namespace fd.
     let target_ns = req.has(p::RF_TARGET_NS);
-    if target_ns && (mntns.is_none() || tier != TIER_ROOT || !may_go_global) {
-        return Err(if mntns.is_none() { Reason::BadRequest } else { Reason::Tier });
+    if target_ns && (req.target_pid == 0 || tier != TIER_ROOT || !may_go_global) {
+        return Err(if req.target_pid == 0 { Reason::BadRequest } else { Reason::Tier });
     }
-    let global = !target_ns && (grant.global_ns || req.has(RF_MOUNT_MASTER));
-    // A confined grant must not be escapable by leaving the descriptor out.
-    if !global && mntns.is_none() {
+    // Target pid 1 is init's namespace, which is already the daemon's own mount namespace.
+    let global = if target_ns {
+        req.target_pid == 1
+    } else {
+        grant.global_ns || req.has(RF_MOUNT_MASTER)
+    };
+    let ns_pid = if global {
+        None
+    } else if target_ns {
+        Some(req.target_pid)
+    } else if caller_pid > 0 {
+        Some(caller_pid as u32)
+    } else {
         return Err(Reason::BadRequest);
-    }
-    Ok(Admitted { req, tier, target_uid, global, mntns, stdio })
+    };
+    Ok(Admitted { req, tier, target_uid, global, ns_pid, stdio })
 }
 
 /// Whether the shell can be spawned by vfork. Its domain is then set for exec, which needs the
@@ -300,8 +308,8 @@ fn serve_admitted(conn: RawFd, caller: &Caller, grant: &GrantView, cfg: &Config,
                 sys::close(r.err_r);
                 r.app.iter().for_each(|&f| sys::close(f));
             }
-            let Admitted { req, tier, target_uid, global, mntns, .. } = &adm;
-            exec_shell(&Spec { req, tier: *tier, target_uid: *target_uid, global: *global, slave, stdio: child_stdio, mntns: *mntns, cfg });
+            let Admitted { req, tier, target_uid, global, ns_pid, .. } = &adm;
+            exec_shell(&Spec { req, tier: *tier, target_uid: *target_uid, global: *global, slave, stdio: child_stdio, ns_pid: *ns_pid, cfg });
         }
         Ok(pid)
     };
@@ -585,7 +593,11 @@ pub fn plan(adm: &Admitted, slave: Option<RawFd>, stdio: Option<[RawFd; 3]>, cfg
         ctty: slave,
         stdio,
         cgroups,
-        mntns: if privileged && !adm.global { adm.mntns } else { None },
+        mntns_path: if privileged && !adm.global {
+            adm.ns_pid.map(|pid| CString::new(format!("/proc/{pid}/ns/mnt")).unwrap())
+        } else {
+            None
+        },
         umask: (req.umask & 0o777) as libc::mode_t,
         ids,
         cwd,
@@ -610,11 +622,11 @@ struct Spec<'a> {
     req: &'a Request,
     tier: u8,
     target_uid: u32,
-    /// Stay in the daemon's (global) mount namespace instead of joining the caller's.
+    /// Stay in the daemon's (global) mount namespace instead of joining another pid's.
     global: bool,
     slave: Option<RawFd>,
     stdio: Option<[RawFd; 3]>,
-    mntns: Option<RawFd>,
+    ns_pid: Option<u32>,
     cfg: &'a Config,
 }
 
@@ -671,15 +683,20 @@ fn exec_shell(s: &Spec) -> ! {
             let _ = std::fs::write(file, &me);
         }
         if !s.global {
-            if let Some(ns) = s.mntns {
-                if unsafe { libc::setns(ns, libc::CLONE_NEWNS) } < 0 {
+            if let Some(pid) = s.ns_pid {
+                let path = CString::new(format!("/proc/{pid}/ns/mnt")).unwrap();
+                let ns = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+                if ns < 0 {
                     fail("setns", Some(io::Error::last_os_error()));
+                }
+                let r = unsafe { libc::setns(ns, libc::CLONE_NEWNS) };
+                let err = io::Error::last_os_error();
+                sys::close(ns);
+                if r < 0 {
+                    fail("setns", Some(err));
                 }
             }
         }
-    }
-    if let Some(ns) = s.mntns {
-        sys::close(ns);
     }
     // The daemon is protected from the low-memory killer (oom_score_adjust -900) and a forked
     // shell would inherit that; a root shell is an ordinary, killable process.
@@ -876,17 +893,28 @@ mod tests {
     }
 
     #[test]
-    fn target_namespace_is_root_only_and_needs_the_fd() {
-        let r = |flags: u16, tier: u8| Request { flags, tier, ..Request::default() };
-        let t = RF_HAS_MNTNS_FD | p::RF_TARGET_NS;
-        let a = admit(r(t, 0), &[9], &gv(TIER_ROOT, true)).ok().unwrap();
+    fn target_namespace_is_root_only_and_names_a_pid() {
+        let r = |flags: u16, tier: u8, target_pid: u32| Request { flags, tier, target_pid, ..Request::default() };
+        let a = admit(r(p::RF_TARGET_NS, 0, 42), &[], &gv(TIER_ROOT, true), 7).unwrap();
         assert!(!a.global, "joins the target, not the daemon's namespace");
-        assert_eq!(a.mntns, Some(9));
-        assert_eq!(admit(r(p::RF_TARGET_NS, 0), &[], &gv(TIER_ROOT, true)).err(), Some(Reason::BadRequest));
-        assert_eq!(admit(r(t, 0), &[9], &gv(TIER_SHELL, true)).err(), Some(Reason::Tier));
-        assert_eq!(admit(r(t, 0), &[9], &gv(TIER_ROOT, false)).err(), Some(Reason::Tier), "confined grant");
-        let a = admit(r(0, 0), &[], &gv(TIER_ROOT, true)).ok().unwrap();
+        assert_eq!(a.ns_pid, Some(42));
+        let a = admit(r(p::RF_TARGET_NS, 0, 1), &[], &gv(TIER_ROOT, true), 7).unwrap();
+        assert!(a.global, "pid 1 is already the daemon's namespace");
+        assert_eq!(a.ns_pid, None);
+        assert_eq!(admit(r(p::RF_TARGET_NS, 0, 0), &[], &gv(TIER_ROOT, true), 7).err(), Some(Reason::BadRequest));
+        assert_eq!(admit(r(p::RF_TARGET_NS, 0, 42), &[], &gv(TIER_SHELL, true), 7).err(), Some(Reason::Tier));
+        assert_eq!(admit(r(p::RF_TARGET_NS, 0, 42), &[], &gv(TIER_ROOT, false), 7).err(), Some(Reason::Tier), "confined grant");
+        let a = admit(r(0, 0, 0), &[], &gv(TIER_ROOT, true), 7).unwrap();
         assert!(a.global);
+        assert_eq!(a.ns_pid, None);
+        let a = admit(r(0, 0, 0), &[], &gv(TIER_ROOT, false), 1234).unwrap();
+        assert!(!a.global, "confined grant joins the caller");
+        assert_eq!(a.ns_pid, Some(1234));
+        assert_eq!(admit(r(0, 0, 0), &[], &gv(TIER_ROOT, false), 0).err(), Some(Reason::BadRequest));
+        let p = plan(&a, None, None, &cfg(false));
+        assert_eq!(p.mntns_path.unwrap().to_str().unwrap(), "/proc/1234/ns/mnt");
+        let global = admit(r(0, 0, 0), &[], &gv(TIER_ROOT, true), 7).unwrap();
+        assert!(plan(&global, None, None, &cfg(false)).mntns_path.is_none());
     }
 
     #[test]
@@ -930,7 +958,7 @@ mod tests {
         r.shell = shell.unwrap_or("").as_bytes().to_vec();
         r.cwd = b"/data/data/com.termux/files/home".to_vec();
         let target_uid = if tier == TIER_SHELL { UID_SHELL } else { 0 };
-        Admitted { req: r, tier, target_uid, global: true, mntns: None, stdio: stdio.then_some([0, 1, 2]) }
+        Admitted { req: r, tier, target_uid, global: true, ns_pid: None, stdio: stdio.then_some([0, 1, 2]) }
     }
 
     #[test]

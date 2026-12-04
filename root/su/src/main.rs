@@ -223,6 +223,13 @@ fn parse<I: IntoIterator<Item = Vec<u8>>>(args: I) -> Result<Action, String> {
             i += 1;
         }
     }
+    // PID 1 (init) is the daemon's own global mount namespace. Fold `--target 1` / `-t 1`
+    // into `--mount-master` so the daemon takes the zero-setns path and an app domain
+    // (MT Manager, libsu) never touches nsfs.
+    if o.target_pid == Some(1) {
+        o.master = true;
+        o.target_pid = None;
+    }
     if !command_argv.is_empty() {
         if o.cmd.is_none() {
             // AOSP: `su 0 id -u` runs `id -u`. The shell resolves it through PATH.
@@ -257,8 +264,14 @@ fn parse_pid(v: &[u8]) -> Result<i32, String> {
 /// A pty only for a real interactive session: both ends are terminals and there is no
 /// command, unless `-i` asks for one. Anything else gets the caller's own fds, so output is
 /// byte-exact (no CRLF) and stderr stays separate.
-fn wants_pty(stdin_tty: bool, stdout_tty: bool, has_cmd: bool, force: bool) -> bool {
-    stdin_tty && stdout_tty && (!has_cmd || force)
+/// `su -c` without `-i` is never a pty, so the two `isatty` ioctls are skipped.
+/// Anything else needs both ends to be terminals.
+#[inline]
+fn wants_pty(has_cmd: bool, force: bool) -> bool {
+    if has_cmd && !force {
+        return false;
+    }
+    isatty(0) && isatty(1)
 }
 
 fn parse_args() -> Opts {
@@ -329,12 +342,16 @@ fn send_all(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
 /// First chunk goes with the fds (SCM_RIGHTS), the rest is plain.
 fn send_request(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> io::Result<()> {
     let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
-    let space = unsafe { libc::CMSG_SPACE((fds.len() * 4) as u32) } as usize;
-    let mut cbuf = vec![0u8; space.max(1)];
+    // Three stdio fds: CMSG_SPACE(12) is 32 bytes on 64-bit. No heap on this path.
+    let mut cbuf = [0u8; 64];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     if !fds.is_empty() {
+        let space = unsafe { libc::CMSG_SPACE((fds.len() * 4) as u32) } as usize;
+        if space > cbuf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "too many fds"));
+        }
         msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = space as _;
         unsafe {
@@ -365,8 +382,12 @@ fn recv_frame(fd: RawFd) -> io::Result<(Frame, Option<RawFd>)> {
     let mut master = None;
     while got < buf.len() {
         let mut iov = libc::iovec { iov_base: buf[got..].as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() - got };
+        // One returned fd (the pty master). CMSG_SPACE(4) is 24 on 64-bit.
+        let mut cbuf = [0u8; 32];
         let space = unsafe { libc::CMSG_SPACE(4) } as usize;
-        let mut cbuf = vec![0u8; space];
+        if space > cbuf.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "cmsg"));
+        }
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
@@ -399,12 +420,6 @@ fn isatty(fd: RawFd) -> bool {
     unsafe { libc::isatty(fd) == 1 }
 }
 
-/// Apps cannot open their mount namespace (SELinux denies nsfs reads to app domains, and each
-/// try would be an audited denial); shell and root can.
-fn may_open_mntns(uid: u32) -> bool {
-    uid % 100_000 < 10_000
-}
-
 fn build_request(o: &Opts, interactive: bool) -> Request {
     let mut flags = 0u16;
     if interactive {
@@ -420,6 +435,9 @@ fn build_request(o: &Opts, interactive: bool) -> Request {
     }
     if o.master {
         flags |= p::RF_MOUNT_MASTER;
+    }
+    if o.target_pid.is_some() {
+        flags |= p::RF_TARGET_NS;
     }
     if o.cmd.is_some() {
         flags |= p::RF_HAS_CMD;
@@ -447,7 +465,12 @@ fn build_request(o: &Opts, interactive: bool) -> Request {
     let mut env: Vec<Vec<u8>> = Vec::new();
     let mut env_bytes = 0;
     for (k, v) in std::env::vars_os() {
-        let e = [k.into_vec(), b"=".to_vec(), v.into_vec()].concat();
+        let kb = k.into_vec();
+        let vb = v.into_vec();
+        let mut e = Vec::with_capacity(kb.len() + 1 + vb.len());
+        e.extend_from_slice(&kb);
+        e.push(b'=');
+        e.extend_from_slice(&vb);
         if env_bytes + e.len() + 1 > p::MAX_ENV {
             break;
         }
@@ -465,6 +488,7 @@ fn build_request(o: &Opts, interactive: bool) -> Request {
         rows,
         cols,
         umask,
+        target_pid: o.target_pid.unwrap_or(0) as u32,
         shell: o.shell.clone().unwrap_or_default(),
         cmd: o.cmd.clone().unwrap_or_default(),
         cwd: std::env::current_dir().map(|d| d.into_os_string().into_vec()).unwrap_or_default(),
@@ -506,38 +530,13 @@ fn ask(req: &[u8], fds: &[RawFd]) -> (RawFd, Frame, io::Result<()>) {
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     let o = parse_args();
-    let interactive = wants_pty(isatty(0), isatty(1), o.cmd.is_some(), o.force_pty);
+    let interactive = wants_pty(o.cmd.is_some(), o.force_pty);
     // Built before connecting: the daemon is woken by the connect and often lands on this CPU.
-    let mut req = build_request(&o, interactive);
-    let mut fds: Vec<RawFd> = Vec::new();
-    if let Some(pid) = o.target_pid {
-        let path = format!("/proc/{pid}/ns/mnt\0");
-        let ns = unsafe { libc::open(path.as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
-        if ns < 0 {
-            die(&format!("cannot open the mount namespace of {pid}: {}", io::Error::last_os_error()));
-        }
-        req.flags |= p::RF_HAS_MNTNS_FD | p::RF_TARGET_NS;
-        fds.push(ns);
-    }
-    if req.has(p::RF_HAS_STDIO_FDS) {
-        fds.extend_from_slice(&[0, 1, 2]);
-    }
-    let (mut conn, verdict, mut sent) = ask(&req.encode(), &fds);
-    if verdict.b & p::VF_WANTS_MNTNS != 0 && !o.master && o.target_pid.is_none() {
-        // A confined grant: ask again with the mount namespace. Not opened up front, as nsfs
-        // is unlabeled and every descriptor of it passed to the daemon is an audited denial.
-        if !may_open_mntns(unsafe { libc::getuid() }) {
-            die("this grant confines you to your own mount namespace, which apps cannot open; enroll with the global namespace");
-        }
-        let ns = unsafe { libc::open(b"/proc/self/ns/mnt\0".as_ptr() as *const libc::c_char, libc::O_RDONLY | libc::O_CLOEXEC) };
-        if ns < 0 {
-            die(&format!("this grant confines you to your own mount namespace, which cannot be opened here ({}); enroll with the global namespace", io::Error::last_os_error()));
-        }
-        unsafe { libc::close(conn) };
-        req.flags |= p::RF_HAS_MNTNS_FD;
-        fds.insert(0, ns);
-        (conn, _, sent) = ask(&req.encode(), &fds);
-    }
+    // The client never opens nsfs. `--target 1` is already `RF_MOUNT_MASTER`; any other pid
+    // is a number in the header, and a confined grant is the caller's own pid on the daemon side.
+    let req = build_request(&o, interactive);
+    let fds: &[RawFd] = if req.has(p::RF_HAS_STDIO_FDS) { &[0, 1, 2] } else { &[] };
+    let (conn, _verdict, sent) = ask(&req.encode(), fds);
     // A session that refused the request mid-send still left its Ack ahead of the reset.
     let (ack, master) = match (recv_frame(conn), sent) {
         (Ok(f), _) => f,
@@ -668,15 +667,6 @@ fn copy_out(master: RawFd, buf: &mut [u8]) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_shell_and_root_try_to_open_the_mount_namespace() {
-        assert!(may_open_mntns(0));
-        assert!(may_open_mntns(2000));
-        assert!(may_open_mntns(10 * 100_000 + 2000), "shell of a secondary user");
-        assert!(!may_open_mntns(10195), "an app");
-        assert!(!may_open_mntns(10 * 100_000 + 10195), "an app of a secondary user");
-    }
-
     fn run(args: &[&str]) -> Opts {
         match parse(args.iter().map(|a| a.as_bytes().to_vec())) {
             Ok(Action::Run(o)) => o,
@@ -758,8 +748,14 @@ mod tests {
 
     #[test]
     fn target_pid_and_tier() {
-        assert_eq!(run(&["-t", "1", "-c", "id"]).target_pid, Some(1));
-        assert_eq!(run(&["--target=42"]).target_pid, Some(42));
+        let o = run(&["-t", "1", "-c", "id"]);
+        assert_eq!(o.target_pid, None, "pid 1 is the daemon's namespace");
+        assert!(o.master);
+        let o = run(&["--target", "1"]);
+        assert!(o.master && o.target_pid.is_none());
+        let o = run(&["--target=42"]);
+        assert_eq!(o.target_pid, Some(42));
+        assert!(!o.master);
         assert_eq!(run(&["--tier", "shell"]).tier, p::TIER_SHELL);
         assert_eq!(run(&["-t", "shell"]).tier, p::TIER_SHELL, "old client spelling");
         assert!(parse([b"-t".to_vec(), b"abc".to_vec()]).is_err());
@@ -794,12 +790,12 @@ mod tests {
 
     #[test]
     fn pty_only_for_interactive_terminals() {
-        // (stdin tty, stdout tty, has -c, -i) → pty
-        assert!(wants_pty(true, true, false, false));
-        assert!(!wants_pty(true, true, true, false), "su -c from a terminal: plain fds, no CRLF");
-        assert!(wants_pty(true, true, true, true), "-i forces it");
-        assert!(!wants_pty(true, false, false, false), "stdout piped");
-        assert!(!wants_pty(false, true, false, false), "stdin piped");
-        assert!(!wants_pty(false, false, true, true), "-i needs terminals");
+        // `su -c` without `-i` is never a pty, whatever the terminals are.
+        assert!(!wants_pty(true, false));
+        // Otherwise both ends must be terminals. This process's own fds decide that.
+        let tty = isatty(0) && isatty(1);
+        assert_eq!(wants_pty(false, false), tty);
+        assert_eq!(wants_pty(true, true), tty);
+        assert_eq!(wants_pty(false, true), tty);
     }
 }

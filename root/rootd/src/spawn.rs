@@ -32,7 +32,8 @@ pub struct Plan {
     pub stdio: Option<[RawFd; 3]>,
     /// cgroup.procs files to join; "0" moves the writer.
     pub cgroups: Vec<CString>,
-    pub mntns: Option<RawFd>,
+    /// `/proc/<pid>/ns/mnt` to join inside the child. None stays in the daemon's namespace.
+    pub mntns_path: Option<CString>,
     pub umask: libc::mode_t,
     /// None in host tests, which run unprivileged.
     pub ids: Option<Ids>,
@@ -163,8 +164,16 @@ extern "C" fn run(arg: *mut c_void) -> c_int {
         for f in &p.cgroups {
             write_file(f.as_ptr(), b"0");
         }
-        if let Some(ns) = p.mntns {
-            if libc::setns(ns, libc::CLONE_NEWNS) < 0 {
+        if let Some(ns_path) = &p.mntns_path {
+            let ns = libc::open(ns_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if ns < 0 {
+                fail(c, 3);
+            }
+            // close() of a live fd does not clear errno on Linux, so a failed setns
+            // is still what fail() reports. The fd is not the parent's.
+            let r = libc::setns(ns, libc::CLONE_NEWNS);
+            libc::close(ns);
+            if r < 0 {
                 fail(c, 3);
             }
         }

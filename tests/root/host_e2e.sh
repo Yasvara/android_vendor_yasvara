@@ -33,6 +33,7 @@ path = "$R/proto/src/lib.rs"
 TOML
 for c in rootd su; do
   feat=$([ $c = rootd ] && echo 'unprivileged-test = []' || echo 'host-test = []')
+  extra=$([ $c = rootd ] && echo "yasvara_integrity_core = { package = \"yasvara-integrity-core\", path = \"$ROOT/vendor/yasvara/integrity/crates/integrity-core\" }" || true)
   cat > "$W/ws/$c/Cargo.toml" <<TOML
 [package]
 name = "$c"
@@ -46,6 +47,7 @@ $feat
 [dependencies]
 libc = { path = "$ROOT/external/rust/android-crates-io/crates/libc" }
 yasvara_root_proto = { path = "../proto" }
+$extra
 TOML
 done
 FEATURES=rootd/unprivileged-test,su/host-test
@@ -211,7 +213,7 @@ expect "audit has START" "|START|" "$a"; expect "audit has DENY" "|DENY|" "$a"
 expect "audit has EXEC" "|EXEC|" "$a"; expect "audit has EXIT" "|EXIT|" "$a"
 
 echo "== limits"
-# global: under a confined grant each su briefly holds a second slot for its namespace retry
+# One connection per su. A confined grant used to reconnect to pass an nsfs fd; it no longer does.
 grants 0 9 "$ME root global 0 0 - sig com.test"
 PIDS=""
 for i in $(seq 1 20); do "$SU" -s /bin/sh -c '/bin/sleep 4' >/dev/null 2>&1 </dev/null & PIDS="$PIDS $!"; done
@@ -220,27 +222,30 @@ out=$("$SU" -s /bin/sh -c true 2>&1 </dev/null); expect "more than 16 sessions p
 kill $PIDS 2>/dev/null; wait $PIDS 2>/dev/null
 
 echo "== mount namespace handshake"
-# The first frame says whether the grant needs the caller's mount namespace (an app cannot open
-# /proc/self/ns/mnt under SELinux, so a global grant must not ask for it), and a confined grant
-# cannot be escaped by leaving the descriptor out of the request.
-probe() { # socket → "<wants|global> <ack status>" for a request that carries no namespace fd
+# One round trip, no nsfs descriptor. A confined grant joins the caller from SO_PEERCRED;
+# `su --target 1` is the daemon's own namespace (mount-master) and needs a global grant.
+probe() { # socket → "global <ack status>" for a request that carries no namespace fd
 python3 - "$1" <<'PY'
 import socket, struct, sys
 s = socket.socket(socket.AF_UNIX); s.connect(sys.argv[1])
 v = s.recv(16)
+# Verdict b must not ask the client to reopen with an nsfs fd.
 wants = struct.unpack("<I", v[12:16])[0] & (1 << 31)
 cmd = b"true"
-hdr = struct.pack("<IHHIBBHHHI6I", 0x55534159, 1, 1 << 4, 0, 0, 0, 24, 80, 0, 0o22, 0, len(cmd), 0, 0, 0, 0)
+# Header: umask is the u16 at offset 18, target pid the u32 at offset 20.
+hdr = struct.pack("<IHHIBBHHHI6I", 0x55534159, 1, 1 << 4, 0, 0, 0, 24, 80, 0o22, 0, 0, len(cmd), 0, 0, 0, 0)
 s.sendall(hdr + cmd)
 a = s.recv(16)
 print("wants" if wants else "global", a[5] if len(a) == 16 else "none")
 PY
 }
 grants 0 30 "$ME root req 0 0 - sig com.test"
-out=$(probe "$W/sock"); expect "confined grant asks for the namespace" "wants" "$out"
-if [[ "$out" == *" 0" ]]; then bad "confined grant runs without a namespace fd"; else ok "confined grant refuses a request without a namespace fd"; fi
+out=$(probe "$W/sock"); expect "confined grant is one round trip" "global 0" "$out"
+out=$("$SU" --target 1 -s /bin/sh -c 'echo no' 2>&1 </dev/null); expect "confined grant rejects --target 1" "does not allow" "$out"
 grants 0 31 "$ME root global 0 0 - sig com.test"
-out=$(probe "$W/sock"); expect "global grant does not ask for the namespace" "global 0" "$out"
+out=$(probe "$W/sock"); expect "global grant is one round trip" "global 0" "$out"
+out=$("$SU" --target 1 -s /bin/sh -c 'echo target1' 2>&1 </dev/null); expect "--target 1 runs in the daemon namespace" "target1" "$out"
+out=$("$SU" -t 1 -s /bin/sh -c 'echo t1' 2>&1 </dev/null); expect "-t 1 folds the same way" "t1" "$out"
 echo "== master switch and stop"
 { echo "# yasvara-root grants v1 enabled=0 frozen=0 version=40"; echo "$ME root global 0 0 - sig com.test"; } > "$W/data/grants.v1.new"
 mv "$W/data/grants.v1.new" "$W/data/grants.v1"; sleep 0.2

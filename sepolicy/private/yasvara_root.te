@@ -105,6 +105,12 @@ allow yasvara_rootd input_device:chr_file r_file_perms;
 # passes in (the SHELL tier's pipes, the pty slave) and the daemon's own pty handling.
 allow yasvara_rootd { appdomain shell }:fd use;
 allow yasvara_rootd { appdomain shell }:fifo_file { read write getattr };
+# Opening /proc/<pid>/ns/mnt inside the vfork child for a confined grant or `su -t PID`.
+# The app domain itself is not granted nsfs: the client never opens it (`execute_no_trans`).
+type nsfs, fs_type;
+allow yasvara_rootd { appdomain shell }:dir r_dir_perms;
+allow yasvara_rootd { appdomain shell }:lnk_file r_file_perms;
+allow yasvara_rootd nsfs:file r_file_perms;
 allow yasvara_rootd devpts:chr_file { read write open getattr ioctl };
 # every tty ioctl except TIOCSTI (0x5412), which the platform forbids for all domains
 allowxperm yasvara_rootd devpts:chr_file ioctl { 0x5400-0x5411 0x5413-0x5460 };

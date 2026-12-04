@@ -723,7 +723,7 @@ fn handle(
     let admitted = match session::take_queued(conn) {
         None => None,
         Some(Err(_)) => return sys::close(conn),
-        Some(Ok((req, fds))) => match req.ok_or(Reason::BadRequest).and_then(|r| session::admit(r, &fds, &grant)) {
+        Some(Ok((req, fds))) => match req.ok_or(Reason::BadRequest).and_then(|r| session::admit(r, &fds, &grant, caller.pid)) {
             Err(reason) => {
                 let _ = session::refuse(conn, reason, &fds);
                 return sys::close(conn);
