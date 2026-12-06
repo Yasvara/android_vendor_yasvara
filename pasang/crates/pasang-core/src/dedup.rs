@@ -77,9 +77,9 @@ impl ActiveBlockIndex {
 
     /// Build an index directly from pre-scanned `(BlockKey, phys_sector)` pairs in logical order
     /// (keeps the first/lowest physical sector for duplicate keys, matching sequential indexing).
-    pub fn from_pairs(pairs: Vec<(BlockKey, u64)>, total_blocks: u64) -> Self {
+    pub fn from_pairs(pairs: &[(BlockKey, u64)], total_blocks: u64) -> Self {
         let mut map = HashMap::with_capacity_and_hasher(pairs.len(), BuildHasherDefault::default());
-        for (k, sec) in pairs {
+        for &(k, sec) in pairs {
             map.entry(k).or_insert(sec);
         }
         Self {

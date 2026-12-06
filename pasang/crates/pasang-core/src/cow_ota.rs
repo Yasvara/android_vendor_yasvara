@@ -1678,17 +1678,7 @@ pub fn run_ota(
         if !match_jobs.is_empty() {
             let built: Vec<(usize, Vec<LogicalRun>)> =
                 parallel_map(&match_jobs, io_workers(opts), |(di, pairs, new_keys, est_blocks)| {
-                    let mut map = std::collections::HashMap::with_capacity_and_hasher(
-                        pairs.len(),
-                        std::hash::BuildHasherDefault::default(),
-                    );
-                    for &(k, sec) in pairs {
-                        map.entry(k).or_insert(sec);
-                    }
-                    let part_index = ActiveBlockIndex {
-                        map,
-                        total_blocks_indexed: *est_blocks,
-                    };
+                    let part_index = ActiveBlockIndex::from_pairs(pairs, *est_blocks);
                     let (runs, _stats) =
                         build_extent_alias_runs(new_keys, &part_index, opts.min_alias_blocks);
                     (*di, runs)
