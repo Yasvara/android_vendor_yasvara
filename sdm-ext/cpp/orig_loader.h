@@ -20,5 +20,14 @@ uint32_t GetIdlePolicy();  // persist.yasvara.sdm.idle_policy (default 1: smart 
 // Tracks the live CwbManagerInterface so Rust fast-paths delegate frames with pending CWB work.
 void SetActiveCwbManager(sdm::CwbManagerInterface *mgr);
 bool HasPendingCwbForDisplay(int32_t display_id);
+void SetCwbCooldownForDisplay(int32_t display_id, uint32_t frames);
+bool IsCwbCoolingDownForDisplay(int32_t display_id);
+void SetColorCooldownForDisplay(int32_t display_id, uint32_t frames);
+bool IsColorCoolingDownForDisplay(int32_t display_id);
+
+// Monotonic per-display commit counter updated in YasResourceProxy::PostCommit so YasStrategy
+// only permits cached-FBT after a real PresentDisplay/Commit has consumed the previous Validate.
+void NotifyDisplayCommitted(int32_t display_id);
+uint64_t GetDisplayCommitSeq(int32_t display_id);
 
 }  // namespace yasvara_sdm

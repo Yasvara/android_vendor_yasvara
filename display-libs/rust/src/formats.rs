@@ -301,17 +301,18 @@ pub extern "C" fn yas_fmt_name(format: u32) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn yas_composition_name(composition: u32) -> *const c_char {
-    // Matches sdm::LayerComposition enum (0..=8)
+    // Matches sdm::LayerComposition enum (0..=9) in core/layer_stack.h
     let s: &'static [u8] = match composition {
         0 => b"GPU\0",
-        1 => b"SDE\0",
-        2 => b"CURSOR\0",
-        3 => b"STITCH\0",
-        4 => b"GPU_TARGET\0",
-        5 => b"STITCH_TARGET\0",
-        6 => b"DEMURA\0",
-        7 => b"CWB_TARGET\0",
-        8 => b"IWE\0",
+        1 => b"STITCH\0",
+        2 => b"DEMURA\0",
+        3 => b"SDE\0",
+        4 => b"CURSOR\0",
+        5 => b"NONE\0",
+        6 => b"GPU_TARGET\0",
+        7 => b"STITCH_TARGET\0",
+        8 => b"CWB_TARGET\0",
+        9 => b"IWE\0",
         _ => b"UNKNOWN\0",
     };
     s.as_ptr() as *const c_char

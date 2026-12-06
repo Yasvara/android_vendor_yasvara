@@ -115,6 +115,8 @@ class YasResourceProxy final : public sdm::ResourceInterface {
     bool needs_validate = true;
     bool was_m2c_last_start = false;
     uint32_t cwb_cooldown = 0;
+    uint32_t color_cooldown = 0;
+    sdm::PrimariesTransfer blend_space = {};
     sdm::DisplayDrawMethod draw_method = sdm::kDrawDefault;
     uint32_t panel_w = 0;
     uint32_t panel_h = 0;
@@ -149,6 +151,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
   void SpecFenceClear(DispEntry *disp);
   bool CanUseRustPrecheck(const DispEntry *disp, const sdm::DispLayerStack *dls) const;
   bool CanUseRustPrepare(const DispEntry *disp, const sdm::DispLayerStack *dls) const;
+  bool StackNeedsColorPipeline(const DispEntry *disp, const sdm::DispLayerStack *dls) const;
   void PackPrepareInput(const DispEntry *disp, const sdm::HWLayersInfo &hw,
                         YasResPrepareIn *out) const;
   void ApplyPrepareOutput(const DispEntry *disp, const YasResPrepareOut &pout,

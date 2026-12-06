@@ -69,6 +69,13 @@ MiSDMDisplay::~MiSDMDisplay() {
 void MiSDMDisplay::UpdateConfigs(bool is_duplicate, uint32_t config_index,
                                  DisplayConfigVariableInfo variable_info) {
   if (!sdm_display_) return;
+  if (type_ == kBuiltIn && support_video_mode_30hz_aod_ && variable_info.fps == 30) {
+    // 30Hz on video-mode O10U panels is AOD-only (no normal-mode 0x2F gamma bank;
+    // requires MIPI 0x39 idle mode). Keep it hidden from SurfaceFlinger so normal ON
+    // transitions never scan out at 30Hz in 0x38 mode; MiHwDeviceDrm switches to 30Hz
+    // internally on DOZE/DOZE_SUSPEND.
+    return;
+  }
   bool is_mi_builtin = (type_ == kBuiltIn && !IsGsiAndroidManufacturer());
   if (!is_mi_builtin && variable_info.fps == 24) {
     return;

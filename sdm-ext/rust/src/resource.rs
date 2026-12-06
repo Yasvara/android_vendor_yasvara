@@ -15,7 +15,9 @@ use crate::abi::{
 };
 use crate::precheck::YasHwCoreCaps;
 use crate::rect::YasRect;
-use crate::strategy::{LFLAG_HDR, LFLAG_IS_NOISE, LFLAG_SOLID_FILL, LFLAG_YUV};
+use crate::strategy::{
+    LFLAG_COLOR_TRANSFORM, LFLAG_HDR, LFLAG_IS_NOISE, LFLAG_SOLID_FILL, LFLAG_YUV,
+};
 
 pub const MAX_HW_PIPES: usize = 16;
 pub const MAX_HW_LAYERS: usize = 16;
@@ -212,14 +214,21 @@ pub fn resource_prepare(
     } as f32;
 
     // Fast eligibility pass: delegate scaling, 90/270 rot, wide split, HDR, or noise to orig
+    let mut solid_fill_count: u32 = 0;
     let mut i = 0usize;
     while i < n {
         let l = &input.layers[i];
-        if (l.flags & (LFLAG_HDR | LFLAG_IS_NOISE)) != 0 {
+        if (l.flags & (LFLAG_HDR | LFLAG_IS_NOISE | LFLAG_COLOR_TRANSFORM)) != 0 {
             out.error = DisplayError_kErrorNotSupported;
             return out.error;
         }
-        if (l.flags & LFLAG_SOLID_FILL) == 0 {
+        if (l.flags & LFLAG_SOLID_FILL) != 0 {
+            solid_fill_count += 1;
+            if solid_fill_count > 2 {
+                out.error = DisplayError_kErrorNotSupported;
+                return out.error;
+            }
+        } else {
             if (l.transform_bits & 4) != 0 {
                 // 90/270 deg rotation -> delegate to orig rotator / inline-rot path
                 out.error = DisplayError_kErrorNotSupported;
@@ -233,8 +242,8 @@ pub fn resource_prepare(
             let sh = l.src_rect.height();
             let dw = l.dst_rect.width();
             let dh = l.dst_rect.height();
-            // Require unscaled (1:1) so QSEED3 LUT/phase config is bypassed cleanly
-            if f32_abs(sw - dw) > 0.5 || f32_abs(sh - dh) > 0.5 {
+            // Require exact unscaled (1:1) integral crop so QSEED3 LUT/phase config is bypassed cleanly
+            if f32_abs(sw - dw) > 0.001 || f32_abs(sh - dh) > 0.001 {
                 out.error = DisplayError_kErrorNotSupported;
                 return out.error;
             }
@@ -337,8 +346,8 @@ pub fn resource_prepare(
         let h_u64 = (clipped_src.height() as u64).max(1);
         let bpp_x2 = if l.bpp_x2 > 0 { l.bpp_x2 as u64 } else { 8u64 }; // default RGBA8888 (4B * 2)
         let raw_bps = (w_u64 * h_u64 * fps * bpp_x2) / 2;
-        // UBWC overhead ~1.05x worst-case; linear ~1.15x (safe conservative vote against underrun)
-        let overhead_x100 = if l.is_ubwc != 0 { 105u64 } else { 115u64 };
+        // Match Qualcomm QOSClient AB margin (~1.20x UBWC / ~1.25x linear) so DPU never under-votes BW
+        let overhead_x100 = if l.is_ubwc != 0 { 120u64 } else { 125u64 };
         let pipe_ab = (raw_bps * overhead_x100) / 100;
         let pipe_ib = (pipe_ab * fudge_x100) / 100;
 

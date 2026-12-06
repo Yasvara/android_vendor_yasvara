@@ -46,6 +46,8 @@ pub const LFLAG_RC_HANDLED: u32 = 1 << 18;
 pub const LFLAG_UNSUPPORTED_PRECHECK: u32 = 1 << 19;
 pub const LFLAG_FOD_PRESSED: u32 = 1 << 20;
 pub const LFLAG_HAS_ALPHA_CHANNEL: u32 = 1 << 21;
+pub const LFLAG_VALID_FD: u32 = 1 << 22;
+pub const LFLAG_SECURE_CAMERA: u32 = 1 << 23;
 
 // Stack-level flags
 pub const SFLAG_GEOMETRY_CHANGED: u32 = 1 << 0;
@@ -59,6 +61,16 @@ pub const SFLAG_VALIDATE_ONLY: u32 = 1 << 7;
 pub const SFLAG_CLIENT_INCOMPATIBLE: u32 = 1 << 8;
 pub const SFLAG_FBT_VALID: u32 = 1 << 9;
 pub const SFLAG_ATTRIBUTES_CHANGED: u32 = 1 << 10;
+pub const SFLAG_SKIP_PRESENT: u32 = 1 << 11;
+pub const SFLAG_ANIMATING: u32 = 1 << 12;
+pub const SFLAG_ADVANCE_FB_PRESENT: u32 = 1 << 13;
+pub const SFLAG_SINGLE_BUF_PRESENT: u32 = 1 << 14;
+pub const SFLAG_SOLID_FILL_ENABLED: u32 = 1 << 15;
+pub const SFLAG_TONEMAPPER_ACTIVE: u32 = 1 << 16;
+pub const SFLAG_FBT_NEEDS_VALIDATE: u32 = 1 << 17;
+pub const SFLAG_FBT_CONTENT_META: u32 = 1 << 18;
+pub const SFLAG_ALLOW_SKIP_VALIDATE: u32 = 1 << 19;
+pub const SFLAG_CACHED_FB_READY: u32 = 1 << 20;
 
 // Update mask bits matching `enum sdm::LayerUpdate`
 pub const UMASK_SECURITY: u32 = 1 << 0;
@@ -113,6 +125,12 @@ pub struct YasLayerIn {
     pub update_mask: u32,
     pub initial_comp: i32,
     pub frame_rate: u32,
+    pub buffer_id: u64,
+    pub handle_id: u64,
+    pub format: u32,
+    pub buf_w: u32,
+    pub buf_h: u32,
+    pub _pad_l: u32,
 }
 
 #[repr(C)]
@@ -202,6 +220,11 @@ pub struct YasStrategyStats {
 #[derive(Copy, Clone, Debug)]
 struct PrevLayerSnap {
     layer_id: u64,
+    buffer_id: u64,
+    handle_id: u64,
+    format: u32,
+    buf_w: u32,
+    buf_h: u32,
     flags: u32,
     plan_comp: i32,
     blending: i32,
@@ -216,6 +239,11 @@ impl Default for PrevLayerSnap {
     fn default() -> Self {
         Self {
             layer_id: 0,
+            buffer_id: 0,
+            handle_id: 0,
+            format: 0,
+            buf_w: 0,
+            buf_h: 0,
             flags: 0,
             plan_comp: LayerComposition_kCompositionGPU,
             blending: 0,
@@ -242,6 +270,7 @@ pub struct YasStrategyEngine {
     last_cached_fbt: bool,
     last_was_idle_gpu: bool,
     prev_fbt_sig: u64,
+    prev_stack_flags: u32,
     prev_app_count: u32,
     prev_layers: [PrevLayerSnap; MAX_STRATEGY_LAYERS],
     /// Cumulative unsupported bitmask across retry attempts within one Prepare() cycle
@@ -266,6 +295,7 @@ impl YasStrategyEngine {
             last_cached_fbt: false,
             last_was_idle_gpu: false,
             prev_fbt_sig: 0,
+            prev_stack_flags: 0,
             prev_app_count: 0,
             prev_layers: [PrevLayerSnap::default(); MAX_STRATEGY_LAYERS],
             cycle_forced_gpu: 0,
@@ -285,6 +315,7 @@ impl YasStrategyEngine {
         self.last_had_gpu = false;
         self.last_cached_fbt = false;
         self.prev_fbt_sig = 0;
+        self.prev_stack_flags = 0;
         self.prev_app_count = 0;
         self.attempt = 0;
         self.cycle_forced_gpu = 0;
@@ -341,8 +372,12 @@ impl YasStrategyEngine {
     }
 
     /// Returns 0 = full validate needed, 1 = LUT-only cycle, 2 = skip validate completely.
+    /// Mirrors `StrategyImpl::CanSkipValidate` + `CacheManager::IsLayerFlagUpdated` (Ghidra-verified).
     fn can_skip_validate(&self, frame: &YasStrategyFrameIn) -> u8 {
         if !self.validated_once {
+            return 0;
+        }
+        if (frame.stack_flags & SFLAG_ALLOW_SKIP_VALIDATE) == 0 {
             return 0;
         }
         if (frame.stack_flags
@@ -351,9 +386,17 @@ impl YasStrategyEngine {
                 | SFLAG_NEEDS_VALIDATE
                 | SFLAG_CWB_PRESENT
                 | SFLAG_VALIDATE_ONLY
-                | SFLAG_CLIENT_INCOMPATIBLE))
+                | SFLAG_CLIENT_INCOMPATIBLE
+                | SFLAG_SINGLE_BUF_PRESENT
+                | SFLAG_SOLID_FILL_ENABLED
+                | SFLAG_TONEMAPPER_ACTIVE
+                | SFLAG_FBT_NEEDS_VALIDATE))
             != 0
         {
+            return 0;
+        }
+        // Mirrors CacheManager::IsLayerFlagUpdated: advance_fb_present toggle invalidates skip-validate
+        if ((frame.stack_flags ^ self.prev_stack_flags) & SFLAG_ADVANCE_FB_PRESENT) != 0 {
             return 0;
         }
         // If previous frame rendered a fresh GPU_TARGET (not yet flipped to cached-FBT),
@@ -383,7 +426,8 @@ impl YasStrategyEngine {
         }
 
         let n = frame.app_layer_count as usize;
-        let mut content_meta_only = false;
+        let skip_present = (frame.stack_flags & SFLAG_SKIP_PRESENT) != 0;
+        let mut content_meta_only = (frame.stack_flags & SFLAG_FBT_CONTENT_META) != 0;
         let mut i = 0usize;
         while i < n {
             let l = &frame.layers[i];
@@ -397,34 +441,67 @@ impl YasStrategyEngine {
             if l.geometry_changes != 0 {
                 return 0;
             }
-            // Any structural flag change invalidates skip-validate
+            // Never skip-validate if any non-solid-fill, non-RC layer lacks a valid buffer fd
+            if (l.flags & (LFLAG_VALID_FD | LFLAG_SOLID_FILL | LFLAG_RC_HANDLED)) == 0 {
+                return 0;
+            }
+            // Any structural or compatible flag change invalidates skip-validate (IsLayerFlagUpdated)
             let structural_mask = LFLAG_SKIP | LFLAG_SOLID_FILL | LFLAG_CURSOR | LFLAG_SECURE
-                | LFLAG_HDR | LFLAG_RC_HANDLED | LFLAG_UNSUPPORTED_PRECHECK | LFLAG_COLOR_TRANSFORM;
+                | LFLAG_HDR | LFLAG_RC_HANDLED | LFLAG_UNSUPPORTED_PRECHECK | LFLAG_COLOR_TRANSFORM
+                | LFLAG_COMPATIBLE | LFLAG_FRONT_BUFFER | LFLAG_SINGLE_BUFFER | LFLAG_SECURE_CAMERA;
             if (l.flags & structural_mask) != (p.flags & structural_mask) {
+                return 0;
+            }
+            // Mirrors StrategyImpl::CanSkipValidate:17538-17555
+            if l.initial_comp == LayerComposition_kCompositionGPU
+                && !skip_present
+                && (l.flags & LFLAG_UPDATING) == 0
+            {
+                return 0;
+            }
+            // CommitLayerParams only copies fd/stride/offset/size/handle_id on SkipValidate —
+            // any change in geometry, blending, alpha, transform, format, or buffer dimensions
+            // MUST force full validate for both SDE and GPU layers!
+            if !l.dst_rect.is_congruent(p.dst_rect)
+                || !l.src_rect.is_congruent(p.src_rect)
+                || l.plane_alpha != p.plane_alpha
+                || l.blending != p.blending
+                || l.transform_bits != p.transform_bits
+                || l.solid_fill_color != p.solid_fill_color
+                || l.format != p.format
+                || l.buf_w != p.buf_w
+                || l.buf_h != p.buf_h
+            {
                 return 0;
             }
             let um = l.update_mask & 0x7f;
             if um != 0 {
                 if um == UMASK_CONTENT_METADATA {
                     content_meta_only = true;
-                } else if self.cfg.is_video_mode != 0 && um == UMASK_SURFACE_DAMAGE {
-                    // Video mode ignores pure surface damage for validate skip (same as StrategyImpl:1db730)
+                } else if self.cfg.is_video_mode != 0
+                    && um == UMASK_SURFACE_DAMAGE
+                    && p.plan_comp != LayerComposition_kCompositionGPU
+                {
+                    // Video mode ignores pure surface damage for SDE layers on skip-validate
+                } else if um == UMASK_CLIENT_COMP_REQ
+                    && p.plan_comp == LayerComposition_kCompositionGPU
+                    && (l.flags & LFLAG_UPDATING) == 0
+                    && l.buffer_id == p.buffer_id
+                    && l.handle_id == p.handle_id
+                {
+                    // Static GPU layer (e.g. ScreenDecorHwcOverlay A8 mask) keeps CLIENT_COMP_REQ set
+                    // while buffer & geometry remain unchanged.
                 } else {
                     return 0;
                 }
             }
-            // If previously GPU composed (cached FBT), only skip if static & geometry-identical
+            // If previously GPU composed (cached FBT), require static identical buffer & zero real updates
             if p.plan_comp == LayerComposition_kCompositionGPU {
                 if (l.flags & (LFLAG_UPDATING | LFLAG_FRONT_BUFFER | LFLAG_SKIP)) != 0 {
                     return 0;
                 }
-                if !l.dst_rect.is_congruent(p.dst_rect)
-                    || !l.src_rect.is_congruent(p.src_rect)
-                    || l.plane_alpha != p.plane_alpha
-                    || l.blending != p.blending
-                    || l.transform_bits != p.transform_bits
-                    || l.solid_fill_color != p.solid_fill_color
-                {
+                let gpu_um = um & !UMASK_CLIENT_COMP_REQ;
+                if gpu_um != 0 || l.buffer_id != p.buffer_id || l.handle_id != p.handle_id {
                     return 0;
                 }
             }
@@ -584,10 +661,9 @@ impl YasStrategyEngine {
         }
     }
 
-    /// Mirrors `StrategyImpl::NeedsFrameBufferRefresh()`: returns `0` when the previous
-    /// committed `GPU_TARGET` already holds the exact static GPU layers for this frame, so SF
-    /// can skip RenderEngine GPU composition (`0%` GPU) while DPU scans out the cached FBT.
-    /// Non-zero return value identifies the exact reason a refresh is required (for diagnostics).
+    /// Mirrors `StrategyImpl::NeedsFrameBufferRefresh()` (Ghidra-verified): returns `0` when the
+    /// previous committed `GPU_TARGET` in `DisplayBase::cached_framebuffer_` already holds the exact
+    /// static GPU layers for this frame, so SF can skip RenderEngine GPU composition (`0%` GPU).
     fn needs_fb_refresh_reason(&self, frame: &YasStrategyFrameIn) -> u8 {
         if !self.validated_once {
             return 1;
@@ -595,14 +671,29 @@ impl YasStrategyEngine {
         if !self.last_had_gpu || self.last_plan.has_gpu_layers == 0 || frame.gpu_target_index < 0 {
             return 2;
         }
+        if (frame.stack_flags & SFLAG_CACHED_FB_READY) == 0 {
+            return 13;
+        }
         if (frame.stack_flags & SFLAG_FBT_VALID) == 0
             || frame.fbt_sig == 0
             || frame.fbt_sig != self.prev_fbt_sig
         {
             return 3;
         }
-        if (frame.stack_flags & (SFLAG_CWB_PRESENT | SFLAG_CLIENT_INCOMPATIBLE)) != 0 {
+        if (frame.stack_flags
+            & (SFLAG_CWB_PRESENT
+                | SFLAG_CLIENT_INCOMPATIBLE
+                | SFLAG_GEOMETRY_CHANGED
+                | SFLAG_ATTRIBUTES_CHANGED
+                | SFLAG_SKIP_PRESENT
+                | SFLAG_FBT_NEEDS_VALIDATE))
+            != 0
+        {
             return 4;
+        }
+        // Mirrors StrategyImpl::NeedsFrameBufferRefresh:10084-10090 (animating flag transition)
+        if ((frame.stack_flags | self.prev_stack_flags) & SFLAG_ANIMATING) != 0 {
+            return 14;
         }
         let n = (frame.app_layer_count as usize).min(MAX_STRATEGY_LAYERS);
         if n as u32 != self.prev_app_count {
@@ -614,6 +705,10 @@ impl YasStrategyEngine {
             let p = &self.prev_layers[i];
             if (l.flags & LFLAG_SKIP) != 0 {
                 return 6;
+            }
+            // Mirrors StrategyImpl::NeedsFrameBufferRefresh this[0x3241] (unsupported non-mask layer)
+            if (l.flags & LFLAG_UNSUPPORTED_PRECHECK) != 0 && (l.flags & LFLAG_MASK_LAYER) == 0 {
+                return 15;
             }
             if l.layer_id != p.layer_id {
                 return 7;
@@ -632,9 +727,28 @@ impl YasStrategyEngine {
                 {
                     return 9;
                 }
-                if (l.update_mask & (UMASK_SECURITY | UMASK_METADATA | UMASK_COLOR_TRANSFORM)) != 0
-                {
+                // Mirrors StrategyImpl::NeedsFrameBufferRefresh (Ghidra 0x1d0558):
+                // UMASK_CLIENT_COMP_REQ (0x10) is set every frame on static A8/DISPLAY_DECORATION
+                // masks and must NOT invalidate cached FBT when updating==0 and buffer/geometry match.
+                if (l.update_mask & 0x7f & !UMASK_CLIENT_COMP_REQ) != 0 {
                     return 10;
+                }
+                if l.buffer_id != p.buffer_id
+                    || l.handle_id != p.handle_id
+                    || l.format != p.format
+                    || l.buf_w != p.buf_w
+                    || l.buf_h != p.buf_h
+                {
+                    return 16;
+                }
+                const STRUCTURAL_GPU_FLAGS: u32 = LFLAG_SOLID_FILL
+                    | LFLAG_COLOR_TRANSFORM
+                    | LFLAG_HDR
+                    | LFLAG_YUV
+                    | LFLAG_MASK_LAYER
+                    | LFLAG_RC_HANDLED;
+                if (l.flags & STRUCTURAL_GPU_FLAGS) != (p.flags & STRUCTURAL_GPU_FLAGS) {
+                    return 17;
                 }
                 if !l.dst_rect.is_congruent(p.dst_rect)
                     || !l.src_rect.is_congruent(p.src_rect)
@@ -652,14 +766,17 @@ impl YasStrategyEngine {
     }
 
     pub fn stop(&mut self, frame: &YasStrategyFrameIn, cached_fbt_out: &mut u8) -> i32 {
+        if (frame.stack_flags & SFLAG_VALIDATE_ONLY) != 0 {
+            *cached_fbt_out = 12u8 << 1;
+            return DisplayError_kErrorNone;
+        }
         let reason = if self.last_plan.has_gpu_layers != 0 {
             self.needs_fb_refresh_reason(frame)
         } else {
             255
         };
         let cached_fbt = reason == 0;
-        // Pack: 0 = refresh needed (reason in high bits via 0x80|reason? No: 1 = cached, 0 = refresh;
-        // encode reason in bits [7:1] so (cached_fbt_out & 1) == 1 means cached, >> 1 is reason!)
+        // Pack: bit 0 = cached_fbt (1 = cached, 0 = refresh); bits [7:1] = diagnostic reason
         *cached_fbt_out = if cached_fbt { 1 } else { reason << 1 };
         if cached_fbt {
             self.stats.cached_fbt_hits = self.stats.cached_fbt_hits.saturating_add(1);
@@ -668,11 +785,17 @@ impl YasStrategyEngine {
         let n = (frame.app_layer_count as usize).min(MAX_STRATEGY_LAYERS);
         self.prev_app_count = n as u32;
         self.prev_fbt_sig = frame.fbt_sig;
+        self.prev_stack_flags = frame.stack_flags;
         let mut i = 0usize;
         while i < n {
             let l = &frame.layers[i];
             self.prev_layers[i] = PrevLayerSnap {
                 layer_id: l.layer_id,
+                buffer_id: l.buffer_id,
+                handle_id: l.handle_id,
+                format: l.format,
+                buf_w: l.buf_w,
+                buf_h: l.buf_h,
                 flags: l.flags,
                 plan_comp: self.last_plan.layer_comp[i],
                 blending: l.blending,
@@ -849,8 +972,30 @@ impl YasStrategyEngine {
                 }
                 k += 1;
             }
-            // If contention_list was empty (retry without contention list), demote lowest-priority SDE layer
+            // If contention_list was empty (retry without contention list), expand existing GPU band
+            // into its lowest-priority neighbor first (avoid jumping across active layers to index 0).
             while demoted < extra_demote {
+                if let Some((b_lo, b_hi)) = Self::band_bounds(n, gpu_mask) {
+                    let cand_lo = Self::find_prev_sde(b_lo, visible, rc_mask, gpu_mask, frame);
+                    let cand_hi = Self::find_next_sde(b_hi, n, visible, rc_mask, gpu_mask, frame);
+                    let pick = match (cand_lo, cand_hi) {
+                        (Some(a), Some(b)) => {
+                            if Self::sde_priority(&frame.layers[a]) <= Self::sde_priority(&frame.layers[b]) {
+                                Some(a)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(victim) = pick {
+                        gpu_mask |= 1u32 << victim;
+                        demoted += 1;
+                        continue;
+                    }
+                }
                 if let Some(victim) = self.pick_demote_victim(frame, n, visible, rc_mask, gpu_mask) {
                     gpu_mask |= 1u32 << victim;
                     demoted += 1;
@@ -883,6 +1028,67 @@ impl YasStrategyEngine {
                 gpu_mask |= 1u32 << idx;
             }
             idx += 1;
+        }
+
+        // Mirrors Qualcomm LoadBasedComp / CacheComp (verified via live StratSHADOW):
+        // When a GPU band already exists (e.g. ScreenDecorHwcOverlay A8 mask) and at least one layer
+        // outside the band is updating, absorb contiguous static non-protected layers immediately
+        // adjacent to [lo..=hi] so they are cached once in FBT (0% GPU after frame 1, fewer DPU pipes).
+        let mut has_updating_sde = false;
+        let mut u_idx = 0usize;
+        while u_idx < n {
+            if visible[u_idx]
+                && !rc_mask[u_idx]
+                && (gpu_mask & (1u32 << u_idx)) == 0
+                && (frame.layers[u_idx].flags & LFLAG_UPDATING) != 0
+            {
+                has_updating_sde = true;
+                break;
+            }
+            u_idx += 1;
+        }
+        if (has_updating_sde || (self.validated_once && self.last_had_gpu))
+            && (frame.stack_flags & (SFLAG_SKIP_PRESENT | SFLAG_ANIMATING)) == 0
+        {
+            let static_block_flags = LFLAG_UPDATING
+                | LFLAG_SINGLE_BUFFER
+                | LFLAG_FRONT_BUFFER
+                | LFLAG_SECURE
+                | LFLAG_HDR
+                | LFLAG_YUV
+                | LFLAG_SDE_PREFERRED
+                | LFLAG_FOD_PRESSED
+                | LFLAG_CURSOR
+                | LFLAG_IS_GAME;
+            let was_prev_gpu = |idx: usize| -> bool {
+                self.validated_once
+                    && (idx as u32) < self.prev_app_count
+                    && self.prev_layers[idx].layer_id == frame.layers[idx].layer_id
+                    && self.prev_layers[idx].plan_comp == LayerComposition_kCompositionGPU
+            };
+            // Absorb contiguous static layers directly below `lo` (never absorbing layer 0 when
+            // !has_updating_sde unless it was already in GPU; stops at updating layers).
+            while let Some(prev) = Self::find_prev_sde(lo, visible, rc_mask, gpu_mask, frame) {
+                let eligible = (frame.layers[prev].flags & static_block_flags) == 0
+                    && (has_updating_sde || was_prev_gpu(prev));
+                if eligible {
+                    lo = prev;
+                    gpu_mask |= 1u32 << prev;
+                } else {
+                    break;
+                }
+            }
+            // Absorb contiguous static layers directly above `hi`.
+            while let Some(next) = Self::find_next_sde(hi, n, visible, rc_mask, gpu_mask, frame) {
+                let eligible = (frame.layers[next].flags & static_block_flags) == 0
+                    && (has_updating_sde || was_prev_gpu(next));
+                if eligible {
+                    hi = next;
+                    gpu_mask |= 1u32 << next;
+                } else {
+                    break;
+                }
+            }
         }
 
         // If HW layer count still exceeds `max_hw`, expand `[lo..=hi]` toward lower-priority neighbor

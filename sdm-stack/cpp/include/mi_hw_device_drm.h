@@ -51,6 +51,7 @@ class MiHwDeviceDrm {
   bool IsResetMafrDayTime();
   DisplayError changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode);
   uint32_t getModeIndexByFps(int fps);
+  bool ShouldSwitchTo30HzAod(uint32_t *target_mode_index);
   bool updateQOSDatabyPowerOn();
   bool updateQOSDatabySetupAtomic();
   void updateQOSDataCached(const HWQosData &qos_data);
@@ -65,6 +66,7 @@ class MiHwDeviceDrm {
 
  private:
   void InitBrightness();
+  void SaveNormalModeIndex();
   void BrightnessThread();
   void InitMafrTimer();
   void CheckMafrTimeExpiredCallBack(int check_time);

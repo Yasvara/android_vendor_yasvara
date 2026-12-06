@@ -368,15 +368,21 @@ mod tests {
             layer_id: id,
             src_rect: YasRect::new(0.0, 0.0, dst.width(), dst.height()),
             dst_rect: dst,
-            flags,
+            flags: flags | LFLAG_VALID_FD,
             blending: if opaque { LayerBlending_kBlendingOpaque } else { LayerBlending_kBlendingPremultiplied },
             plane_alpha: 0xffff,
             transform_bits: 0,
             solid_fill_color: 0,
             geometry_changes: 0,
             update_mask: 0,
-            initial_comp: LayerComposition_kCompositionGPU,
+            initial_comp: LayerComposition_kCompositionSDE,
             frame_rate: 120,
+            buffer_id: id * 100 + 1,
+            handle_id: id * 1000 + 1,
+            format: 12,
+            buf_w: dst.width() as u32,
+            buf_h: dst.height() as u32,
+            _pad_l: 0,
         }
     }
 
@@ -412,8 +418,18 @@ mod tests {
         assert_eq!(eng.stop(&f, &mut cached_fbt), DisplayError_kErrorNone);
         assert_eq!(cached_fbt & 1, 0);
         f.idle_timeout = 0;
+        f.stack_flags |= SFLAG_ALLOW_SKIP_VALIDATE;
         assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNone);
         assert_eq!(eng.stats.skip_validate_hits, 1);
+
+        // Missing fd on any non-solid-fill layer must block skip-validate (prevents 1-frame vanish)
+        f.layers[1].flags &= !LFLAG_VALID_FD;
+        assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
+        f.layers[1].flags |= LFLAG_VALID_FD;
+
+        // Buffer dimension change on SDE layer must block skip-validate
+        f.layers[1].buf_h += 16;
+        assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
     }
 
     #[test]
@@ -423,7 +439,7 @@ mod tests {
         f.app_layer_count = 4;
         f.gpu_target_index = 4;
         f.max_layers = 11;
-        f.stack_flags = SFLAG_FBT_VALID;
+        f.stack_flags = SFLAG_FBT_VALID | SFLAG_ALLOW_SKIP_VALIDATE;
         f.fbt_sig = 0x1234_5678;
         f.layers[0] = mk_layer(15, YasRect::new(0.0, 0.0, 1280.0, 2772.0), LFLAG_UPDATING, true);
         f.layers[1] = mk_layer(10, YasRect::new(0.0, 0.0, 1280.0, 170.0), 0, false);
@@ -446,7 +462,8 @@ mod tests {
         assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
         assert_eq!(cached & 1, 0);
 
-        // Frame 2: Settings scrolls, ScreenDecor is static -> validates once, hits cached_fbt == 1!
+        // Frame 2: real GPU commit populated DisplayBase::cached_framebuffer_ -> hits cached_fbt == 1!
+        f.stack_flags |= SFLAG_CACHED_FB_READY;
         assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
         let p2 = eng.next_strategy(&f);
         assert_eq!(p2.has_gpu_layers, 1);
@@ -458,10 +475,17 @@ mod tests {
         assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNone);
         assert_eq!(eng.stats.skip_validate_hits, 1);
 
-        // Frame 4: ScreenDecor starts updating -> invalidates skip-validate & refreshes FBT!
-        f.layers[3].flags |= LFLAG_UPDATING;
+        // Frame 4: GPU layer buffer_id changes (even without LFLAG_UPDATING!) -> must refresh FBT!
+        f.layers[3].buffer_id += 1;
         assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
         let _p4 = eng.next_strategy(&f);
+        assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
+        assert_eq!(cached & 1, 0);
+
+        // Frame 5: SFLAG_ANIMATING invalidates cached_fbt (StrategyImpl::NeedsFrameBufferRefresh parity)
+        f.stack_flags |= SFLAG_ANIMATING;
+        assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
+        let _p5 = eng.next_strategy(&f);
         assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
         assert_eq!(cached & 1, 0);
     }

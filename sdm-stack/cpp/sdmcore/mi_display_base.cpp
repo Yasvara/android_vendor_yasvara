@@ -394,7 +394,12 @@ void MiDisplayBase::SetMiLayerFlags(LayerStack *layer_stack) {
       if (!layer) continue;
       uint32_t mask = yas_scan_mi_layer_name(
           reinterpret_cast<const uint8_t *>(layer->layer_name.data()), layer->layer_name.size());
-      if (mask & YAS_MI_LAYER_GXZW_ANIM) {
+      bool is_udfps_pressed =
+#ifdef UDFPS_ZPOS
+          layer->flags.fod_pressed ||
+#endif
+          (layer->layer_name.find("SurfaceView[UdfpsControllerOverlay]") != std::string::npos);
+      if ((mask & YAS_MI_LAYER_GXZW_ANIM) || is_udfps_pressed) {
         flags.flags |= 0x1u;
         continue;
       }

@@ -632,6 +632,36 @@ uint32_t MiHwDeviceDrm::getModeIndexByFps(int fps) {
   return static_cast<uint32_t>(modes.size());
 }
 
+void MiHwDeviceDrm::SaveNormalModeIndex() {
+  if (!hw_device_) return;
+  const auto &modes = hw_device_->connector_info_.modes;
+  uint32_t cur = hw_device_->current_mode_index_;
+  if (cur < modes.size() && modes[cur].mode.vrefresh != 30) {
+    saved_mode_index_ = cur;
+    return;
+  }
+  uint32_t idx120 = getModeIndexByFps(120);
+  if (idx120 < modes.size()) {
+    saved_mode_index_ = idx120;
+  }
+}
+
+bool MiHwDeviceDrm::ShouldSwitchTo30HzAod(uint32_t *target_mode_index) {
+  if (!support_video_mode_30hz_aod_ || !hw_device_ || !target_mode_index) {
+    return false;
+  }
+  has_gxzw_anim_ = (mi_layer_flags_.gxzw_anim != 0);
+  if (has_gxzw_anim_ || fp_auth_succeed_) {
+    return false;
+  }
+  uint32_t idx30 = getModeIndexByFps(30);
+  if (idx30 >= hw_device_->connector_info_.modes.size()) {
+    return false;
+  }
+  *target_mode_index = idx30;
+  return true;
+}
+
 DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode) {
   video_aod_state_ = 0;
   if (!support_video_mode_30hz_aod_ || !hw_device_) {
@@ -640,12 +670,18 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
   uint32_t target_idx = hw_device_->current_mode_index_;
   if (power_mode == sde_drm::DRMPowerMode::OFF) {
     if (hw_device_->last_power_mode_ == sde_drm::DRMPowerMode::ON) {
-      saved_mode_index_ = hw_device_->current_mode_index_;
+      SaveNormalModeIndex();
       return kErrorNone;
     }
     target_idx = saved_mode_index_;
-    hw_device_->SetQOSData(cached_qos_data_);
-  } else if (power_mode == sde_drm::DRMPowerMode::DOZE) {
+    if (cached_qos_data_.valid) {
+      hw_device_->SetQOSData(cached_qos_data_);
+    }
+  } else if (power_mode == sde_drm::DRMPowerMode::DOZE ||
+             power_mode == sde_drm::DRMPowerMode::DOZE_SUSPEND) {
+    if (hw_device_->last_power_mode_ == sde_drm::DRMPowerMode::ON) {
+      SaveNormalModeIndex();
+    }
     video_aod_state_ = 1;
     return kErrorNone;
   } else if (power_mode == sde_drm::DRMPowerMode::ON) {
@@ -654,12 +690,15 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
     return kErrorNone;
   }
 
-  if (target_idx == hw_device_->current_mode_index_ ||
-      target_idx >= hw_device_->connector_info_.modes.size()) {
+  const auto &modes = hw_device_->connector_info_.modes;
+  if (target_idx >= modes.size() || modes[target_idx].mode.vrefresh == 30) {
+    target_idx = getModeIndexByFps(120);
+  }
+  if (target_idx == hw_device_->current_mode_index_ || target_idx >= modes.size()) {
     return kErrorNone;
   }
 
-  drmModeModeInfo mode = hw_device_->connector_info_.modes[target_idx].mode;
+  drmModeModeInfo mode = modes[target_idx].mode;
   DLOGW("Setting tmp_mode_info: WxH: %ux%u, vrefresh: %u, current=%u, target=%u", mode.hdisplay,
         mode.vdisplay, mode.vrefresh, hw_device_->current_mode_index_, target_idx);
   hw_device_->drm_atomic_intf_->Perform(sde_drm::DRMOps::CRTC_SET_MODE, hw_device_->token_.crtc_id,
@@ -674,7 +713,7 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
 }
 
 bool MiHwDeviceDrm::updateQOSDatabyPowerOn() {
-  if (!support_video_mode_30hz_aod_ || !hw_device_) return false;
+  if (!support_video_mode_30hz_aod_ || !hw_device_ || !cached_qos_data_.valid) return false;
   uint32_t idx30 = getModeIndexByFps(30);
   uint32_t idx120 = getModeIndexByFps(120);
   if (hw_device_->current_mode_index_ != idx30 && hw_device_->current_mode_index_ != idx120) {
@@ -689,7 +728,7 @@ bool MiHwDeviceDrm::updateQOSDatabyPowerOn() {
 }
 
 bool MiHwDeviceDrm::updateQOSDatabySetupAtomic() {
-  if (!support_video_mode_30hz_aod_ || !hw_device_) return false;
+  if (!support_video_mode_30hz_aod_ || !hw_device_ || !cached_qos_data_.valid) return false;
   if (has_gxzw_anim_ && video_aod_state_ != 0) {
     hw_device_->SetQOSData(cached_qos_data_);
     return true;

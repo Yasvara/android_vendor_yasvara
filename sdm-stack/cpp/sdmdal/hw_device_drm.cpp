@@ -498,10 +498,19 @@ int HWDeviceDRM::Registry::CreateFbId(const LayerBuffer &buffer, std::vector<uin
   return ret;
 }
 
+static inline uint64_t MakeFbCacheKey(const Layer *layer, uint64_t handle_id, uint32_t core_id) {
+  uint64_t map_tag = reinterpret_cast<uintptr_t>(layer->buffer_map.get());
+  uint64_t key = (handle_id ^ (map_tag * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(core_id) << 56));
+  return key ? key : 1ULL;
+}
+
 int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buffer,
                                            bool *fb_modified, bool is_cac_buffer,
                                            BufferInfo &loopback_cac_info) {
   if (buffer.planes[0].fd < 0) {
+    if (buffer.handle_id) {
+      yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, buffer.handle_id, core_id_));
+    }
     return 0;
   }
 
@@ -511,12 +520,18 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
 
   if (!handle_id || disable_fbid_cache_) {
     // In legacy path, clear fb_id map in each frame.
+    for (const auto &entry : layer->buffer_map->buffer_map) {
+      yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, entry.first, core_id_));
+    }
     layer->buffer_map->buffer_map.clear();
     if (handle_id) {
-      yas_fb_cache_evict(&fb_fast_cache_, handle_id ^ (static_cast<uint64_t>(core_id_) << 56));
+      yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_));
     }
   } else {
     if (layer->composition == kCompositionCWBTarget) {
+      for (const auto &entry : layer->buffer_map->buffer_map) {
+        yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, entry.first, core_id_));
+      }
       layer->buffer_map->buffer_map.clear();
       auto it2 = output_buffer_map_.find(handle_id);
       if (it2 != output_buffer_map_.end()) {
@@ -536,6 +551,10 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
             }
             // update buffer_map with local output_buffer_map
             layer->buffer_map->buffer_map[handle_id] = temp_output_buffer;
+            if (!is_cac_buffer) {
+              yas_fb_cache_put(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_),
+                               fb_obj->GetFbId());
+            }
             // Found fb_id for given handle_id key
             return 0;
           }
@@ -552,14 +571,14 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
             (it->second.size() >= fb_id_size)) {
           // Found fb_id for given handle_id key
           if (!is_cac_buffer) {
-            yas_fb_cache_put(&fb_fast_cache_, handle_id ^ (static_cast<uint64_t>(core_id_) << 56),
+            yas_fb_cache_put(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_),
                              fb_obj->GetFbId());
           }
           return 0;
         } else {
           // Erase from fb_id map if format or size have been modified
           layer->buffer_map->buffer_map.erase(it);
-          yas_fb_cache_evict(&fb_fast_cache_, handle_id ^ (static_cast<uint64_t>(core_id_) << 56));
+          yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_));
         }
       }
     }
@@ -567,7 +586,7 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
     if (layer->buffer_map->buffer_map.size() >= fbid_cache_limit_) {
       // Clear fb_id map, if the size reaches cache limit.
       for (const auto &entry : layer->buffer_map->buffer_map) {
-        yas_fb_cache_evict(&fb_fast_cache_, entry.first ^ (static_cast<uint64_t>(core_id_) << 56));
+        yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, entry.first, core_id_));
       }
       layer->buffer_map->buffer_map.clear();
     }
@@ -596,7 +615,7 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
       layer->buffer_map->buffer_map[handle_id] = dpu_buffer_map;
     }
     if (!is_cac_buffer && handle_id && !disable_fbid_cache_) {
-      yas_fb_cache_put(&fb_fast_cache_, handle_id ^ (static_cast<uint64_t>(core_id_) << 56),
+      yas_fb_cache_put(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_),
                        fb_id[0]);
     }
     *fb_modified = true;
@@ -656,8 +675,11 @@ void HWDeviceDRM::Registry::Clear() {
 }
 
 uint32_t HWDeviceDRM::Registry::GetFastFbId(Layer *layer, uint64_t handle_id) {
+  if (layer->buffer_map->buffer_map.empty()) {
+    return 0;
+  }
   if (handle_id && !disable_fbid_cache_) {
-    uint64_t key = handle_id ^ (static_cast<uint64_t>(core_id_) << 56);
+    uint64_t key = MakeFbCacheKey(layer, handle_id, core_id_);
     uint32_t cached = yas_fb_cache_get(&fb_fast_cache_, key);
     if (cached != 0) {
       return cached;
@@ -670,7 +692,7 @@ uint32_t HWDeviceDRM::Registry::GetFastFbId(Layer *layer, uint64_t handle_id) {
       FrameBufferObject *fb_obj = static_cast<FrameBufferObject *>(itr->second[0].get());
       uint32_t id = fb_obj->GetFbId();
       if (id && handle_id && !disable_fbid_cache_) {
-        yas_fb_cache_put(&fb_fast_cache_, handle_id ^ (static_cast<uint64_t>(core_id_) << 56), id);
+        yas_fb_cache_put(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_), id);
       }
       return id;
     }
@@ -1590,6 +1612,10 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
   DTRACE_SCOPED();
 
   if (first_cycle_ || tui_state_ != kTUIStateNone || last_power_mode_ != DRMPowerMode::OFF) {
+    if (!first_cycle_ && tui_state_ == kTUIStateNone && mi_hw_device_drm_) {
+      mi_hw_device_drm_->changeFpsinPoweMode(DRMPowerMode::DOZE);
+      mi_hw_device_drm_->UpdateMafrbyPowerMode(0);
+    }
     pending_power_state_ = kPowerStateDoze;
     return kErrorDeferred;
   }
@@ -1647,14 +1673,36 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   }
 
   SetQOSData(qos_data);
+  if (mi_hw_device_drm_) {
+    mi_hw_device_drm_->changeFpsinPoweMode(DRMPowerMode::DOZE_SUSPEND);
+    mi_hw_device_drm_->UpdateMafrbyPowerMode(0);
+  }
 
   int64_t release_fence_fd = -1;
   int64_t retire_fence_fd = -1;
+
+  uint32_t target_aod_mode_idx = current_mode_index_;
+  bool switch_to_30hz_inline = false;
+  bool switch_to_30hz_post = false;
+  if (mi_hw_device_drm_ && mi_hw_device_drm_->ShouldSwitchTo30HzAod(&target_aod_mode_idx) &&
+      target_aod_mode_idx != current_mode_index_) {
+    if (first_cycle_ || last_power_mode_ == DRMPowerMode::OFF) {
+      switch_to_30hz_post = true;
+    } else {
+      switch_to_30hz_inline = true;
+    }
+  }
 
   if (first_cycle_) {
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_CRTC, token_.conn_id, token_.crtc_id);
     drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &current_mode);
+  } else if (switch_to_30hz_inline) {
+    drmModeModeInfo mode_30 = connector_info_.modes[target_aod_mode_idx].mode;
+    DLOGI("DozeSuspend inline 30Hz AOD switch: %u -> %u", current_mode_index_, target_aod_mode_idx);
+    drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &mode_30);
+    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_DSC_MODE, token_.conn_id,
+                              connector_info_.modes[target_aod_mode_idx].curr_compression_mode);
   }
   if (enable_brightness_drm_prop_ && cached_brightness_level_ != -1) {
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_BRIGHTNESS, token_.conn_id,
@@ -1676,6 +1724,26 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
+  }
+
+  if (switch_to_30hz_inline) {
+    current_mode_index_ = target_aod_mode_idx;
+    vrefresh_ = 0;
+    update_mode_ = false;
+  } else if (switch_to_30hz_post) {
+    drmModeModeInfo mode_30 = connector_info_.modes[target_aod_mode_idx].mode;
+    DLOGI("DozeSuspend post-enable 30Hz AOD switch: %u -> %u", current_mode_index_,
+          target_aod_mode_idx);
+    drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &mode_30);
+    drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_DSC_MODE, token_.conn_id,
+                              connector_info_.modes[target_aod_mode_idx].curr_compression_mode);
+    if (NullCommit(false, true /* retain_planes */) == 0) {
+      current_mode_index_ = target_aod_mode_idx;
+      vrefresh_ = 0;
+      update_mode_ = false;
+    } else {
+      DLOGW("DozeSuspend post-enable 30Hz AOD switch failed");
+    }
   }
 
   sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze_suspend");
@@ -2287,7 +2355,9 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &mode_copy);
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_DSC_MODE, token_.conn_id,
                               current_mode->curr_compression_mode);
-    update_mode_ = false;
+    if (!validate) {
+      update_mode_ = false;
+    }
   }
 
   if (!validate && (hw_layers_info->common_info->set_idle_time_ms >= 0)) {

@@ -1279,6 +1279,9 @@ void DRMPlane::PostValidate(uint32_t crtc_id, bool success) {
       ResetColorLUTs(true, nullptr);
     }
     yas_prop_cache_rollback(&prop_cache_);
+  } else if (assigned_crtc_id_ == crtc_id) {
+    // Roll back pending property writes from Unset(is_commit=false) during Validate()
+    yas_prop_cache_rollback(&prop_cache_);
   }
 }
 
@@ -1826,7 +1829,18 @@ void DRMPlane::Unset(bool is_commit, drmModeAtomicReq *req) {
   drm_msm_fp16_gc fp16_gc_config = {.flags = 0, .mode = FP16_GC_MODE_INVALID};
   PerformWrapper(DRMOps::PLANE_SET_FP16_GC_CONFIG, req, &fp16_gc_config);
 
-  yas_prop_cache_clear(&prop_cache_);
+#ifdef UCSC_SUPPORTED
+  // Reset UCSC properties so stale SDR-dimming / HDR CSC / IGC / GC state never leaks on plane reuse
+  PerformWrapper(DRMOps::PLANE_SET_UCSC_UNMULT_CONFIG, req, 0u);
+  PerformWrapper(DRMOps::PLANE_SET_UCSC_IGC_CONFIG, req, DRMUcscIgcMode::UCSC_IGC_MODE_DISABLE);
+  PerformWrapper(DRMOps::PLANE_SET_UCSC_CSC_CONFIG, req, static_cast<drm_msm_ucsc_csc *>(nullptr));
+  PerformWrapper(DRMOps::PLANE_SET_UCSC_GC_CONFIG, req, DRMUcscGcMode::UCSC_GC_MODE_DISABLE);
+  PerformWrapper(DRMOps::PLANE_SET_UCSC_ALPHA_DITHER_CONFIG, req, 0u);
+#endif
+
+  if (is_commit) {
+    yas_prop_cache_clear(&prop_cache_);
+  }
 }
 
 bool DRMPlane::SetDgmCscConfig(drmModeAtomicReq *req, uint64_t handle) {

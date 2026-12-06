@@ -32,6 +32,8 @@ extern "C" {
 #define YAS_LFLAG_UNSUPPORTED_PRECHECK (1u << 19)
 #define YAS_LFLAG_FOD_PRESSED          (1u << 20)
 #define YAS_LFLAG_HAS_ALPHA_CHANNEL    (1u << 21)
+#define YAS_LFLAG_VALID_FD             (1u << 22)
+#define YAS_LFLAG_SECURE_CAMERA        (1u << 23)
 
 // Stack flags
 #define YAS_SFLAG_GEOMETRY_CHANGED     (1u << 0)
@@ -45,6 +47,16 @@ extern "C" {
 #define YAS_SFLAG_CLIENT_INCOMPATIBLE  (1u << 8)
 #define YAS_SFLAG_FBT_VALID            (1u << 9)
 #define YAS_SFLAG_ATTRIBUTES_CHANGED   (1u << 10)
+#define YAS_SFLAG_SKIP_PRESENT         (1u << 11)
+#define YAS_SFLAG_ANIMATING            (1u << 12)
+#define YAS_SFLAG_ADVANCE_FB_PRESENT   (1u << 13)
+#define YAS_SFLAG_SINGLE_BUF_PRESENT   (1u << 14)
+#define YAS_SFLAG_SOLID_FILL_ENABLED   (1u << 15)
+#define YAS_SFLAG_TONEMAPPER_ACTIVE    (1u << 16)
+#define YAS_SFLAG_FBT_NEEDS_VALIDATE   (1u << 17)
+#define YAS_SFLAG_FBT_CONTENT_META     (1u << 18)
+#define YAS_SFLAG_ALLOW_SKIP_VALIDATE  (1u << 19)
+#define YAS_SFLAG_CACHED_FB_READY      (1u << 20)
 
 typedef struct YasRect {
   float left;
@@ -139,6 +151,12 @@ typedef struct YasLayerIn {
   uint32_t update_mask;
   int32_t initial_comp;
   uint32_t frame_rate;
+  uint64_t buffer_id;
+  uint64_t handle_id;
+  uint32_t format;
+  uint32_t buf_w;
+  uint32_t buf_h;
+  uint32_t _pad_l;
 } YasLayerIn;
 
 typedef struct YasStrategyFrameIn {

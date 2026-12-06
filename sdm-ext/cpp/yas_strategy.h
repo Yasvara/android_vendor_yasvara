@@ -37,7 +37,7 @@ class YasStrategy final : public sdm::StrategyInterface {
   void SetDisplayLayerStack(sdm::DispLayerStack *disp_layer_stack) override;
 
  private:
-  bool ShouldUseRustForFrame(const sdm::DispLayerStack *dls) const;
+  bool ShouldUseRustForFrame(const sdm::DispLayerStack *dls, uint32_t *reason_out = nullptr) const;
   void PackFrameInput(YasStrategyFrameIn *out) const;
   void ApplyPlanToStack(const YasStrategyPlanOut &plan);
   void RefreshConfig(const sdm::DisplayInfoContext &info_ctx,
@@ -62,6 +62,12 @@ class YasStrategy final : public sdm::StrategyInterface {
   bool last_plan_has_gpu_ = false;
   uint32_t cycle_attempt_ = 0;
   uint32_t last_idle_policy_ = 1u;
+  uint64_t last_stop_commit_seq_ = 0;
+  bool has_committed_stop_ = false;
+  bool cached_fb_ready_ = false;
+  bool last_trigger_async_commit_ = false;
+  bool has_prev_gpu_count_ = false;
+  uint32_t prev_gpu_comp_count_ = 0;
   uint64_t log_counter_ = 0;
 };
 

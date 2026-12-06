@@ -161,6 +161,33 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
 
 namespace {
 std::atomic<sdm::CwbManagerInterface *> g_cwb_mgr{nullptr};
+
+struct DisplaySyncSlot {
+  std::atomic<int32_t> display_id{-1};
+  std::atomic<uint32_t> cwb_cooldown{0};
+  std::atomic<uint32_t> color_cooldown{0};
+  std::atomic<uint64_t> commit_seq{0};
+};
+constexpr size_t kMaxSyncSlots = 8;
+DisplaySyncSlot g_disp_sync[kMaxSyncSlots];
+
+DisplaySyncSlot *GetDisplaySyncSlot(int32_t display_id, bool create) {
+  if (display_id < 0) return nullptr;
+  for (size_t i = 0; i < kMaxSyncSlots; i++) {
+    int32_t cur = g_disp_sync[i].display_id.load(std::memory_order_acquire);
+    if (cur == display_id) return &g_disp_sync[i];
+  }
+  if (!create) return nullptr;
+  for (size_t i = 0; i < kMaxSyncSlots; i++) {
+    int32_t expected = -1;
+    if (g_disp_sync[i].display_id.compare_exchange_strong(
+            expected, display_id, std::memory_order_acq_rel, std::memory_order_acquire)) {
+      return &g_disp_sync[i];
+    }
+    if (expected == display_id) return &g_disp_sync[i];
+  }
+  return nullptr;
+}
 }  // namespace
 
 void SetActiveCwbManager(sdm::CwbManagerInterface *mgr) {
@@ -171,6 +198,45 @@ bool HasPendingCwbForDisplay(int32_t display_id) {
   if (display_id < 0) return false;
   auto *mgr = g_cwb_mgr.load(std::memory_order_acquire);
   return mgr != nullptr && mgr->HasPendingCwbRequest(static_cast<uint32_t>(display_id));
+}
+
+void SetCwbCooldownForDisplay(int32_t display_id, uint32_t frames) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, frames > 0)) {
+    slot->cwb_cooldown.store(frames, std::memory_order_release);
+  }
+}
+
+bool IsCwbCoolingDownForDisplay(int32_t display_id) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, false)) {
+    return slot->cwb_cooldown.load(std::memory_order_acquire) > 0;
+  }
+  return false;
+}
+
+void SetColorCooldownForDisplay(int32_t display_id, uint32_t frames) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, frames > 0)) {
+    slot->color_cooldown.store(frames, std::memory_order_release);
+  }
+}
+
+bool IsColorCoolingDownForDisplay(int32_t display_id) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, false)) {
+    return slot->color_cooldown.load(std::memory_order_acquire) > 0;
+  }
+  return false;
+}
+
+void NotifyDisplayCommitted(int32_t display_id) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, true)) {
+    slot->commit_seq.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
+uint64_t GetDisplayCommitSeq(int32_t display_id) {
+  if (DisplaySyncSlot *slot = GetDisplaySyncSlot(display_id, false)) {
+    return slot->commit_seq.load(std::memory_order_acquire);
+  }
+  return 0;
 }
 
 }  // namespace yasvara_sdm

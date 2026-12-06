@@ -62,6 +62,165 @@ void CalculateDstRect(uint32_t dpu_offset, float mixer_width,
                right - static_cast<float>(dpu_offset), in_rect.bottom};
 }
 
+// Mirrors SdmPropUtils::CalculateCut (Ghidra 0x2456c8)
+void CalculateCut(const sdm::LayerTransform &transform, float *left_cut, float *top_cut,
+                  float *right_cut, float *bottom_cut) {
+  const int rot = static_cast<int>(transform.rotation);
+  if (rot == 90 || rot == 270) {
+    float tmp = *left_cut;
+    *left_cut = *top_cut;
+    *top_cut = *right_cut;
+    *right_cut = *bottom_cut;
+    *bottom_cut = tmp;
+  }
+  if (transform.flip_horizontal) {
+    std::swap(*left_cut, *right_cut);
+  }
+  if (transform.flip_vertical) {
+    std::swap(*top_cut, *bottom_cut);
+  }
+}
+
+// Mirrors SdmPropUtils::CalculateCropRects (Ghidra 0x245748):
+// Clips dst_rect to scissor bounds and proportionally crops src_rect (accounting for transform).
+void CalculateCropRects(const sdm::LayerRect &scissor, sdm::Layer *layer) {
+  if (!layer || layer->flags.is_demura || layer->flags.is_abc) return;
+  sdm::LayerRect &dst = layer->dst_rect;
+  sdm::LayerRect &src = layer->src_rect;
+  const float orig_l = dst.left;
+  const float orig_t = dst.top;
+  const float orig_r = dst.right;
+  const float orig_b = dst.bottom;
+  const float dst_w = orig_r - orig_l;
+  const float dst_h = orig_b - orig_t;
+  if (dst_w <= 0.0f || dst_h <= 0.0f) return;
+
+  float left_cut = 0.0f, right_cut = 0.0f, top_cut = 0.0f, bottom_cut = 0.0f;
+  bool clipped = false;
+  if (orig_l < scissor.left) {
+    dst.left = scissor.left;
+    left_cut = (scissor.left - orig_l) / dst_w;
+    clipped = true;
+  }
+  if (orig_r > scissor.right) {
+    dst.right = scissor.right;
+    right_cut = (orig_r - scissor.right) / dst_w;
+    clipped = true;
+  }
+  if (orig_t < scissor.top) {
+    dst.top = scissor.top;
+    top_cut = (scissor.top - orig_t) / dst_h;
+    clipped = true;
+  }
+  if (orig_b > scissor.bottom) {
+    dst.bottom = scissor.bottom;
+    bottom_cut = (orig_b - scissor.bottom) / dst_h;
+    clipped = true;
+  }
+  if (!clipped) return;
+
+  if (!layer->flags.solid_fill && sdm::IsValid(src)) {
+    const float src_w = src.right - src.left;
+    const float src_h = src.bottom - src.top;
+    CalculateCut(layer->transform, &left_cut, &top_cut, &right_cut, &bottom_cut);
+    src.left += src_w * left_cut;
+    src.right -= src_w * right_cut;
+    src.top += src_h * top_cut;
+    src.bottom -= src_h * bottom_cut;
+    const uint32_t align = 1;
+    sdm::Normalize(align, align, &src);
+  }
+  const uint32_t align = 1;
+  sdm::Normalize(align, align, &dst);
+}
+
+// Mirrors StrategyImpl::UpdateBlendType (Ghidra 0x1d8528):
+// Upgrades Premultiplied full-alpha layers to Opaque when no lower hw_layer overlaps them.
+void UpdateBlendType(std::vector<sdm::Layer> *hw_layers) {
+  if (!hw_layers || hw_layers->empty()) return;
+  for (int i = static_cast<int>(hw_layers->size()) - 1; i >= 0; i--) {
+    sdm::Layer &cur = (*hw_layers)[static_cast<size_t>(i)];
+    if (!cur.flags.solid_fill && !cur.flags.is_noise && cur.plane_alpha == 0xffff &&
+        cur.blending == sdm::kBlendingPremultiplied) {
+      bool overlaps_below = false;
+      for (int j = i - 1; j >= 0; j--) {
+        sdm::LayerRect inter = sdm::Intersection(cur.dst_rect, (*hw_layers)[static_cast<size_t>(j)].dst_rect);
+        if (sdm::IsValid(inter)) {
+          overlaps_below = true;
+          break;
+        }
+      }
+      if (!overlaps_below) {
+        cur.blending = sdm::kBlendingOpaque;
+      }
+    }
+  }
+}
+
+inline bool IsHighBitDepthFormat(sdm::LayerBufferFormat fmt) {
+  switch (fmt) {
+    case sdm::kFormatRGBA16161616F:
+    case sdm::kFormatRGBA16161616FUbwc:
+    case sdm::kFormatRGBA1010102:
+    case sdm::kFormatARGB2101010:
+    case sdm::kFormatRGBX1010102:
+    case sdm::kFormatXRGB2101010:
+    case sdm::kFormatBGRA1010102:
+    case sdm::kFormatABGR2101010:
+    case sdm::kFormatBGRX1010102:
+    case sdm::kFormatXBGR2101010:
+    case sdm::kFormatRGBA1010102Ubwc:
+    case sdm::kFormatRGBX1010102Ubwc:
+    case sdm::kFormatYCbCr420TP10Ubwc:
+    case sdm::kFormatYCbCr420P010:
+    case sdm::kFormatYCbCr420P010Ubwc:
+    case sdm::kFormatYCbCr420P010Venus:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool IsBlendSpaceHdr(const sdm::PrimariesTransfer &bs) {
+  return bs.primaries == QtiColorPrimaries_BT2020 ||
+         bs.transfer == QtiTransfer_SMPTE_ST2084 ||
+         bs.transfer == QtiTransfer_HLG ||
+         bs.transfer == QtiTransfer_Linear;
+}
+
+inline bool LayerNeedsColorPipeline(const sdm::Layer &l, const sdm::PrimariesTransfer &bs) {
+  if (l.layer_brightness != 1.0f) return true;
+  if (l.flags.color_transform) return true;
+  if (l.request.flags.tone_map) return true;
+  const sdm::LayerBuffer &buf = l.input_buffer;
+  if (buf.flags.hdr) return true;
+  if (IsHighBitDepthFormat(buf.format)) return true;
+  const auto &ds = buf.dataspace;
+  if (ds.range == QtiRange_Extended) return true;
+  if (ds.colorPrimaries == QtiColorPrimaries_BT2020) return true;
+  if (ds.transfer == QtiTransfer_SMPTE_ST2084 ||
+      ds.transfer == QtiTransfer_HLG ||
+      ds.transfer == QtiTransfer_Linear) {
+    return true;
+  }
+  if (!l.flags.solid_fill) {
+    if (bs.primaries != 0 && bs.primaries != QtiColorPrimaries_Max &&
+        ds.colorPrimaries != 0 && ds.colorPrimaries != bs.primaries) {
+      return true;
+    }
+    if (bs.transfer != 0 && bs.transfer != QtiTransfer_Max &&
+        ds.transfer != 0 && ds.transfer != bs.transfer) {
+      return true;
+    }
+  }
+  if (buf.dynamicMetadata.dynamicMetaDataValid ||
+      buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
+      buf.contentLightLevel.lightLevelSEIEnabled) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 YasStrategy::YasStrategy(sdm::DisplayId display_id, sdm::SDMDisplayType type,
@@ -111,34 +270,57 @@ void YasStrategy::RefreshConfig(const sdm::DisplayInfoContext &info_ctx,
   }
 }
 
-bool YasStrategy::ShouldUseRustForFrame(const sdm::DispLayerStack *dls) const {
-  if (rust_handle_ < 0 || !dls || !dls->stack) return false;
+bool YasStrategy::ShouldUseRustForFrame(const sdm::DispLayerStack *dls,
+                                        uint32_t *reason_out) const {
+  auto fail = [&](uint32_t bit) -> bool {
+    if (reason_out) *reason_out = bit;
+    return false;
+  };
+  if (rust_handle_ < 0 || !dls || !dls->stack) return fail(1u << 0);
   const uint32_t mask = GetRustMask();
-  if ((mask & 0x2u) == 0) return false;
+  if ((mask & 0x2u) == 0) return fail(1u << 1);
 
   // For single-DPU physical displays, handle standard UI/scroll/shade/blur/game/FOD frames in Rust.
   // Delegate rare/specialized paths (HDR tonemapping, CWB, virtual display, stitch, demura, IWE,
   // multi-DPU split, >32 layers) to orig_strategy_ when available.
   if (orig_strategy_) {
-    if (display_type_ == sdm::kVirtual) return false;
-    if (dls->info.size() != 1) return false;
-    if (dls->stack->output_buffer != nullptr) return false;
-    if (dls->stack->flags.hdr_present || dls->stack->flags.stitch_present ||
-        dls->stack->flags.demura_present || dls->stack->flags.noise_present ||
-        dls->stack->flags.s3d_mode_present) {
-      return false;
+    if (display_type_ == sdm::kVirtual) return fail(1u << 2);
+    if (dls->info.size() != 1) return fail(1u << 3);
+    if (dls->stack->output_buffer != nullptr) return fail(1u << 4);
+    if (dls->stack->flags.hdr_present || dls->stack->tonemapper_active) return fail(1u << 5);
+    if (IsBlendSpaceHdr(blend_space_) || IsBlendSpaceHdr(dls->stack->blend_cs)) return fail(1u << 5);
+    if (dls->stack->flags.stitch_present || dls->stack->flags.demura_present ||
+        dls->stack->flags.noise_present || dls->stack->flags.s3d_mode_present) {
+      return fail(1u << 6);
     }
     if (dls->stack_info.cwb_present || dls->stack_info.stitch_present ||
         dls->stack_info.demura_present || dls->stack_info.iwe_target_index >= 0 ||
         dls->stack_info.enable_cac) {
-      return false;
+      return fail(1u << 7);
     }
     sdm::DisplayId did = display_id_;
-    if (HasPendingCwbForDisplay(did.GetDisplayId())) {
-      return false;
+    const int32_t raw_id = did.GetDisplayId();
+    if (HasPendingCwbForDisplay(raw_id)) return fail(1u << 8);
+    if (IsCwbCoolingDownForDisplay(raw_id)) return fail(1u << 9);
+    if (IsColorCoolingDownForDisplay(raw_id)) return fail(1u << 11);
+    if (dls->stack_info.app_layer_count > YAS_SDM_MAX_LAYERS) return fail(1u << 10);
+    const sdm::PrimariesTransfer &bs =
+        (blend_space_.primaries != 0 || blend_space_.transfer != 0) ? blend_space_
+                                                                    : dls->stack->blend_cs;
+    const size_t n = std::min<size_t>(
+        dls->stack_info.app_layer_count,
+        std::min<size_t>(dls->stack->layers.size(), YAS_SDM_MAX_LAYERS));
+    for (size_t i = 0; i < n; i++) {
+      const sdm::Layer *l = dls->stack->layers[i];
+      if (l && LayerNeedsColorPipeline(*l, bs)) return fail(1u << 12);
     }
-    if (dls->stack_info.app_layer_count > YAS_SDM_MAX_LAYERS) return false;
+    const int32_t fbt_idx = dls->stack_info.gpu_target_index;
+    if (fbt_idx >= 0 && static_cast<size_t>(fbt_idx) < dls->stack->layers.size()) {
+      const sdm::Layer *fbt = dls->stack->layers[static_cast<size_t>(fbt_idx)];
+      if (fbt && LayerNeedsColorPipeline(*fbt, bs)) return fail(1u << 12);
+    }
   }
+  if (reason_out) *reason_out = 0;
   return true;
 }
 
@@ -167,20 +349,50 @@ void YasStrategy::PackFrameInput(YasStrategyFrameIn *out) const {
   if (stack->flags.secure_present) sf |= YAS_SFLAG_SECURE_PRESENT;
   if (stack->validate_only) sf |= YAS_SFLAG_VALIDATE_ONLY;
   if (stack->client_incompatible) sf |= YAS_SFLAG_CLIENT_INCOMPATIBLE;
+  if (stack->flags.skip_present) sf |= YAS_SFLAG_SKIP_PRESENT;
+  if (stack->flags.animating) sf |= YAS_SFLAG_ANIMATING;
+  if (stack->flags.advance_fb_present) sf |= YAS_SFLAG_ADVANCE_FB_PRESENT;
+  if (stack->flags.single_buffered_layer_present) sf |= YAS_SFLAG_SINGLE_BUF_PRESENT;
+  if (stack->solid_fill_enabled) sf |= YAS_SFLAG_SOLID_FILL_ENABLED;
+  if (stack->tonemapper_active) sf |= YAS_SFLAG_TONEMAPPER_ACTIVE;
+  if (draw_method_ != sdm::kDrawDefault && last_trigger_async_commit_) {
+    sf |= YAS_SFLAG_ALLOW_SKIP_VALIDATE;
+  }
+  {
+    sdm::DisplayId did = display_id_;
+    const uint64_t cur_seq = GetDisplayCommitSeq(did.GetDisplayId());
+    if (cached_fb_ready_ && has_committed_stop_ && cur_seq != last_stop_commit_seq_) {
+      sf |= YAS_SFLAG_CACHED_FB_READY;
+    }
+  }
   if (si.gpu_target_index >= 0 &&
       static_cast<size_t>(si.gpu_target_index) < stack->layers.size()) {
     const sdm::Layer *fbt = stack->layers[static_cast<size_t>(si.gpu_target_index)];
-    if (fbt && fbt->input_buffer.width > 0 && fbt->input_buffer.height > 0 &&
-        fbt->input_buffer.buffer_id != 0) {
-      sf |= YAS_SFLAG_FBT_VALID;
-      uint64_t sig = static_cast<uint64_t>(fbt->input_buffer.format) + 1u;
-      sig = (sig * 1315423911ULL) ^ (static_cast<uint64_t>(fbt->input_buffer.width) << 16) ^
-            static_cast<uint64_t>(fbt->input_buffer.height);
-      sig = (sig * 1315423911ULL) ^
-            (static_cast<uint64_t>(fbt->input_buffer.dataspace.colorPrimaries) << 24) ^
-            (static_cast<uint64_t>(fbt->input_buffer.dataspace.transfer) << 8) ^
-            static_cast<uint64_t>(fbt->input_buffer.dataspace.range);
-      out->fbt_sig = sig ? sig : 1ULL;
+    if (fbt) {
+      if (fbt->geometry_changes != 0) {
+        sf |= YAS_SFLAG_FBT_NEEDS_VALIDATE;
+      }
+      const uint32_t fbt_um = static_cast<uint32_t>(fbt->update_mask.to_ulong()) & 0x7fu;
+      if (fbt_um != 0) {
+        const bool is_vid = (info_ctx_.hw_panel_info.mode == sdm::kModeVideo);
+        if (fbt_um == (1u << 6)) {
+          sf |= YAS_SFLAG_FBT_CONTENT_META;
+        } else if (!(is_vid && fbt_um == (1u << 2))) {
+          sf |= YAS_SFLAG_FBT_NEEDS_VALIDATE;
+        }
+      }
+      if (fbt->input_buffer.width > 0 && fbt->input_buffer.height > 0 &&
+          fbt->input_buffer.buffer_id != 0 && fbt->input_buffer.planes[0].fd >= 0) {
+        sf |= YAS_SFLAG_FBT_VALID;
+        uint64_t sig = static_cast<uint64_t>(fbt->input_buffer.format) + 1u;
+        sig = (sig * 1315423911ULL) ^ (static_cast<uint64_t>(fbt->input_buffer.width) << 16) ^
+              static_cast<uint64_t>(fbt->input_buffer.height);
+        sig = (sig * 1315423911ULL) ^
+              (static_cast<uint64_t>(fbt->input_buffer.dataspace.colorPrimaries) << 24) ^
+              (static_cast<uint64_t>(fbt->input_buffer.dataspace.transfer) << 8) ^
+              static_cast<uint64_t>(fbt->input_buffer.dataspace.range);
+        out->fbt_sig = sig ? sig : 1ULL;
+      }
     }
   }
   out->stack_flags = sf;
@@ -213,6 +425,12 @@ void YasStrategy::PackFrameInput(YasStrategyFrameIn *out) const {
     dst.update_mask = static_cast<uint32_t>(l->update_mask.to_ulong());
     dst.initial_comp = static_cast<int32_t>(l->composition);
     dst.frame_rate = l->frame_rate;
+    dst.buffer_id = l->input_buffer.buffer_id;
+    dst.handle_id = l->input_buffer.handle_id;
+    dst.format = static_cast<uint32_t>(l->input_buffer.format);
+    dst.buf_w = l->input_buffer.width;
+    dst.buf_h = l->input_buffer.height;
+    dst._pad_l = 0;
 
     uint16_t tb = 0;
     if (l->transform.flip_horizontal) tb |= 1u;
@@ -242,6 +460,8 @@ void YasStrategy::PackFrameInput(YasStrategyFrameIn *out) const {
     if (l->input_buffer.flags.hdr) lf |= YAS_LFLAG_HDR;
     if (l->input_buffer.flags.video) lf |= YAS_LFLAG_YUV;
     if (l->input_buffer.flags.mask_layer) lf |= YAS_LFLAG_MASK_LAYER;
+    if (l->input_buffer.planes[0].fd >= 0) lf |= YAS_LFLAG_VALID_FD;
+    if (l->input_buffer.flags.secure_camera) lf |= YAS_LFLAG_SECURE_CAMERA;
     bool is_rc_handled = l->request.flags.rc;
     if (!is_rc_handled && si.rc_config && l->input_buffer.flags.mask_layer) {
       const uint32_t lid32 = static_cast<uint32_t>(l->layer_id);
@@ -285,7 +505,11 @@ void YasStrategy::ApplyPlanToStack(const YasStrategyPlanOut &plan) {
 
   // 2. Populate HWLayersInfo directly and keep comp_stack = nullptr so ResourceImpl::Prepare
   //    skips Qualcomm's 12.6 KB/layer SplitCompStack double-copy path completely!
+  //    CRITICAL (StrategyImpl::GetNextStrategy:1453): do_hw_validate MUST be false when
+  //    draw_method != kDrawDefault (UnifiedDraw / UnifiedWithGPUTarget), otherwise DisplayBase::Prepare
+  //    runs HWDeviceDRM::Validate() on pre-commit buffers every frame and corrupts DRM plane state!
   cur_stack_->stack_info.comp_stack = nullptr;
+  cur_stack_->stack_info.do_hw_validate = (draw_method_ == sdm::kDrawDefault);
   cur_stack_->stack_info.common_info.blend_cs = blend_space_;
   stack->blend_cs = blend_space_;
 
@@ -305,13 +529,19 @@ void YasStrategy::ApplyPlanToStack(const YasStrategyPlanOut &plan) {
     hw.layer_exts.clear();
     hw.index.clear();
     hw.roi_index.clear();
+    for (uint32_t c = 0; c < sdm::kMaxSDELayers; c++) {
+      hw.config[c] = {};
+    }
     hw.common_info = &cur_stack_->stack_info.common_info;
+    hw.flags = stack->flags;
+    hw.blend_cs = blend_space_;
 
     const auto dev_it = device_ctx_.find(entry.first);
     const float dpu_lm_w = (dev_it != device_ctx_.end())
                                ? static_cast<float>(dev_it->second.mixer_attributes.width)
                                : mixer_w;
     const uint32_t dpu_offset = entry.first * static_cast<uint32_t>(dpu_lm_w);
+    const sdm::LayerRect scissor{0.0f, 0.0f, dpu_lm_w, mixer_h};
 
     for (uint8_t h = 0; h < plan.hw_count && h < YAS_SDM_MAX_LAYERS; h++) {
       const int32_t idx = plan.hw_indices[h];
@@ -321,6 +551,12 @@ void YasStrategy::ApplyPlanToStack(const YasStrategyPlanOut &plan) {
 
       hw.hw_layers.emplace_back(*src_layer);
       sdm::Layer &dst_layer = hw.hw_layers.back();
+      // Mirrors StrategyImpl::UpdateHWLayersInfo:8105-8119 & SdmPropUtils:2936-2940
+      dst_layer.flags.updating =
+          (src_layer->flags.single_buffer || src_layer->flags.front_buffer ||
+           stack->flags.geometry_changed || src_layer->flags.updating)
+              ? 1
+              : 0;
       if (flip_h || flip_v) {
         dst_layer.transform.flip_horizontal ^= flip_h;
         dst_layer.transform.flip_vertical ^= flip_v;
@@ -332,10 +568,12 @@ void YasStrategy::ApplyPlanToStack(const YasStrategyPlanOut &plan) {
       if (dpu_offset > 0 || dpu_lm_w != mixer_w) {
         CalculateDstRect(dpu_offset, dpu_lm_w, dst_layer.dst_rect, &dst_layer.dst_rect);
       }
+      CalculateCropRects(scissor, &dst_layer);
       hw.layer_exts.emplace_back();
       hw.index.push_back(static_cast<uint32_t>(idx));
       hw.roi_index.push_back(0);
     }
+    UpdateBlendType(&hw.hw_layers);
   }
 }
 
@@ -358,13 +596,33 @@ sdm::DisplayError YasStrategy::Start(sdm::DispLayerStack *disp_layer_stack, uint
     }
   }
 
-  const bool use_rust = ShouldUseRustForFrame(disp_layer_stack);
+  uint32_t fallback_reason = 0;
+  const bool use_rust = ShouldUseRustForFrame(disp_layer_stack, &fallback_reason);
   if (!use_rust) {
-    if (cycle_using_rust_ && rust_handle_ >= 0) {
-      // Switching to orig: invalidate Rust skip-validate cache for next transition back
-      yas_sdm_strategy_purge(rust_handle_);
+    if (cycle_using_rust_) {
+      // CRITICAL (Ghidra StrategyImpl::NeedsFrameBufferRefresh:10104):
+      // orig_strategy_'s CacheManager is NOT cleared by Purge()! If we transition Rust -> orig
+      // (e.g. on RegionSamplingThread CWB) with geometry_changed == 0, orig_strategy_ reads stale
+      // CacheManager state and fires cached_fbt (async=1) using YasStrategy's cached_framebuffer_
+      // which may not contain StatusBar/Taskbar/UI — causing a 1-frame UI vanish/flicker!
+      // Setting geometry_changed=1 & client_incompatible=true on the transition frame forces
+      // orig_strategy_ to full-validate, refresh FBT, and overwrite CacheManager cleanly.
+      if (rust_handle_ >= 0) {
+        yas_sdm_strategy_purge(rust_handle_);
+      }
+      if (orig_strategy_) {
+        orig_strategy_->Purge();
+      }
+      if (disp_layer_stack->stack) {
+        disp_layer_stack->stack->flags.geometry_changed = 1;
+        disp_layer_stack->stack->client_incompatible = true;
+      }
     }
     cycle_using_rust_ = false;
+    has_committed_stop_ = false;
+    cached_fb_ready_ = false;
+    last_trigger_async_commit_ = false;
+    has_prev_gpu_count_ = false;
     return orig_strategy_ ? orig_strategy_->Start(disp_layer_stack, max_attempts, constraints)
                           : sdm::kErrorNotSupported;
   }
@@ -372,6 +630,10 @@ sdm::DisplayError YasStrategy::Start(sdm::DispLayerStack *disp_layer_stack, uint
   if (!cycle_using_rust_) {
     // Switching from orig -> Rust: force full validate on transition frame
     yas_sdm_strategy_purge(rust_handle_);
+    has_committed_stop_ = false;
+    cached_fb_ready_ = false;
+    last_trigger_async_commit_ = false;
+    has_prev_gpu_count_ = false;
     if (orig_strategy_) orig_strategy_->Purge();
   }
   cycle_using_rust_ = true;
@@ -443,29 +705,105 @@ sdm::DisplayError YasStrategy::Stop() {
   }
   YasStrategyFrameIn fin;
   PackFrameInput(&fin);
+  const int32_t raw_id = display_id_.GetDisplayId();
+  const uint64_t cur_commit_seq = GetDisplayCommitSeq(raw_id);
+  const bool committed_since_last_stop =
+      has_committed_stop_ && (cur_commit_seq != last_stop_commit_seq_);
   uint8_t cached_fbt_bits = 0;
   int32_t err = yas_sdm_strategy_stop(rust_handle_, &fin, &cached_fbt_bits);
-  const bool cached_fbt = (cached_fbt_bits & 1u) != 0;
+  const bool validate_only = cur_stack_ && cur_stack_->stack && cur_stack_->stack->validate_only;
+  const bool geom_changed =
+      cur_stack_ && cur_stack_->stack && cur_stack_->stack->flags.geometry_changed;
+  const bool cached_fbt = ((cached_fbt_bits & 1u) != 0) && cached_fb_ready_ &&
+                          committed_since_last_stop && !validate_only && !geom_changed;
   const uint8_t cfbt_reason = static_cast<uint8_t>(cached_fbt_bits >> 1);
+  if (!validate_only) {
+    last_stop_commit_seq_ = cur_commit_seq;
+    has_committed_stop_ = true;
+  }
 
   if (cur_stack_ && cur_stack_->stack) {
-    if (cached_fbt) {
-      // Cached FBT hit: keep GPU_TARGET in hw_layers, flip static GPU app layers to kCompositionSDE
-      // so SurfaceFlinger skips RenderEngine GPU draw (0% GPU) and maps mask layers to 6/6.
-      const uint32_t app_cnt = std::min<uint32_t>(
-          cur_stack_->stack_info.app_layer_count,
-          static_cast<uint32_t>(cur_stack_->stack->layers.size()));
-      for (uint32_t i = 0; i < app_cnt; i++) {
-        sdm::Layer *l = cur_stack_->stack->layers[i];
-        if (l && l->composition == sdm::kCompositionGPU) {
-          l->composition = sdm::kCompositionSDE;
+    sdm::LayerStack *stack = cur_stack_->stack;
+    const uint32_t app_cnt = std::min<uint32_t>(
+        cur_stack_->stack_info.app_layer_count,
+        static_cast<uint32_t>(stack->layers.size()));
+
+    // 1. Apply cached_fbt flip and secure_camera GPU drop (StrategyImpl::Stop:1518-1540)
+    for (uint32_t i = 0; i < app_cnt; i++) {
+      sdm::Layer *l = stack->layers[i];
+      if (!l) continue;
+      if (l->input_buffer.flags.secure_camera) {
+        if (l->composition == sdm::kCompositionGPU) {
+          l->composition = sdm::kCompositionNone;
+        }
+      } else if (cached_fbt && l->composition == sdm::kCompositionGPU) {
+        l->composition = sdm::kCompositionSDE;
+      }
+    }
+
+    // 2. Sync hw_layers[h].composition from stack->layers (StrategyImpl::Stop:1547-1565)
+    for (auto &entry : cur_stack_->info) {
+      sdm::HWLayersInfo &hw = entry.second;
+      const size_t hcount = std::min(hw.hw_layers.size(), hw.index.size());
+      for (size_t h = 0; h < hcount; h++) {
+        const uint32_t sidx = hw.index[h];
+        if (sidx < stack->layers.size() && stack->layers[sidx]) {
+          hw.hw_layers[h].composition = stack->layers[sidx]->composition;
         }
       }
     }
+
+    // 3. Exact StrategyImpl::SetDrawOutcome() (Ghidra 0x1d556c..0x1d58f4)
     cur_stack_->stack_info.common_info.set_idle_time_ms = 0;
-    bool async_ok = (draw_method_ != sdm::kDrawDefault) && !cur_stack_->stack->validate_only &&
-                    (!last_plan_has_gpu_ || cached_fbt);
+    uint32_t gpu_comp_count = 0;
+    bool all_gpu_compatible = true;
+    for (uint32_t i = 0; i < app_cnt; i++) {
+      const sdm::Layer *l = stack->layers[i];
+      if (l && l->composition == sdm::kCompositionGPU) {
+        gpu_comp_count++;
+        all_gpu_compatible = all_gpu_compatible && l->flags.compatible;
+      }
+    }
+    if (!validate_only) {
+      if (gpu_comp_count > 0) {
+        cached_fb_ready_ = true;
+      } else if (!cached_fbt) {
+        cached_fb_ready_ = false;
+      }
+    }
+
+    bool async_ok = false;
+    if (draw_method_ != sdm::kDrawDefault && !stack->validate_only) {
+      bool valid_buffers = true;
+      for (const auto &entry : cur_stack_->info) {
+        for (const sdm::Layer &hl : entry.second.hw_layers) {
+          if (hl.input_buffer.planes[0].fd < 0 && !hl.flags.solid_fill) {
+            valid_buffers = false;
+            break;
+          }
+        }
+        if (!valid_buffers) break;
+      }
+
+      if (valid_buffers) {
+        if (has_prev_gpu_count_ && prev_gpu_comp_count_ != gpu_comp_count) {
+          stack->client_incompatible = true;
+        }
+        prev_gpu_comp_count_ = gpu_comp_count;
+        has_prev_gpu_count_ = true;
+
+        if (!(stack->client_incompatible && gpu_comp_count > 0)) {
+          if (draw_method_ == sdm::kDrawUnified) {
+            async_ok = (gpu_comp_count == 0);
+          } else {
+            async_ok = (gpu_comp_count == 0) ||
+                       (all_gpu_compatible && stack->flags.advance_fb_present);
+          }
+        }
+      }
+    }
     cur_stack_->stack_info.trigger_async_commit = async_ok;
+    last_trigger_async_commit_ = async_ok;
   }
 
   if ((GetRustMask() & 0x8u) != 0 && (++log_counter_ % 120u) == 0u) {
@@ -519,6 +857,11 @@ sdm::DisplayError YasStrategy::SetCompositionState(sdm::LayerComposition composi
 }
 
 sdm::DisplayError YasStrategy::Purge() {
+  has_committed_stop_ = false;
+  cached_fb_ready_ = false;
+  last_trigger_async_commit_ = false;
+  has_prev_gpu_count_ = false;
+  prev_gpu_comp_count_ = 0;
   if (rust_handle_ >= 0) yas_sdm_strategy_purge(rust_handle_);
   if (orig_strategy_) orig_strategy_->Purge();
   return sdm::kErrorNone;

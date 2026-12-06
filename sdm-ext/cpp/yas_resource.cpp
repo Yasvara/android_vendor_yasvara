@@ -138,6 +138,70 @@ inline bool IsUbwcFormat(sdm::LayerBufferFormat fmt) {
   }
 }
 
+inline bool IsHighBitDepthFormat(sdm::LayerBufferFormat fmt) {
+  switch (fmt) {
+    case sdm::kFormatRGBA16161616F:
+    case sdm::kFormatRGBA16161616FUbwc:
+    case sdm::kFormatRGBA1010102:
+    case sdm::kFormatARGB2101010:
+    case sdm::kFormatRGBX1010102:
+    case sdm::kFormatXRGB2101010:
+    case sdm::kFormatBGRA1010102:
+    case sdm::kFormatABGR2101010:
+    case sdm::kFormatBGRX1010102:
+    case sdm::kFormatXBGR2101010:
+    case sdm::kFormatRGBA1010102Ubwc:
+    case sdm::kFormatRGBX1010102Ubwc:
+    case sdm::kFormatYCbCr420TP10Ubwc:
+    case sdm::kFormatYCbCr420P010:
+    case sdm::kFormatYCbCr420P010Ubwc:
+    case sdm::kFormatYCbCr420P010Venus:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool IsBlendSpaceHdr(const sdm::PrimariesTransfer &bs) {
+  return bs.primaries == QtiColorPrimaries_BT2020 ||
+         bs.transfer == QtiTransfer_SMPTE_ST2084 ||
+         bs.transfer == QtiTransfer_HLG ||
+         bs.transfer == QtiTransfer_Linear;
+}
+
+inline bool LayerNeedsColorPipeline(const sdm::Layer &l, const sdm::PrimariesTransfer &bs) {
+  if (l.layer_brightness != 1.0f) return true;
+  if (l.flags.color_transform) return true;
+  if (l.request.flags.tone_map) return true;
+  const sdm::LayerBuffer &buf = l.input_buffer;
+  if (buf.flags.hdr) return true;
+  if (IsHighBitDepthFormat(buf.format)) return true;
+  const auto &ds = buf.dataspace;
+  if (ds.range == QtiRange_Extended) return true;
+  if (ds.colorPrimaries == QtiColorPrimaries_BT2020) return true;
+  if (ds.transfer == QtiTransfer_SMPTE_ST2084 ||
+      ds.transfer == QtiTransfer_HLG ||
+      ds.transfer == QtiTransfer_Linear) {
+    return true;
+  }
+  if (!l.flags.solid_fill) {
+    if (bs.primaries != 0 && bs.primaries != QtiColorPrimaries_Max &&
+        ds.colorPrimaries != 0 && ds.colorPrimaries != bs.primaries) {
+      return true;
+    }
+    if (bs.transfer != 0 && bs.transfer != QtiTransfer_Max &&
+        ds.transfer != 0 && ds.transfer != bs.transfer) {
+      return true;
+    }
+  }
+  if (buf.dynamicMetadata.dynamicMetaDataValid ||
+      buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
+      buf.contentLightLevel.lightLevelSEIEnabled) {
+    return true;
+  }
+  return false;
+}
+
 }  // namespace
 
 YasResourceProxy::YasResourceProxy(const std::vector<sdm::HWResourceInfo> &hw_res_info,
@@ -200,6 +264,7 @@ uint32_t YasResourceProxy::ActiveDisplayCount() const {
 bool YasResourceProxy::CanUseM2c(const DispEntry *disp) const {
   return (GetRustMask() & 0x80u) != 0 && disp != nullptr && disp->active &&
          disp->type == sdm::kBuiltIn && disp->core_count == 1 && !disp->orig_sync_needed &&
+         disp->cwb_cooldown == 0 && disp->color_cooldown == 0 &&
          !HasPendingCwbForDisplay(disp->display_id) && ActiveDisplayCount() == 1;
 }
 
@@ -301,8 +366,8 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
   if (!disp) return;
   for (auto &slot : disp->release_fences) {
     if (!slot.active) continue;
+    bool updated = false;
     for (const auto &kv : info) {
-      bool updated = false;
       for (const sdm::Layer &hl : kv.second.hw_layers) {
         if (hl.layer_id == slot.layer_id) {
           slot.fence = hl.input_buffer.release_fence;
@@ -311,6 +376,10 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
         }
       }
       if (updated) break;
+    }
+    if (!updated) {
+      // Layer not programmed on HW this frame (GPU composed or culled): do not retain stale fence
+      slot.fence.reset();
     }
   }
 }
@@ -402,6 +471,31 @@ void YasResourceProxy::FetchDefaultQos(DispEntry *e) {
   }
 }
 
+bool YasResourceProxy::StackNeedsColorPipeline(const DispEntry *disp,
+                                               const sdm::DispLayerStack *dls) const {
+  if (!disp || !dls || !dls->stack) return false;
+  const sdm::LayerStack *stack = dls->stack;
+  if (stack->flags.hdr_present || stack->tonemapper_active) return true;
+  if (IsBlendSpaceHdr(disp->blend_space) || IsBlendSpaceHdr(stack->blend_cs)) return true;
+
+  const sdm::PrimariesTransfer &bs =
+      (disp->blend_space.primaries != 0 || disp->blend_space.transfer != 0) ? disp->blend_space
+                                                                            : stack->blend_cs;
+  const size_t n = std::min<size_t>(
+      dls->stack_info.app_layer_count,
+      std::min<size_t>(stack->layers.size(), YAS_SDM_MAX_LAYERS));
+  for (size_t i = 0; i < n; i++) {
+    const sdm::Layer *l = stack->layers[i];
+    if (l && LayerNeedsColorPipeline(*l, bs)) return true;
+  }
+  const int32_t fbt_idx = dls->stack_info.gpu_target_index;
+  if (fbt_idx >= 0 && static_cast<size_t>(fbt_idx) < stack->layers.size()) {
+    const sdm::Layer *fbt = stack->layers[static_cast<size_t>(fbt_idx)];
+    if (fbt && LayerNeedsColorPipeline(*fbt, bs)) return true;
+  }
+  return false;
+}
+
 bool YasResourceProxy::CanUseRustPrepare(const DispEntry *disp,
                                          const sdm::DispLayerStack *dls) const {
   if (!CanUseRustPrecheck(disp, dls)) return false;
@@ -414,6 +508,11 @@ bool YasResourceProxy::CanUseRustPrepare(const DispEntry *disp,
   if (it == dls->info.end()) return false;
   const sdm::HWLayersInfo &hw = it->second;
   if (hw.hw_layers.empty() || hw.hw_layers.size() > YAS_SDM_MAX_HW_LAYERS) return false;
+  if (IsBlendSpaceHdr(hw.blend_cs)) return false;
+  for (const sdm::Layer &l : hw.hw_layers) {
+    if (LayerNeedsColorPipeline(l, hw.blend_cs)) return false;
+    if (l.flags.solid_fill && l.solid_fill_info.bit_depth != 0) return false;
+  }
   if (hw.left_frame_roi.size() > 1) return false;
   if (hw.right_frame_roi.size() > 1) return false;
   if (hw.right_frame_roi.size() == 1 &&
@@ -468,6 +567,7 @@ void YasResourceProxy::PackPrepareInput(const DispEntry *disp, const sdm::HWLaye
     if (l.flags.solid_fill) lf |= YAS_LFLAG_SOLID_FILL;
     if (l.flags.is_noise) lf |= YAS_LFLAG_IS_NOISE;
     if (l.flags.updating) lf |= YAS_LFLAG_UPDATING;
+    if (l.flags.color_transform) lf |= YAS_LFLAG_COLOR_TRANSFORM;
     if (l.input_buffer.flags.hdr) lf |= YAS_LFLAG_HDR;
     if (l.input_buffer.flags.video) lf |= YAS_LFLAG_YUV;
     dst.flags = lf;
@@ -543,8 +643,9 @@ void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPre
       pi.cac_color = sdm::kCacNone;
       pi.tonemap = sdm::kSrcTonemapNone;
       pi.is_solid_fill = false;
-      pi.inverse_pma_info.inverse_pma = false;
-      pi.ucsc_config.unmult_en = 0;
+      pi.dgm_csc_info = {};
+      pi.inverse_pma_info = {};
+      pi.ucsc_config = {};
       if (!pi.lut_info.empty()) pi.lut_info.clear();
       if (!pi.ucsc_write_op.empty()) pi.ucsc_write_op.clear();
       if (i < hw->hw_layers.size()) {
@@ -587,7 +688,11 @@ bool YasResourceProxy::CanUseRustPrecheck(const DispEntry *disp,
       dls->stack_info.enable_cac) {
     return false;
   }
-  if (HasPendingCwbForDisplay(disp->display_id)) {
+  if (disp->cwb_cooldown > 0 || disp->color_cooldown > 0 ||
+      HasPendingCwbForDisplay(disp->display_id)) {
+    return false;
+  }
+  if (StackNeedsColorPipeline(disp, dls)) {
     return false;
   }
   if (dls->stack_info.app_layer_count > YAS_SDM_MAX_LAYERS) return false;
@@ -955,6 +1060,7 @@ sdm::DisplayError YasResourceProxy::Start(sdm::Handle display_ctx, sdm::LayerSta
     }
     disp->was_m2c_last_start = false;
     disp->orig_started_this_frame = true;
+    disp->orig_needs_commit_sync = true;
   }
   return err;
 }
@@ -990,8 +1096,10 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
 
   DispEntry *disp = FindDisplay(display_ctx);
   if (disp) {
-    if (disp_layer_stack->stack->flags.hdr_present) {
+    if (StackNeedsColorPipeline(disp, disp_layer_stack)) {
       disp->hdr_seen = true;
+      disp->color_cooldown = 2u;
+      SetColorCooldownForDisplay(disp->display_id, 2u);
     }
     if (disp_layer_stack->stack_info.iwe_target_index >= 0) {
       disp->iwe_seen = true;
@@ -1139,6 +1247,7 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
   }
   if (disp && cwb_now) {
     disp->cwb_cooldown = 2u;
+    SetCwbCooldownForDisplay(disp->display_id, 2u);
   }
 
   const bool stack_fits = (!disp_layer_stack || !disp_layer_stack->stack ||
@@ -1149,6 +1258,7 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
     disp->needs_validate = false;
     disp->orig_started_this_frame = false;
     m2c_postcommit_calls_++;
+    NotifyDisplayCommitted(disp->display_id);
     return sdm::kErrorNone;
   }
 
@@ -1162,15 +1272,28 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
         disp->cached_retire_fence = disp_layer_stack->stack_info.common_info.retire_fence;
       }
     }
+    if (!cwb_now && disp->cwb_cooldown > 0) {
+      disp->cwb_cooldown--;
+      SetCwbCooldownForDisplay(disp->display_id, disp->cwb_cooldown);
+    }
+    const bool color_now = disp_layer_stack && StackNeedsColorPipeline(disp, disp_layer_stack);
+    if (color_now) {
+      disp->hdr_seen = true;
+      disp->color_cooldown = 2u;
+      SetColorCooldownForDisplay(disp->display_id, 2u);
+    } else if (disp->color_cooldown > 0) {
+      disp->color_cooldown--;
+      SetColorCooldownForDisplay(disp->display_id, disp->color_cooldown);
+    }
     if (err == sdm::kErrorNone) {
-      disp->orig_sync_needed = false;
-      disp->needs_validate = false;
+      if (disp->cwb_cooldown == 0 && disp->color_cooldown == 0) {
+        disp->orig_sync_needed = false;
+        disp->needs_validate = false;
+      }
+      NotifyDisplayCommitted(disp->display_id);
     }
     disp->orig_started_this_frame = false;
     disp->orig_needs_commit_sync = false;
-    if (!cwb_now && disp->cwb_cooldown > 0) {
-      disp->cwb_cooldown--;
-    }
   }
   return err;
 }
@@ -1297,6 +1420,7 @@ sdm::DisplayError YasResourceProxy::PreCommit(sdm::Handle display_ctx) {
 bool YasResourceProxy::HandleCwbTeardown(sdm::Handle display_ctx) {
   if (DispEntry *disp = FindDisplay(display_ctx)) {
     disp->cwb_cooldown = 2u;
+    SetCwbCooldownForDisplay(disp->display_id, 2u);
   }
   return orig_res_ ? orig_res_->HandleCwbTeardown(display_ctx) : false;
 }
@@ -1328,6 +1452,14 @@ uint32_t YasResourceProxy::GetMixerCount(sdm::DisplayId display_id) {
 }
 sdm::DisplayError YasResourceProxy::SetBlendSpace(sdm::Handle display_ctx,
                                                   const sdm::PrimariesTransfer &blend_space) {
+  if (DispEntry *disp = FindDisplay(display_ctx)) {
+    disp->blend_space = blend_space;
+    if (IsBlendSpaceHdr(blend_space)) {
+      disp->hdr_seen = true;
+      disp->color_cooldown = 2u;
+      SetColorCooldownForDisplay(disp->display_id, 2u);
+    }
+  }
   return orig_res_ ? orig_res_->SetBlendSpace(display_ctx, blend_space) : sdm::kErrorNone;
 }
 void YasResourceProxy::HandleTUITransition(sdm::Handle display_ctx, bool tui_active) {
