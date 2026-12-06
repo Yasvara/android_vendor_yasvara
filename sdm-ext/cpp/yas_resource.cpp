@@ -200,7 +200,7 @@ uint32_t YasResourceProxy::ActiveDisplayCount() const {
 bool YasResourceProxy::CanUseM2c(const DispEntry *disp) const {
   return (GetRustMask() & 0x80u) != 0 && disp != nullptr && disp->active &&
          disp->type == sdm::kBuiltIn && disp->core_count == 1 && !disp->orig_sync_needed &&
-         ActiveDisplayCount() == 1;
+         !HasPendingCwbForDisplay(disp->display_id) && ActiveDisplayCount() == 1;
 }
 
 void YasResourceProxy::FillQosFromYas(const YasQosData &src, sdm::HWQosData *dst) const {
@@ -587,6 +587,9 @@ bool YasResourceProxy::CanUseRustPrecheck(const DispEntry *disp,
       dls->stack_info.enable_cac) {
     return false;
   }
+  if (HasPendingCwbForDisplay(disp->display_id)) {
+    return false;
+  }
   if (dls->stack_info.app_layer_count > YAS_SDM_MAX_LAYERS) return false;
   return true;
 }
@@ -612,6 +615,7 @@ sdm::DisplayError YasResourceProxy::RegisterDisplay(sdm::DisplayId display_id,
     if (slot) {
       *slot = {};
       slot->handle = *display_ctx;
+      slot->display_id = display_id.GetDisplayId();
       slot->active = true;
       slot->orig_sync_needed = true;
       slot->needs_validate = true;
@@ -1129,6 +1133,9 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
         }
       }
     }
+  }
+  if (disp && !cwb_now && HasPendingCwbForDisplay(disp->display_id)) {
+    cwb_now = true;
   }
   if (disp && cwb_now) {
     disp->cwb_cooldown = 2u;

@@ -1,0 +1,17 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+#![cfg_attr(feature = "standalone", no_std)]
+
+pub mod composer_cache;
+pub mod fb_cache;
+pub mod layer_scan;
+pub mod layer_table;
+
+#[cfg(feature = "standalone")]
+#[panic_handler]
+fn panic(_info: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "yasvara-sdm-stack"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "yasvara_sdm_stack"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

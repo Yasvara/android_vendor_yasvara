@@ -1,0 +1,365 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Display Core Libraries (Wave 1) — `#![no_std]` zero-alloc Rust core +
+// ABI-locked open-source C++ layers replacing 9 proprietary display/composer leaf DSOs:
+//   libdisplaydebug, libsdmutils, libdrmutils, libhistogram,
+//   libqservice, libqdutils, libqdMetaData, libgpu_tonemapper, libdisplayconfig.qti.
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/sm8750",
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_display_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_display",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_display_rs_test",
+    crate_name: "yasvara_display",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+// 1. libdisplaydebug.so — lock-free Rust HWC timer + zero-alloc fast-path + lazy MiSight
+cc_library_shared {
+    name: "libdisplaydebug_yasvara",
+    stem: "libdisplaydebug",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_debug_headers",
+    ],
+    static_libs: [
+        "libyasvara_display_rs",
+    ],
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdl",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fno-operator-names",
+        "-DLOG_TAG=\"SDM\"",
+    ],
+    srcs: [
+        "cpp/libdisplaydebug/debug_handler.cpp",
+        "cpp/libdisplaydebug/hwc_function_timer.cpp",
+    ],
+}
+
+// 2. libsdmutils.so — Rust rect/format/prop/SoC + ABI-locked sdm::OneShotTimer
+cc_library_shared {
+    name: "libsdmutils_yasvara",
+    stem: "libsdmutils",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+        "qti_kernel_headers",
+    ],
+    local_include_dirs: ["cpp/libsdmutils"],
+    static_libs: [
+        "libyasvara_display_rs",
+    ],
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdl",
+        "libdisplaydebug_yasvara",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-Wno-missing-field-initializers",
+        "-Wno-sign-compare",
+        "-fno-operator-names",
+        "-DLOG_TAG=\"SDM\"",
+    ],
+    srcs: [
+        "cpp/libsdmutils/rect.cpp",
+        "cpp/libsdmutils/formats.cpp",
+        "cpp/libsdmutils/utils.cpp",
+        "cpp/libsdmutils/debug.cpp",
+        "cpp/libsdmutils/fence.cpp",
+        "cpp/libsdmutils/sys.cpp",
+        "cpp/libsdmutils/cpu_instructions.cpp",
+        "cpp/libsdmutils/one_shot_timer.cpp",
+    ],
+}
+
+// 3. libdrmutils.so — Rust drm_mode_fb_cmd2 packer + DRMMaster/ResMgr/LibLoader
+cc_library_shared {
+    name: "libdrmutils_yasvara",
+    stem: "libdrmutils",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+        "qti_kernel_headers",
+    ],
+    static_libs: [
+        "libyasvara_display_rs",
+    ],
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdrm",
+        "libdl",
+        "libdisplaydebug_yasvara",
+        "libsdmutils_yasvara",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fno-operator-names",
+        "-DLOG_TAG=\"DRMUTILS\"",
+    ],
+    srcs: [
+        "cpp/libdrmutils/drm_master.cpp",
+        "cpp/libdrmutils/drm_res_mgr.cpp",
+        "cpp/libdrmutils/drm_lib_loader.cpp",
+    ],
+}
+
+// 4. libhistogram.so — Rust saturating 256-bin accumulator (zero logcat/cout spam)
+cc_library_shared {
+    name: "libhistogram_yasvara",
+    stem: "libhistogram",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+        "qti_kernel_headers",
+    ],
+    static_libs: [
+        "libyasvara_display_rs",
+    ],
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    shared_libs: [
+        "libdrm",
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libbase",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fno-operator-names",
+        "-Wthread-safety",
+        "-DLOG_TAG=\"SDM-histogram\"",
+    ],
+    srcs: [
+        "cpp/libhistogram/histogram_collector.cpp",
+        "cpp/libhistogram/ringbuffer.cpp",
+    ],
+}
+
+// 5. libqservice.so — Clean OSS Full-LTO build
+cc_library_shared {
+    name: "libqservice_yasvara",
+    stem: "libqservice",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+    ],
+    local_include_dirs: ["cpp/libqservice"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libbinder",
+    ],
+    cflags: [
+        "-O3",
+        "-Wno-sign-conversion",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"qdqservice\"",
+    ],
+    srcs: [
+        "cpp/libqservice/QService.cpp",
+        "cpp/libqservice/IQService.cpp",
+        "cpp/libqservice/IQClient.cpp",
+        "cpp/libqservice/IQHDMIClient.cpp",
+    ],
+}
+
+// 6. libqdutils.so — Clean OSS Full-LTO build
+cc_library_shared {
+    name: "libqdutils_yasvara",
+    stem: "libqdutils",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+        "libhardware_headers",
+        "libutils_headers",
+    ],
+    local_include_dirs: ["cpp/libqdutils"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libbinder",
+        "libqservice_yasvara",
+        "libgralloctypes",
+        "android.hardware.graphics.common@1.2",
+        "android.hardware.graphics.mapper@4.0",
+        "libhidlbase",
+    ],
+    cflags: [
+        "-O3",
+        "-Wno-sign-conversion",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"qdutils\"",
+    ],
+    srcs: [
+        "cpp/libqdutils/qd_utils.cpp",
+        "cpp/libqdutils/display_config.cpp",
+    ],
+}
+
+// 7. libqdMetaData.so — Clean OSS Full-LTO build
+cc_library_shared {
+    name: "libqdMetaData_yasvara",
+    stem: "libqdMetaData",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "libhardware_headers",
+        "display_intf_headers",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libhidlbase",
+        "libgralloc.qti",
+        "libgralloctypes",
+    ],
+    cflags: [
+        "-O3",
+        "-Wno-sign-conversion",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"qdmetadata\"",
+        "-D__QTI_DISPLAY_GRALLOC__",
+    ],
+    srcs: [
+        "cpp/libqdmetadata/qdMetaData.cpp",
+        "cpp/libqdmetadata/qd_utils.cpp",
+    ],
+}
+
+// 8. libgpu_tonemapper.so — Clean OSS Full-LTO build
+cc_library_shared {
+    name: "libgpu_tonemapper_yasvara",
+    stem: "libgpu_tonemapper",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "display_headers",
+        "qti_kernel_headers",
+    ],
+    local_include_dirs: ["cpp/gpu_tonemapper"],
+    shared_libs: [
+        "libcutils",
+        "libEGL",
+        "libGLESv2",
+        "libGLESv3",
+        "libgrallocutils",
+        "libhidlbase",
+        "libui",
+        "libutils",
+        "liblog",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wno-missing-field-initializers",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"GPU_TONEMAPPER\"",
+        "-DTARGET_ION_ABI_VERSION=2",
+    ],
+    srcs: [
+        "cpp/gpu_tonemapper/TonemapFactory.cpp",
+        "cpp/gpu_tonemapper/glengine.cpp",
+        "cpp/gpu_tonemapper/EGLImageBuffer.cpp",
+        "cpp/gpu_tonemapper/EGLImageWrapper.cpp",
+        "cpp/gpu_tonemapper/Tonemapper.cpp",
+    ],
+}
+
+// 9. libdisplayconfig.qti.so — Clean OSS Full-LTO build
+cc_library_shared {
+    name: "libdisplayconfig_qti_yasvara",
+    stem: "libdisplayconfig.qti",
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: [
+        "libhardware_headers",
+        "display_intf_headers",
+    ],
+    local_include_dirs: ["cpp/libdisplayconfig"],
+    shared_libs: [
+        "liblog",
+        "libhidlbase",
+        "libutils",
+        "vendor.display.config@2.0",
+    ],
+    cflags: [
+        "-O3",
+        "-Wno-sign-conversion",
+        "-Wno-unused-parameter",
+        "-DLOG_TAG=\"libdisplayconfigqti\"",
+    ],
+    srcs: [
+        "cpp/libdisplayconfig/client_interface.cpp",
+        "cpp/libdisplayconfig/client_impl.cpp",
+        "cpp/libdisplayconfig/device_impl.cpp",
+        "cpp/libdisplayconfig/device_interface.cpp",
+    ],
+}

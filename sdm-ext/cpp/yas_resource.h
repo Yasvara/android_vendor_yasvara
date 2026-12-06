@@ -101,6 +101,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
 
   struct DispEntry {
     sdm::Handle handle = nullptr;
+    int32_t display_id = -1;
     sdm::SDMDisplayType type = sdm::kBuiltIn;
     uint32_t core_id = 0;
     uint8_t core_count = 0;

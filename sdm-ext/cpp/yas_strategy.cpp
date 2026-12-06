@@ -133,6 +133,10 @@ bool YasStrategy::ShouldUseRustForFrame(const sdm::DispLayerStack *dls) const {
         dls->stack_info.enable_cac) {
       return false;
     }
+    sdm::DisplayId did = display_id_;
+    if (HasPendingCwbForDisplay(did.GetDisplayId())) {
+      return false;
+    }
     if (dls->stack_info.app_layer_count > YAS_SDM_MAX_LAYERS) return false;
   }
   return true;

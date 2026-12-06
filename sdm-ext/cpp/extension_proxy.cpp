@@ -5,6 +5,7 @@
 #include "yas_resource.h"
 #include "yas_strategy.h"
 
+#include <atomic>
 #include <log/log.h>
 #include <private/extension_interface.h>
 
@@ -141,10 +142,15 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
                                          const std::vector<sdm::HWResourceInfo> &hw_resource_info,
                                          sdm::CwbManagerInterface **interface) override {
     if (!orig_ext_) return sdm::kErrorNotSupported;
-    return orig_ext_->CreateCwbManagerExtn(callback, hw_resource_info, interface);
+    sdm::DisplayError err = orig_ext_->CreateCwbManagerExtn(callback, hw_resource_info, interface);
+    if (err == sdm::kErrorNone && interface && *interface) {
+      SetActiveCwbManager(*interface);
+    }
+    return err;
   }
 
   sdm::DisplayError DestroyCwbManagerExtn(sdm::CwbManagerInterface *interface) override {
+    SetActiveCwbManager(nullptr);
     if (!orig_ext_) return sdm::kErrorNone;
     return orig_ext_->DestroyCwbManagerExtn(interface);
   }
@@ -152,6 +158,20 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
  private:
   sdm::ExtensionInterface *orig_ext_ = nullptr;
 };
+
+namespace {
+std::atomic<sdm::CwbManagerInterface *> g_cwb_mgr{nullptr};
+}  // namespace
+
+void SetActiveCwbManager(sdm::CwbManagerInterface *mgr) {
+  g_cwb_mgr.store(mgr, std::memory_order_release);
+}
+
+bool HasPendingCwbForDisplay(int32_t display_id) {
+  if (display_id < 0) return false;
+  auto *mgr = g_cwb_mgr.load(std::memory_order_acquire);
+  return mgr != nullptr && mgr->HasPendingCwbRequest(static_cast<uint32_t>(display_id));
+}
 
 }  // namespace yasvara_sdm
 

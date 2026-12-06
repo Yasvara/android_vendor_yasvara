@@ -45,6 +45,12 @@ rust_test_host {
     test_suites: ["general-tests"],
 }
 
+cc_library_headers {
+    name: "libsdedrm_yasvara_headers",
+    vendor: true,
+    export_include_dirs: ["cpp"],
+}
+
 cc_library_shared {
     name: "libsdedrm_yasvara",
     stem: "libsdedrm",
