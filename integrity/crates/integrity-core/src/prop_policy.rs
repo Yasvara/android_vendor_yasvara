@@ -279,7 +279,10 @@ pub fn staging_for_identity_cstr(name: &[u8]) -> Option<&'static [u8]> {
     if ends_with_strict(name, b".build.version.incremental") {
         return Some(b"persist.sys.yasvara.pif.incremental\0");
     }
-    if ends_with_strict(name, b".build.version.release") {
+    if ends_with_strict(name, b".build.version.release")
+        || ends_with_strict(name, b".build.version.release_or_codename")
+        || ends_with_strict(name, b".build.version.release_or_preview_display")
+    {
         return Some(b"persist.sys.yasvara.pif.release\0");
     }
     if ends_with_strict(name, b".build.description") {
@@ -359,6 +362,62 @@ pub fn normalize_build_flavor(raw: &[u8], out: &mut [u8]) -> Option<usize> {
     }
     out[needed] = 0;
     Some(needed)
+}
+
+/// Parses `brand/product/device:RELEASE/ID/INCREMENTAL:type/tags` into `(release, id, incremental)`.
+pub fn parse_fingerprint_segments(fp: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
+    let mut colon = 0usize;
+    while colon < fp.len() && fp[colon] != b':' {
+        colon += 1;
+    }
+    if colon + 1 >= fp.len() {
+        return None;
+    }
+    let rest = &fp[colon + 1..];
+    let mut s1 = 0usize;
+    while s1 < rest.len() && rest[s1] != b'/' {
+        s1 += 1;
+    }
+    if s1 == 0 || s1 + 1 >= rest.len() {
+        return None;
+    }
+    let release = &rest[..s1];
+    let after1 = &rest[s1 + 1..];
+    let mut s2 = 0usize;
+    while s2 < after1.len() && after1[s2] != b'/' {
+        s2 += 1;
+    }
+    if s2 == 0 || s2 + 1 >= after1.len() {
+        return None;
+    }
+    let build_id = &after1[..s2];
+    let after2 = &after1[s2 + 1..];
+    let mut c2 = 0usize;
+    while c2 < after2.len() && after2[c2] != b':' {
+        c2 += 1;
+    }
+    if c2 == 0 || c2 >= after2.len() {
+        return None;
+    }
+    let incremental = &after2[..c2];
+    Some((release, build_id, incremental))
+}
+
+/// Maps a major Android release string (`"13"`..`"17"`) to `(sdk_int, sdk_cstr, sdk_full_cstr)`.
+pub fn sdk_for_release(rel: &[u8]) -> Option<(u8, &'static [u8], &'static [u8])> {
+    // Strip minor suffix if present (e.g. "16.1" -> "16").
+    let mut end = 0usize;
+    while end < rel.len() && rel[end] != b'.' {
+        end += 1;
+    }
+    match &rel[..end] {
+        b"17" => Some((37, b"37\0", b"37.0\0")),
+        b"16" => Some((36, b"36\0", b"36.0\0")),
+        b"15" => Some((35, b"35\0", b"35.0\0")),
+        b"14" => Some((34, b"34\0", b"34.0\0")),
+        b"13" => Some((33, b"33\0", b"33.0\0")),
+        _ => None,
+    }
 }
 
 /// Assembles `brand/product/device:release/id/incremental:type/tags` into `out` (NUL-terminated).

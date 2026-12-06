@@ -35,8 +35,9 @@ use yasvara_integrity_core::prop_policy::{
     cmdline_is_collector, cmdline_is_placeholder, cmdline_is_rkp_mfg_exempt, cmdline_is_zygote,
     csv_contains_token, find_boot_story, find_collector_story_cstr, is_boot_digest_prop,
     is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
-    may_intercept, normalize_build_flavor, staging_for_identity_cstr, PropVerdict, ROLE_APP,
-    ROLE_COLLECTOR, ROLE_NONE, ROLE_RKP_MFG_EXEMPT,
+    may_intercept, normalize_build_flavor, parse_fingerprint_segments, sdk_for_release,
+    staging_for_identity_cstr, PropVerdict, ROLE_APP, ROLE_COLLECTOR, ROLE_NONE,
+    ROLE_RKP_MFG_EXEMPT,
 };
 
 // Thin platform primitives provided by `bionic/libc/bionic/system_property_api.cpp` &
@@ -55,6 +56,11 @@ const K_STEALTH_PROP: &[u8] = b"persist.sys.yasvara.stealth\0";
 const K_PIF_ENABLED_PROP: &[u8] = b"persist.sys.yasvara.pif.enabled\0";
 const K_LEGACY_PIF_PROP: &[u8] = b"persist.sys.yasvara.pif\0";
 const K_TRICKY_PROP: &[u8] = b"persist.sys.yasvara.trickystore\0";
+const K_PATCH_OVERRIDE_PROP: &[u8] = b"persist.sys.yasvara.trickystore.patch_override\0";
+const K_PIF_RELEASE_PROP: &[u8] = b"persist.sys.yasvara.pif.release\0";
+const K_RO_FINGERPRINT_PROP: &[u8] = b"ro.build.fingerprint\0";
+const K_RO_SECURITY_PATCH_PROP: &[u8] = b"ro.build.version.security_patch\0";
+const K_RO_SDK_PROP: &[u8] = b"ro.build.version.sdk\0";
 const K_RKP_MFG_PROP: &[u8] = b"persist.sys.yasvara.rkp_manufacturer\0";
 const K_RKP_EXEMPT_SLOTS: [&[u8]; 8] = [
     b"persist.sys.yasvara.rkp_exempt.0\0",
@@ -463,6 +469,43 @@ unsafe fn assemble_pif_fingerprint_into(out: &mut [u8; PROP_OVERRIDE_MAX]) -> Op
     assemble_fingerprint(parts, out)
 }
 
+#[inline]
+fn parse_two_digit_u8(val: &[u8]) -> Option<u8> {
+    if val.len() != 2 || !val[0].is_ascii_digit() || !val[1].is_ascii_digit() {
+        return None;
+    }
+    Some((val[0] - b'0') * 10 + (val[1] - b'0'))
+}
+
+#[inline]
+fn is_grf_sdk_value(val: &[u8]) -> bool {
+    parse_two_digit_u8(val).is_some_and(|sdk| sdk >= 35)
+}
+
+/// Returns a downgraded SDK C-string (`"36\0"` / `"36.0\0"`) when the collector's active
+/// release (from PIF or stock fingerprint) is strictly below the host platform SDK.
+unsafe fn downgraded_sdk_cstr(target_rel: &[u8], full: bool) -> Option<&'static [u8]> {
+    let (target_sdk, sdk_cstr, sdk_full_cstr) = sdk_for_release(target_rel)?;
+    // SAFETY: NUL-terminated static property name.
+    let raw_ptr = unsafe { yasvara_prop_raw_get_ro(K_RO_SDK_PROP.as_ptr() as *const c_char) };
+    let host_sdk = unsafe { cstr_bytes(raw_ptr) }.and_then(parse_two_digit_u8)?;
+    if target_sdk < host_sdk {
+        Some(if full { sdk_full_cstr } else { sdk_cstr })
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_sdk_prop(name: &[u8]) -> bool {
+    name.len() > 18 && &name[name.len() - 18..] == b".build.version.sdk"
+}
+
+#[inline]
+fn is_sdk_full_prop(name: &[u8]) -> bool {
+    name.len() > 23 && &name[name.len() - 23..] == b".build.version.sdk_full"
+}
+
 unsafe fn story_override(
     role: i32,
     name: &[u8],
@@ -484,9 +527,17 @@ unsafe fn story_override(
     }
 
     if (role & ROLE_COLLECTOR) != 0 {
+        if let Some(cstr) = find_collector_story_cstr(name) {
+            return cstr.as_ptr() as *const c_char;
+        }
         if pif_profile_enabled() {
-            if let Some(cstr) = find_collector_story_cstr(name) {
-                return cstr.as_ptr() as *const c_char;
+            if is_sdk_prop(name) || is_sdk_full_prop(name) {
+                let mut rel_buf = [0u8; PROP_VALUE_MAX];
+                if let Some(rel) = raw_get_prop(K_PIF_RELEASE_PROP, &mut rel_buf) {
+                    if let Some(cstr) = unsafe { downgraded_sdk_cstr(rel, is_sdk_full_prop(name)) } {
+                        return cstr.as_ptr() as *const c_char;
+                    }
+                }
             }
             if name.len() > 18 && &name[name.len() - 18..] == b".build.fingerprint" {
                 let mut raw = [0u8; PROP_VALUE_MAX];
@@ -506,8 +557,73 @@ unsafe fn story_override(
             if let Some(staging_cstr) = staging_for_identity_cstr(name) {
                 let mut raw = [0u8; PROP_VALUE_MAX];
                 if let Some(val) = raw_get_prop(staging_cstr, &mut raw) {
+                    // Android 15+ GRF devices store 6-digit YYYYMM (e.g. 202404) in
+                    // ro.board/vendor/odm.first_api_level; never overwrite with a 2-digit SDK >= 35.
+                    if name.len() > 16
+                        && &name[name.len() - 16..] == b".first_api_level"
+                        && name != b"ro.product.first_api_level"
+                        && is_grf_sdk_value(val)
+                    {
+                        return ptr::null();
+                    }
                     // SAFETY: Caller upholds `buffer`/`size` contract.
                     return unsafe { emit_dynamic(val, buffer, size, intern) };
+                }
+            }
+        } else {
+            // Stock-fingerprint collector alignment (PIF off): keep native Bionic props
+            // byte-for-byte consistent with Java Build.* and KeyMint attestation cert.
+            if name.len() > 15 && &name[name.len() - 15..] == b".security_patch" {
+                let mut raw = [0u8; PROP_VALUE_MAX];
+                if let Some(po) = raw_get_prop(K_PATCH_OVERRIDE_PROP, &mut raw) {
+                    return unsafe { emit_dynamic(po, buffer, size, intern) };
+                }
+                if name != b"ro.build.version.security_patch" {
+                    let sp_ptr = unsafe {
+                        yasvara_prop_raw_get_ro(K_RO_SECURITY_PATCH_PROP.as_ptr() as *const c_char)
+                    };
+                    if let Some(sp) = unsafe { cstr_bytes(sp_ptr) } {
+                        if !sp.is_empty() {
+                            return unsafe { emit_dynamic(sp, buffer, size, intern) };
+                        }
+                    }
+                }
+            }
+            let fp_ptr = unsafe {
+                yasvara_prop_raw_get_ro(K_RO_FINGERPRINT_PROP.as_ptr() as *const c_char)
+            };
+            if let Some(fp) = unsafe { cstr_bytes(fp_ptr) } {
+                if name.len() > 18
+                    && &name[name.len() - 18..] == b".build.fingerprint"
+                    && name != b"ro.build.fingerprint"
+                {
+                    return unsafe { emit_dynamic(fp, buffer, size, intern) };
+                }
+                if let Some((rel, build_id, inc)) = parse_fingerprint_segments(fp) {
+                    if is_sdk_prop(name) || is_sdk_full_prop(name) {
+                        if let Some(cstr) =
+                            unsafe { downgraded_sdk_cstr(rel, is_sdk_full_prop(name)) }
+                        {
+                            return cstr.as_ptr() as *const c_char;
+                        }
+                    }
+                    if (name.len() > 9 && &name[name.len() - 9..] == b".build.id")
+                        || name == b"ro.build.display.id"
+                    {
+                        return unsafe { emit_dynamic(build_id, buffer, size, intern) };
+                    }
+                    if name.len() > 26 && &name[name.len() - 26..] == b".build.version.incremental" {
+                        return unsafe { emit_dynamic(inc, buffer, size, intern) };
+                    }
+                    if (name.len() > 22 && &name[name.len() - 22..] == b".build.version.release")
+                        || (name.len() > 34
+                            && &name[name.len() - 34..] == b".build.version.release_or_codename")
+                        || (name.len() > 41
+                            && &name[name.len() - 41..]
+                                == b".build.version.release_or_preview_display")
+                    {
+                        return unsafe { emit_dynamic(rel, buffer, size, intern) };
+                    }
                 }
             }
         }
