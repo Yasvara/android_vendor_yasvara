@@ -23,6 +23,9 @@ typedef struct PantauLifeActions {
     uint64_t active_consumers;
     int32_t  focused_task_id;
     uint32_t focused_uid;
+    uint32_t tap_sf_mask;
+    uint32_t tap_uid_mode;
+    uint32_t tap_ttl_sec;
 } PantauLifeActions;
 
 typedef struct PantauHudWidgetPlan {
@@ -42,6 +45,7 @@ int32_t             pantau_engine_snapshot_fd(const PantauEngine* eng);
 PantauLifeActions   pantau_engine_configure(PantauEngine* eng, const uint8_t* profile, size_t len);
 PantauLifeActions   pantau_engine_session(PantauEngine* eng, int32_t task_id, int32_t uid, bool is_game);
 PantauLifeActions   pantau_engine_set_consumers(PantauEngine* eng, uint64_t consumers);
+PantauLifeActions   pantau_engine_set_chrome_consumers(PantauEngine* eng, uint64_t consumers);
 void                pantau_engine_on_fps(PantauEngine* eng, uint16_t fps_x100);
 PantauLifeActions   pantau_engine_on_event(PantauEngine* eng, uint32_t kind, int64_t a, int64_t b);
 PantauLifeActions   pantau_engine_tick(PantauEngine* eng);
@@ -64,6 +68,12 @@ bool                pantau_engine_push_net_meta(PantauEngine* eng, uint8_t link_
                                                 uint16_t wifi_link_mbps, int16_t wifi_rssi_dbm,
                                                 uint8_t cell_gen, uint8_t cell_level,
                                                 int16_t cell_rsrp_dbm);
+PantauLifeActions   pantau_engine_actions(const PantauEngine* eng);
+void                pantau_engine_ingest_sf_taps(PantauEngine* eng,
+                                                 const uint8_t* frames, size_t frame_bytes,
+                                                 const uint8_t* blurs, size_t blur_bytes,
+                                                 const uint8_t* deltas, size_t delta_bytes,
+                                                 uint32_t drops);
 
 #ifdef __cplusplus
 }

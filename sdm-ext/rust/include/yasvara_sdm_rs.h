@@ -1,0 +1,373 @@
+#pragma once
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define YAS_SDM_MAX_LAYERS 32
+#define YAS_SDM_MAX_ROIS   4
+
+// Per-layer flags
+#define YAS_LFLAG_SKIP                 (1u << 0)
+#define YAS_LFLAG_UPDATING             (1u << 1)
+#define YAS_LFLAG_SOLID_FILL           (1u << 2)
+#define YAS_LFLAG_CURSOR               (1u << 3)
+#define YAS_LFLAG_SINGLE_BUFFER        (1u << 4)
+#define YAS_LFLAG_COLOR_TRANSFORM      (1u << 5)
+#define YAS_LFLAG_IS_GAME              (1u << 6)
+#define YAS_LFLAG_SDE_PREFERRED        (1u << 7)
+#define YAS_LFLAG_IS_DEMURA            (1u << 8)
+#define YAS_LFLAG_IS_ABC               (1u << 9)
+#define YAS_LFLAG_COMPATIBLE           (1u << 10)
+#define YAS_LFLAG_IS_NOISE             (1u << 11)
+#define YAS_LFLAG_IS_CWB               (1u << 12)
+#define YAS_LFLAG_FRONT_BUFFER         (1u << 13)
+#define YAS_LFLAG_SECURE               (1u << 14)
+#define YAS_LFLAG_HDR                  (1u << 15)
+#define YAS_LFLAG_YUV                  (1u << 16)
+#define YAS_LFLAG_MASK_LAYER           (1u << 17)
+#define YAS_LFLAG_RC_HANDLED           (1u << 18)
+#define YAS_LFLAG_UNSUPPORTED_PRECHECK (1u << 19)
+#define YAS_LFLAG_FOD_PRESSED          (1u << 20)
+#define YAS_LFLAG_HAS_ALPHA_CHANNEL    (1u << 21)
+
+// Stack flags
+#define YAS_SFLAG_GEOMETRY_CHANGED     (1u << 0)
+#define YAS_SFLAG_NEEDS_VALIDATE       (1u << 1)
+#define YAS_SFLAG_HDR_PRESENT          (1u << 2)
+#define YAS_SFLAG_CWB_PRESENT          (1u << 3)
+#define YAS_SFLAG_STITCH_PRESENT       (1u << 4)
+#define YAS_SFLAG_DEMURA_PRESENT       (1u << 5)
+#define YAS_SFLAG_SECURE_PRESENT       (1u << 6)
+#define YAS_SFLAG_VALIDATE_ONLY        (1u << 7)
+#define YAS_SFLAG_CLIENT_INCOMPATIBLE  (1u << 8)
+#define YAS_SFLAG_FBT_VALID            (1u << 9)
+#define YAS_SFLAG_ATTRIBUTES_CHANGED   (1u << 10)
+
+typedef struct YasRect {
+  float left;
+  float top;
+  float right;
+  float bottom;
+} YasRect;
+
+typedef struct YasPuConfig {
+  uint32_t mixer_w;
+  uint32_t mixer_h;
+  uint32_t panel_w;
+  uint32_t panel_h;
+  uint32_t fb_w;
+  uint32_t fb_h;
+  uint32_t split_left;
+  uint32_t min_roi_w;
+  uint32_t min_roi_h;
+  uint32_t left_align;
+  uint32_t width_align;
+  uint32_t top_align;
+  uint32_t height_align;
+  uint32_t max_roi_count;
+  uint8_t is_src_split;
+  uint8_t is_device_split;
+  uint8_t is_video_mode;
+  uint8_t partial_update_supported;
+  uint8_t needs_roi_merge;
+  uint8_t flip_h;
+  uint8_t flip_v;
+  uint8_t _pad;
+} YasPuConfig;
+
+typedef struct YasPuLayerIn {
+  YasRect dst_rect;
+  YasRect dirty_union;
+  uint32_t flags;
+  uint8_t has_dirty_rect;
+  uint8_t updating;
+  uint8_t skip;
+  uint8_t is_cursor;
+} YasPuLayerIn;
+
+typedef struct YasPuFrameIn {
+  uint8_t enable;
+  uint8_t geometry_changed;
+  uint8_t hdr_present;
+  uint8_t cwb_present;
+  uint8_t needs_full_roi;
+  uint8_t _pad[3];
+  uint32_t app_layer_count;
+  YasPuLayerIn layers[YAS_SDM_MAX_LAYERS];
+} YasPuFrameIn;
+
+typedef struct YasPuOut {
+  int32_t error;
+  uint8_t roi_split;
+  uint8_t left_count;
+  uint8_t right_count;
+  uint8_t is_full_frame;
+  YasRect left_rois[YAS_SDM_MAX_ROIS];
+  YasRect right_rois[YAS_SDM_MAX_ROIS];
+} YasPuOut;
+
+typedef struct YasStrategyConfig {
+  int32_t display_id;
+  int32_t display_type;
+  uint32_t mixer_w;
+  uint32_t mixer_h;
+  uint32_t fb_w;
+  uint32_t fb_h;
+  uint32_t max_blending_stages;
+  uint8_t is_video_mode;
+  uint8_t is_primary;
+  uint8_t idle_fallback_policy;
+  uint8_t idle_min_layers;
+  uint8_t panel_flip_h;
+  uint8_t panel_flip_v;
+  uint8_t _pad[2];
+} YasStrategyConfig;
+
+typedef struct YasLayerIn {
+  uint64_t layer_id;
+  YasRect src_rect;
+  YasRect dst_rect;
+  uint32_t flags;
+  int32_t blending;
+  uint16_t plane_alpha;
+  uint16_t transform_bits;
+  uint32_t solid_fill_color;
+  uint32_t geometry_changes;
+  uint32_t update_mask;
+  int32_t initial_comp;
+  uint32_t frame_rate;
+} YasLayerIn;
+
+typedef struct YasStrategyFrameIn {
+  uint32_t app_layer_count;
+  int32_t gpu_target_index;
+  uint32_t max_layers;
+  uint32_t stack_flags;
+  uint64_t fbt_sig;
+  uint8_t safe_mode;
+  uint8_t idle_timeout;
+  uint8_t gpu_fallback_mode;
+  uint8_t tonemapping_query_mandatory;
+  uint8_t contention_count;
+  uint8_t contention_len;
+  uint8_t _pad[2];
+  uint8_t contention_list[YAS_SDM_MAX_LAYERS];
+  YasLayerIn layers[YAS_SDM_MAX_LAYERS];
+} YasStrategyFrameIn;
+
+typedef struct YasStrategyPlanOut {
+  int32_t error;
+  uint8_t strategy_kind;
+  uint8_t has_gpu_layers;
+  uint8_t hw_count;
+  uint8_t fbt_hw_pos;
+  YasRect fb_crop_rect;
+  int32_t layer_comp[YAS_SDM_MAX_LAYERS];
+  int32_t hw_indices[YAS_SDM_MAX_LAYERS];
+} YasStrategyPlanOut;
+
+typedef struct YasStrategyStats {
+  uint64_t frames_total;
+  uint64_t skip_validate_hits;
+  uint64_t sde_only_frames;
+  uint64_t mixed_frames;
+  uint64_t safe_mode_frames;
+  uint64_t gpu_only_frames;
+  uint64_t idle_suppressed;
+  uint64_t occluded_layers_culled;
+  uint64_t retry_attempts;
+  uint64_t cached_fbt_hits;
+} YasStrategyStats;
+
+int32_t yas_sdm_pu_create(const YasPuConfig *cfg);
+void yas_sdm_pu_destroy(int32_t handle);
+void yas_sdm_pu_reconfigure(int32_t handle, const YasPuConfig *cfg);
+void yas_sdm_pu_start(int32_t handle, uint8_t enable);
+int32_t yas_sdm_pu_generate_roi(int32_t handle, const YasPuFrameIn *input, YasPuOut *out);
+
+int32_t yas_sdm_strategy_create(const YasStrategyConfig *cfg);
+void yas_sdm_strategy_destroy(int32_t handle);
+void yas_sdm_strategy_reconfigure(int32_t handle, const YasStrategyConfig *cfg);
+int32_t yas_sdm_strategy_start(int32_t handle, const YasStrategyFrameIn *frame, uint32_t *max_attempts);
+int32_t yas_sdm_strategy_next(int32_t handle, const YasStrategyFrameIn *frame, YasStrategyPlanOut *out);
+int32_t yas_sdm_strategy_stop(int32_t handle, const YasStrategyFrameIn *frame, uint8_t *cached_fbt_out);
+void yas_sdm_strategy_purge(int32_t handle);
+void yas_sdm_strategy_reset(int32_t handle, uint32_t *max_attempts);
+int32_t yas_sdm_strategy_set_comp_state(int32_t handle, int32_t comp_type, uint8_t enable);
+void yas_sdm_strategy_set_idle_timeout(int32_t handle, uint32_t active_ms, uint32_t inactive_ms);
+void yas_sdm_strategy_get_stats(int32_t handle, YasStrategyStats *out);
+
+// Precheck C ABI (stateless single-call-per-frame)
+typedef struct YasFmtMask {
+  uint64_t banks[4];
+} YasFmtMask;
+
+typedef struct YasHwCoreCaps {
+  uint32_t core_id;
+  uint32_t num_vig_pipe;
+  uint32_t num_dma_pipe;
+  uint32_t num_rgb_pipe;
+  uint32_t num_blending_stages;
+  uint32_t max_scale_up;
+  uint32_t max_scale_down;
+  uint32_t max_pipe_width;
+  uint32_t max_pipe_width_dma;
+  uint32_t max_scaler_pipe_width;
+  uint32_t max_mixer_width;
+  float inrot_max_downscale;
+  uint8_t is_src_split;
+  uint8_t has_qseed3;
+  uint8_t has_decimation;
+  uint8_t has_inline_rot;
+  uint8_t has_rotator;
+  uint8_t has_multirect;
+  uint8_t has_hdr;
+  uint8_t _pad;
+  YasFmtMask vig_fmts;
+  YasFmtMask dma_fmts;
+  YasFmtMask rgb_fmts;
+  YasFmtMask inrot_fmts;
+  YasFmtMask rot_fmts;
+} YasHwCoreCaps;
+
+typedef struct YasDispCaps {
+  uint32_t mixer_w;
+  uint32_t mixer_h;
+  uint32_t fb_w;
+  uint32_t fb_h;
+  uint32_t max_mixer_stages;
+  uint8_t is_video_mode;
+  uint8_t is_primary;
+  uint8_t _pad[2];
+} YasDispCaps;
+
+typedef struct YasPrecheckLayerIn {
+  YasRect src_rect;
+  YasRect dst_rect;
+  uint32_t format;
+  uint32_t flags;
+  uint32_t solid_fill_color;
+  uint32_t buf_w;
+  uint32_t buf_h;
+  uint16_t transform_bits;
+  uint16_t plane_alpha;
+} YasPrecheckLayerIn;
+
+typedef struct YasPrecheckIn {
+  uint32_t app_layer_count;
+  uint32_t _pad;
+  YasPrecheckLayerIn layers[YAS_SDM_MAX_LAYERS];
+} YasPrecheckIn;
+
+typedef struct YasPrecheckOut {
+  uint32_t unsupported_mask;
+  uint8_t contention_count;
+  uint8_t contention_len;
+  uint8_t _pad[2];
+  uint8_t contention_list[YAS_SDM_MAX_LAYERS];
+} YasPrecheckOut;
+
+void yas_sdm_precheck_run(const YasHwCoreCaps *hw, const YasDispCaps *disp,
+                          const YasPrecheckIn *input, YasPrecheckOut *out);
+
+// ResourceAlloc / PipeAlloc / QoS C ABI (Module 2b)
+#define YAS_SDM_MAX_HW_PIPES  16
+#define YAS_SDM_MAX_HW_LAYERS 16
+
+typedef struct YasHwPipeCap {
+  uint32_t pipe_id;
+  int32_t pipe_idx;
+  uint8_t pipe_type;
+  uint8_t sub_block_type;
+  uint8_t is_virtual;
+  uint8_t block_sec_ui;
+} YasHwPipeCap;
+
+typedef struct YasPipeTable {
+  uint32_t count;
+  uint32_t _pad;
+  YasHwPipeCap pipes[YAS_SDM_MAX_HW_PIPES];
+} YasPipeTable;
+
+typedef struct YasQosData {
+  uint8_t valid;
+  uint8_t _pad[3];
+  uint32_t clock_hz;
+  uint32_t rot_clock_hz;
+  uint32_t ubwc_clock_hz;
+  uint64_t core_ab_bps;
+  uint64_t core_ib_bps;
+  uint64_t llcc_ab_bps;
+  uint64_t llcc_ib_bps;
+  uint64_t dram_ab_bps;
+  uint64_t dram_ib_bps;
+  uint64_t rot_prefill_bw_bps;
+} YasQosData;
+
+typedef struct YasResLayerIn {
+  YasRect src_rect;
+  YasRect dst_rect;
+  uint32_t format;
+  uint32_t solid_fill_color;
+  uint32_t flags;
+  int32_t blending;
+  uint16_t plane_alpha;
+  uint16_t transform_bits;
+  uint8_t bpp_x2;
+  uint8_t is_ubwc;
+  uint8_t is_fbt;
+  uint8_t _pad;
+} YasResLayerIn;
+
+typedef struct YasResPrepareIn {
+  uint32_t hw_layer_count;
+  uint32_t mixer_w;
+  uint32_t mixer_h;
+  uint32_t fps;
+  uint32_t v_total;
+  uint32_t h_total;
+  uint32_t max_sde_clk;
+  uint32_t ib_fudge_x100;
+  YasQosData default_qos;
+  YasResLayerIn layers[YAS_SDM_MAX_HW_LAYERS];
+} YasResPrepareIn;
+
+typedef struct YasResPipeOut {
+  uint32_t pipe_id;
+  int32_t pipe_idx;
+  uint8_t sub_block_type;
+  uint8_t use_solidfill;
+  uint8_t valid;
+  uint8_t _pad;
+  uint32_t z_order;
+  uint32_t flags;
+  YasRect src_roi;
+  YasRect dst_roi;
+  uint32_t solid_fill_color;
+  uint32_t _pad2;
+} YasResPipeOut;
+
+typedef struct YasResPrepareOut {
+  int32_t error;
+  uint8_t count;
+  uint8_t _pad[3];
+  YasResPipeOut pipes[YAS_SDM_MAX_HW_LAYERS];
+  YasQosData qos;
+} YasResPrepareOut;
+
+int32_t yas_sdm_resource_prepare(const YasHwCoreCaps *hw, const YasPipeTable *pipe_table,
+                                 const YasResPrepareIn *input, YasResPrepareOut *out);
+
+int32_t yas_sdm_validate_scaling(const YasHwCoreCaps *hw, float src_w, float src_h,
+                                 float dst_w, float dst_h, uint8_t rotate90,
+                                 uint8_t is_ubwc, uint8_t use_rotator_downscale);
+
+float yas_sdm_compression_ratio(uint32_t fmt, uint8_t is_solid_ubwc,
+                                uint8_t is_rotator_dst, uint8_t is_ubwc_v4);
+
+#ifdef __cplusplus
+}
+#endif

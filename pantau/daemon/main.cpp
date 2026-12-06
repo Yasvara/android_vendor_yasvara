@@ -25,6 +25,7 @@
 #include "hud.h"
 #include "pantau_core.h"
 #include "sf_fps.h"
+#include "sf_tap.h"
 
 namespace {
 
@@ -74,6 +75,7 @@ public:
 
     ~PantauService() override {
         std::lock_guard<std::mutex> lock(mMu);
+        mTap.sync(0, 0, 0, nullptr);
         mFps.sync(-1, false);
         mHud.destroyAll();
     }
@@ -94,6 +96,13 @@ public:
     Status setConsumers(int64_t consumerMask) override {
         std::lock_guard<std::mutex> lock(mMu);
         applyLocked(pantau_engine_set_consumers(mEngine, static_cast<uint64_t>(consumerMask)));
+        return Status::ok();
+    }
+
+    Status setChromeConsumers(int64_t consumerMask) override {
+        std::lock_guard<std::mutex> lock(mMu);
+        applyLocked(
+                pantau_engine_set_chrome_consumers(mEngine, static_cast<uint64_t>(consumerMask)));
         return Status::ok();
     }
 
@@ -207,11 +216,18 @@ public:
 
     Status query(const std::string& cmd, std::string* out) override {
         std::lock_guard<std::mutex> lock(mMu);
-        char buf[8192];
+        // Drain SurfaceFlinger tap rings immediately before stopping/dumping so zero tail frames are lost.
+        if (mTap.isArmed() &&
+            (cmd.rfind("jejak stop", 0) == 0 || cmd.rfind("jejak dump-ring", 0) == 0 ||
+             cmd.rfind("jejak status", 0) == 0)) {
+            mTap.drain(mEngine);
+        }
+        std::vector<char> buf(32768);
         size_t n = pantau_engine_query(
                 mEngine, reinterpret_cast<const uint8_t*>(cmd.data()), cmd.size(),
-                reinterpret_cast<uint8_t*>(buf), sizeof(buf));
-        out->assign(buf, n);
+                reinterpret_cast<uint8_t*>(buf.data()), buf.size());
+        out->assign(buf.data(), n);
+        applyLocked(pantau_engine_actions(mEngine));
         return Status::ok();
     }
 
@@ -219,6 +235,9 @@ public:
         uint64_t expirations = 0;
         (void)read(mTimerFd, &expirations, sizeof(expirations));
         std::lock_guard<std::mutex> lock(mMu);
+        if (mTap.isArmed()) {
+            mTap.drain(mEngine);
+        }
         applyLocked(pantau_engine_tick(mEngine));
     }
 
@@ -237,6 +256,7 @@ private:
         mHudVisible = a.hud_visible;
         mAllowExit = a.allow_exit;
         mFps.sync(a.focused_task_id, (a.active_consumers & kMaskFps) != 0);
+        mTap.sync(a.tap_sf_mask, a.tap_uid_mode, a.tap_ttl_sec, mEngine);
         mHud.sync(mEngine, mHudVisible);
         LazyServiceRegistrar::getInstance().forcePersist(!a.allow_exit);
     }
@@ -249,6 +269,7 @@ private:
     bool mAllowExit = true;
     pantau::HudSurfaces mHud;
     pantau::SfFpsTracker mFps;
+    pantau::SfTapClient mTap;
 };
 
 } // namespace

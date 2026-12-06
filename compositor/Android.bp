@@ -1,0 +1,86 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// SPEC-0059: Zero-dependency `#![no_std]` Rust compositor hot-path core
+// Linked via ThinLTO `rust_ffi_static` into `librenderengine` and `surfaceflinger`.
+// Omits custom `#[panic_handler]` so Soong merges cleanly into `surfaceflinger`'s
+// `generated_rust_staticlib` alongside `libskia_rust_ffi` and `libyasvara_kaca_rs`.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "yasvara_compositor_opt_defaults",
+    edition: "2021",
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_library_headers {
+    name: "libyasvara_compositor_headers",
+    export_include_dirs: ["include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_compositor_rs",
+    defaults: ["yasvara_compositor_opt_defaults"],
+    crate_name: "yasvara_compositor",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+rust_library {
+    name: "libyasvara_compositor_rlib",
+    defaults: ["yasvara_compositor_opt_defaults"],
+    crate_name: "yasvara_compositor",
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+}
+
+rust_test_host {
+    name: "yasvara_compositor_test",
+    crate_name: "yasvara_compositor",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_compositor_standalone_rs",
+    defaults: ["yasvara_compositor_opt_defaults"],
+    crate_name: "yasvara_compositor",
+    srcs: ["src/lib.rs"],
+    features: ["standalone"],
+    export_include_dirs: ["include"],
+}
+
+cc_binary {
+    name: "yasvara_compositor_abi_check",
+    srcs: ["tests/abi_check.cpp"],
+    static_libs: ["libyasvara_compositor_standalone_rs"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+rust_binary {
+    name: "yasvara_compositor_bench",
+    defaults: ["yasvara_compositor_opt_defaults"],
+    crate_name: "yasvara_compositor_bench",
+    srcs: ["src/bin/bench.rs"],
+    prefer_rlib: true,
+    rustlibs: ["libyasvara_compositor_rlib"],
+    host_supported: true,
+}

@@ -2,7 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Jejak low-level primitives: hardware CRC32C, ZigZag Delta-of-Delta varint codec,
-//! O(1)-memory log-linear latency histogram, and stack-only top-20 worst-frame min-heap.
+//! O(1)-memory log-linear latency histogram, session store, O(N) analyzer, automated diagnoser,
+//! and A/B diff engine.
+
+pub mod codec;
+pub mod diagnose;
+pub mod session;
 
 /// Castagnoli CRC32C checksum. Uses ARMv8/v9 hardware `crc32cd`/`crc32cb` instructions on `onyx`.
 #[inline]

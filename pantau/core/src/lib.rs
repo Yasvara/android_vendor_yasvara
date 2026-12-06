@@ -22,7 +22,12 @@ use core::mem::size_of;
 
 use abi::{Snapshot, SnapshotCopy};
 use hud::layout::{HudCompositor, HudWidgetPlan};
+use jejak::session::{
+    diff_reports, emit_blur_json, emit_diagnose_for_session, emit_diff_json, emit_report_json,
+    emit_scene_json, JejakStore,
+};
 use life::{LifeActions, LifeMachine};
+use pantau_tap::wire::{BlurRec, FrameRec, LayerDeltaRec};
 use sampler::{Sampler, Scratch};
 use schema::HudProfile;
 use sys::{boottime_ns, close_fd, create_sealed_memfd, munmap_region, tune_daemon_thread, RawFd};
@@ -46,13 +51,15 @@ pub struct Engine {
     life: LifeMachine,
     sampler: Sampler,
     hud: HudCompositor,
+    jejak: JejakStore,
     scratch: Box<Scratch>,
     work_snap: Box<SnapshotCopy>,
     shm_fd: RawFd,
     shm_ptr: *mut Snapshot,
     last_actions: LifeActions,
+    last_sample_ns: u64,
     is_landscape: bool,
-    json_buf: Box<[u8; 8192]>,
+    json_buf: Box<[u8; 32768]>,
 }
 
 impl Engine {
@@ -73,13 +80,15 @@ impl Engine {
             life: LifeMachine::new(),
             sampler,
             hud: HudCompositor::new(),
+            jejak: JejakStore::new(),
             scratch: Box::new(Scratch::default()),
             work_snap: Box::new(SnapshotCopy::default()),
             shm_fd,
             shm_ptr,
             last_actions: LifeActions::default(),
+            last_sample_ns: 0,
             is_landscape: false,
-            json_buf: Box::new([0u8; 8192]),
+            json_buf: Box::new([0u8; 32768]),
         })
     }
 
@@ -211,6 +220,19 @@ impl Engine {
         self.last_actions
     }
 
+    pub fn set_chrome_consumers(&mut self, consumers: u64) -> LifeActions {
+        let now = boottime_ns();
+        let prev_active = self.last_actions.active_consumers;
+        self.last_actions = self.life.set_chrome_consumers(consumers, now);
+        let newly_requested = (self.last_actions.active_consumers & !prev_active) != 0;
+        if self.last_actions.active_consumers != 0
+            && (newly_requested || self.work_snap.tick_boottime_ns == 0)
+        {
+            self.tick_at(now);
+        }
+        self.last_actions
+    }
+
     pub fn on_fps(&mut self, fps_x100: u16) {
         self.work_snap.fps.current_x100 = fps_x100;
         self.work_snap.hist.push_fps(fps_x100);
@@ -315,9 +337,18 @@ impl Engine {
     }
 
     pub fn tick_at(&mut self, now_ns: u64) -> LifeActions {
-        self.last_actions = self.life.on_tick(now_ns);
+        let mut a = self.life.on_tick(now_ns);
+        if a.disarm_taps && self.jejak.active {
+            self.jejak.stop(now_ns);
+        }
+        self.stamp_jejak_actions(&mut a);
+        self.last_actions = a;
         self.work_snap.life_state = self.last_actions.state;
-        if self.last_actions.active_consumers != 0 {
+        // Preserve 1 Hz sysfs/proc cadence even when Jejak ticks at 4 Hz (250 ms) to drain taps.
+        let sample_due = self.last_sample_ns == 0
+            || now_ns.saturating_sub(self.last_sample_ns) >= 900_000_000;
+        if self.last_actions.active_consumers != 0 && sample_due {
+            self.last_sample_ns = now_ns;
             self.sampler.tick(
                 self.last_actions.active_consumers,
                 self.last_actions.focused_uid,
@@ -328,26 +359,235 @@ impl Engine {
             let hud = &self.hud;
             self.work_snap.procs.apply_labels(|u| hud.uid_label(u));
             self.publish();
+            if self.jejak.active {
+                self.jejak.push_context(&self.work_snap, now_ns);
+            }
         }
         self.last_actions
     }
 
-    /// Handles `cmd pantau <cmd>` JSON queries into the internal scratch buffer (0 alloc).
+    #[inline]
+    fn stamp_jejak_actions(&self, a: &mut LifeActions) {
+        a.tap_sf_mask = if self.jejak.active { self.jejak.tap_sf_mask } else { 0 };
+        a.tap_uid_mode = if self.jejak.active { self.jejak.tap_uid_mode } else { 0 };
+        a.tap_ttl_sec = if self.jejak.active { self.jejak.tap_ttl_sec } else { 0 };
+    }
+
+    /// Ingests drained SurfaceFlinger tap record batches into the active Jejak session (0 alloc).
+    pub fn ingest_sf_taps(
+        &mut self,
+        frames: &[FrameRec],
+        blurs: &[BlurRec],
+        deltas: &[LayerDeltaRec],
+        drops: u32,
+    ) {
+        self.jejak.ingest_raw(frames, blurs, deltas, drops);
+    }
+
+    /// Handles `cmd pantau <cmd>` JSON queries into the internal scratch buffer (0 alloc on query).
     pub fn query_json(&mut self, cmd: &[u8]) -> &[u8] {
-        let n = match cmd {
-            b"status" => json::emit_status(&mut self.json_buf[..], &self.last_actions, &self.work_snap),
-            b"snap" => {
-                // Force one fresh sample if idle/stale so `cmd pantau snap` never returns zeros.
-                self.ensure_fresh_snapshot();
-                json::emit_snapshot(&mut self.json_buf[..], &self.work_snap)
-            }
-            _ => {
-                let err = b"{\"v\":1,\"error\":\"unknown_cmd\"}\n";
-                self.json_buf[..err.len()].copy_from_slice(err);
-                err.len()
-            }
+        let n = if cmd == b"status" {
+            json::emit_status(&mut self.json_buf[..], &self.last_actions, &self.work_snap)
+        } else if cmd == b"snap" {
+            self.ensure_fresh_snapshot();
+            json::emit_snapshot(&mut self.json_buf[..], &self.work_snap)
+        } else if let Some(rest) = cmd.strip_prefix(b"jejak") {
+            self.handle_jejak_query(rest.trim_ascii())
+        } else {
+            let err = b"{\"v\":1,\"error\":\"unknown_cmd\"}\n";
+            self.json_buf[..err.len()].copy_from_slice(err);
+            err.len()
         };
         &self.json_buf[..n]
+    }
+
+    fn handle_jejak_query(&mut self, args: &[u8]) -> usize {
+        let mut parts = args.split(|&b| b == b' ').filter(|s| !s.is_empty());
+        let sub = parts.next().unwrap_or(b"status");
+        let now = boottime_ns();
+
+        match sub {
+            b"start" => {
+                let mut tag: &[u8] = b"";
+                let mut uid_mode: u32 = u32::MAX;
+                let mut ttl_sec: u32 = 30;
+                let mut sf_mask: u32 = 0b111; // frame + blur + scene
+                for tok in parts {
+                    if let Some(v) = tok.strip_prefix(b"tag=") {
+                        tag = v;
+                    } else if let Some(v) = tok.strip_prefix(b"uid=") {
+                        uid_mode = if v == b"all" {
+                            u32::MAX
+                        } else {
+                            parse::parse_u64(v).unwrap_or(u32::MAX as u64) as u32
+                        };
+                    } else if let Some(v) = tok.strip_prefix(b"ttl=") {
+                        ttl_sec = parse::parse_u64(v).unwrap_or(30) as u32;
+                    } else if let Some(v) = tok.strip_prefix(b"blur=") {
+                        if v == b"0" {
+                            sf_mask &= !0b010;
+                        } else {
+                            sf_mask |= 0b010;
+                        }
+                    } else if let Some(v) = tok.strip_prefix(b"scene=") {
+                        if v == b"0" {
+                            sf_mask &= !0b100;
+                        } else {
+                            sf_mask |= 0b100;
+                        }
+                    }
+                }
+                self.jejak.start(tag, uid_mode, sf_mask, ttl_sec, now);
+                let mut a = self.life.start_capture(0, self.jejak.tap_ttl_sec, now);
+                self.stamp_jejak_actions(&mut a);
+                self.last_actions = a;
+                self.ensure_fresh_snapshot();
+                self.jejak.push_context(&self.work_snap, now);
+
+                let mut j = json::JsonBuf::new(&mut self.json_buf[..]);
+                j.raw(b"{\"v\":1,\"cmd\":\"jejak_start\",\"active\":true");
+                j.kv_str(true, b"tag", self.jejak.active_tag_bytes());
+                j.kv_u64(true, b"uid_mode", self.jejak.tap_uid_mode as u64);
+                j.kv_u64(true, b"sf_mask", self.jejak.tap_sf_mask as u64);
+                j.kv_u64(true, b"ttl_sec", self.jejak.tap_ttl_sec as u64);
+                j.raw(b"}\n");
+                j.len()
+            }
+            b"stop" => {
+                let mut a = self.life.stop_capture(now);
+                self.jejak.stop(now);
+                self.stamp_jejak_actions(&mut a);
+                self.last_actions = a;
+                if let Some(s) = self.jejak.find(b"latest") {
+                    emit_report_json(&mut self.json_buf[..], s.tag_bytes(), &s.report)
+                } else {
+                    let msg = b"{\"v\":1,\"cmd\":\"jejak_stop\",\"error\":\"no_session\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"dump-ring" => {
+                let tag = parts.next().unwrap_or(b"ring");
+                if let Some(s) = self.jejak.dump_ring(tag, now) {
+                    emit_report_json(&mut self.json_buf[..], s.tag_bytes(), &s.report)
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"ring_empty\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"status" => {
+                let (fc, bc, dc, drops) = self.jejak.active_counts();
+                let mut j = json::JsonBuf::new(&mut self.json_buf[..]);
+                j.raw(b"{\"v\":1,\"cmd\":\"jejak_status\"");
+                j.kv_bool(true, b"active", self.jejak.active);
+                j.kv_str(true, b"active_tag", self.jejak.active_tag_bytes());
+                j.kv_u64(true, b"sf_mask", self.jejak.tap_sf_mask as u64);
+                j.kv_u64(true, b"uid_mode", self.jejak.tap_uid_mode as u64);
+                j.kv_u64(true, b"active_frames", fc as u64);
+                j.kv_u64(true, b"active_blurs", bc as u64);
+                j.kv_u64(true, b"active_deltas", dc as u64);
+                j.kv_u64(true, b"drops", drops as u64);
+                j.raw(b",\"sessions\":[");
+                for (i, s) in self.jejak.stored_sessions().iter().enumerate() {
+                    if i > 0 {
+                        j.byte(b',');
+                    }
+                    j.str_bytes(s.tag_bytes());
+                }
+                j.raw(b"]}\n");
+                j.len()
+            }
+            b"list" => {
+                let mut j = json::JsonBuf::new(&mut self.json_buf[..]);
+                j.raw(b"{\"v\":1,\"cmd\":\"jejak_list\",\"sessions\":[");
+                for (i, s) in self.jejak.stored_sessions().iter().enumerate() {
+                    if i > 0 {
+                        j.byte(b',');
+                    }
+                    j.byte(b'{');
+                    j.kv_str(false, b"tag", s.tag_bytes());
+                    j.kv_u64(true, b"frames", s.report.frames as u64);
+                    j.kv_u64(true, b"blur_frames", s.report.blur.blur_frames as u64);
+                    j.kv_u64(true, b"p95_us", s.report.p95_us as u64);
+                    j.kv_u64(true, b"p99_us", s.report.p99_us as u64);
+                    j.kv_u64(true, b"janky_permille", s.report.janky_permille as u64);
+                    j.kv_u64(true, b"jjk1_bytes", s.report.jjk1_bytes as u64);
+                    j.byte(b'}');
+                }
+                j.raw(b"]}\n");
+                j.len()
+            }
+            b"report" => {
+                let tag = parts.next().unwrap_or(b"latest");
+                if let Some(s) = self.jejak.find(tag) {
+                    emit_report_json(&mut self.json_buf[..], s.tag_bytes(), &s.report)
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"session_not_found\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"diagnose" => {
+                let tag = parts.next().unwrap_or(b"latest");
+                if let Some(s) = self.jejak.find(tag) {
+                    emit_diagnose_for_session(&mut self.json_buf[..], s)
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"session_not_found\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"blur" => {
+                let tag = parts.next().unwrap_or(b"latest");
+                if let Some(s) = self.jejak.find(tag) {
+                    emit_blur_json(&mut self.json_buf[..], s.tag_bytes(), &s.report)
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"session_not_found\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"scene" => {
+                let tag = parts.next().unwrap_or(b"latest");
+                if let Some(s) = self.jejak.find(tag) {
+                    emit_scene_json(&mut self.json_buf[..], s.tag_bytes(), &s.report)
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"session_not_found\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            b"diff" => {
+                let base_tag = parts.next().unwrap_or(b"");
+                let cand_tag = parts.next().unwrap_or(b"latest");
+                let max_p99_us = parts
+                    .next()
+                    .and_then(|v| v.strip_prefix(b"max_p99_us="))
+                    .and_then(parse::parse_u64)
+                    .unwrap_or(2000) as i64;
+                if let (Some(b), Some(c)) = (self.jejak.find(base_tag), self.jejak.find(cand_tag)) {
+                    let d = diff_reports(&b.report, &c.report, max_p99_us);
+                    emit_diff_json(
+                        &mut self.json_buf[..],
+                        b.tag_bytes(),
+                        c.tag_bytes(),
+                        &b.report,
+                        &c.report,
+                        &d,
+                    )
+                } else {
+                    let msg = b"{\"v\":1,\"error\":\"diff_session_not_found\"}\n";
+                    self.json_buf[..msg.len()].copy_from_slice(msg);
+                    msg.len()
+                }
+            }
+            _ => {
+                let msg = b"{\"v\":1,\"error\":\"unknown_jejak_subcmd\"}\n";
+                self.json_buf[..msg.len()].copy_from_slice(msg);
+                msg.len()
+            }
+        }
     }
 
     #[inline]
@@ -396,5 +636,21 @@ mod tests {
 
         let snap = core::str::from_utf8(eng.query_json(b"snap")).unwrap();
         assert!(snap.contains("\"current_x100\":11985"));
+
+        // End-to-end Jejak start -> ingest -> stop -> report -> diagnose -> diff
+        let start = core::str::from_utf8(eng.query_json(b"jejak start tag=run_a uid=all ttl=10")).unwrap();
+        assert!(start.contains("\"active\":true"));
+        assert_eq!(eng.actions().tap_sf_mask, 0b111);
+        let mut f = FrameRec::default();
+        f.present_ns = 2_000_000_000;
+        f.uid = 10128;
+        f.refresh_hz = 120;
+        let mut f2 = f;
+        f2.present_ns = 2_008_333_000;
+        eng.ingest_sf_taps(&[f, f2], &[], &[], 0);
+        let stop = core::str::from_utf8(eng.query_json(b"jejak stop")).unwrap();
+        assert!(stop.contains("\"frames\":2"));
+        let diag = core::str::from_utf8(eng.query_json(b"jejak diagnose run_a")).unwrap();
+        assert!(diag.contains("\"cmd\":\"jejak_diagnose\""));
     }
 }

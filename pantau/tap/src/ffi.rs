@@ -142,3 +142,87 @@ pub unsafe extern "C" fn pantau_tap_fnv1a64(data: *const u8, len: usize) -> u64 
     // SAFETY: per this function's contract.
     crate::wire::fnv1a_64(unsafe { slice::from_raw_parts(data, len) })
 }
+
+/// Initializes a 64-byte-aligned ring buffer for `kind` (`1=Frame, 5=LayerDelta, 6=Blur`) and `cap`
+/// (power of two). Returns `true` on success.
+///
+/// # Safety
+/// `ring_base` must be 64-byte aligned and writable for `byte_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pantau_tap_init_ring(
+    ring_base: *mut u8,
+    byte_len: usize,
+    kind: u16,
+    cap: u32,
+) -> bool {
+    match kind {
+        1 => unsafe { crate::init_ring::<FrameRec>(ring_base, byte_len, RingKind::Frame, cap) },
+        2 => unsafe { crate::init_ring::<UiFrameRec>(ring_base, byte_len, RingKind::UiFrame, cap) },
+        3 => unsafe { crate::init_ring::<InputRec>(ring_base, byte_len, RingKind::Input, cap) },
+        4 => unsafe { crate::init_ring::<PresentRec>(ring_base, byte_len, RingKind::Present, cap) },
+        5 => unsafe {
+            crate::init_ring::<LayerDeltaRec>(ring_base, byte_len, RingKind::LayerDelta, cap)
+        },
+        6 => unsafe { crate::init_ring::<BlurRec>(ring_base, byte_len, RingKind::Blur, cap) },
+        7 => unsafe {
+            crate::init_ring::<TraceSliceRec>(ring_base, byte_len, RingKind::TraceSlice, cap)
+        },
+        _ => false,
+    }
+}
+
+/// Drains available fixed-size records from a validated ring into `out_buf` (up to `out_cap` bytes),
+/// advancing the consumer `head` atomically. Returns the number of bytes written.
+///
+/// # Safety
+/// `ring_base` must point to a valid ring of `ring_len` bytes; `out_buf` must be writable for
+/// `out_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pantau_tap_drain_ring_bytes(
+    ring_base: *mut u8,
+    ring_len: usize,
+    kind: u16,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_drops: *mut u32,
+) -> usize {
+    if ring_base.is_null() || out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    macro_rules! do_drain {
+        ($t:ty, $k:expr) => {{
+            let Some(mut cons) = (unsafe { crate::RingConsumer::<$t>::attach(ring_base, ring_len, $k) })
+            else {
+                return 0;
+            };
+            if !out_drops.is_null() {
+                unsafe { *out_drops = cons.drops() };
+            }
+            let elem_sz = core::mem::size_of::<$t>();
+            let max_items = out_cap / elem_sz;
+            let mut written = 0usize;
+            cons.drain_up_to(max_items, |rec| {
+                // SAFETY: `written + elem_sz <= out_cap` guaranteed by `max_items`.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        (rec as *const $t) as *const u8,
+                        out_buf.add(written),
+                        elem_sz,
+                    );
+                }
+                written += elem_sz;
+            });
+            written
+        }};
+    }
+    match kind {
+        1 => do_drain!(FrameRec, RingKind::Frame),
+        2 => do_drain!(UiFrameRec, RingKind::UiFrame),
+        3 => do_drain!(InputRec, RingKind::Input),
+        4 => do_drain!(PresentRec, RingKind::Present),
+        5 => do_drain!(LayerDeltaRec, RingKind::LayerDelta),
+        6 => do_drain!(BlurRec, RingKind::Blur),
+        7 => do_drain!(TraceSliceRec, RingKind::TraceSlice),
+        _ => 0,
+    }
+}

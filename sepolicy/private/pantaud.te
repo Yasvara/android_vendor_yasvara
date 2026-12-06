@@ -30,6 +30,13 @@ allow system_app pantaud:fd use;
 allow system_app pantaud:memfd_file { getattr read map };
 allow system_app pantaud_tmpfs:file { getattr read map };
 
+# SystemUI (`platform_app`) reads the same snapshot for the status-bar traffic and watt chips.
+binder_call(platform_app, pantaud)
+allow platform_app yasvara_pantau_service:service_manager find;
+allow platform_app pantaud:fd use;
+allow platform_app pantaud:memfd_file { getattr read map };
+allow platform_app pantaud_tmpfs:file { getattr read map };
+
 # Native HUD overlay (2x GraphicBuffer ping-pong + SurfaceComposerClient::Transaction)
 # and direct SurfaceFlinger IFpsListener callbacks (M2).
 hal_client_domain(pantaud, hal_graphics_allocator)

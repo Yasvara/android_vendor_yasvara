@@ -21,8 +21,7 @@ rust_defaults {
 
 // ── Crate 1: pantau_tap (#![no_std], < 4 KB) ────────────────────────────────
 
-// Linked directly into C++ framework processes (SurfaceFlinger, InputFlinger, libhwui, framefx)
-// without pulling in Rust's `libstd`.
+// Linked directly into standalone C++ binaries without pulling in Rust's `libstd`.
 rust_ffi_static {
     name: "libpantau_tap",
     defaults: ["pantau_opt_defaults"],
@@ -34,6 +33,24 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
+    export_include_dirs: ["tap/include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+// Header-only export for C++ modules sharing Soong's merged Rust staticlib (e.g. surfaceflinger).
+cc_library_headers {
+    name: "libpantau_tap_headers",
+    export_include_dirs: ["tap/include"],
+    apex_available: ["//apex_available:platform"],
+}
+
+// Non-standalone staticlib form so Soong merges cleanly into `surfaceflinger` alongside
+// `libskia_rust_ffi`, `libyasvara_kaca_rs`, and `libyasvara_compositor_rs`.
+rust_ffi_static {
+    name: "libpantau_tap_sf",
+    defaults: ["pantau_opt_defaults"],
+    crate_name: "pantau_tap",
+    srcs: ["tap/src/lib.rs"],
     export_include_dirs: ["tap/include"],
     apex_available: ["//apex_available:platform"],
 }
@@ -160,8 +177,10 @@ cc_binary {
         "daemon/main.cpp",
         "daemon/hud.cpp",
         "daemon/sf_fps.cpp",
+        "daemon/sf_tap.cpp",
     ],
     local_include_dirs: ["daemon/include"],
+    header_libs: ["libpantau_tap_headers"],
     init_rc: ["daemon/pantaud.rc"],
     required: ["pantau_atlas"],
     static_libs: [

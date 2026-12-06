@@ -1,0 +1,86 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara SDM Extension — `#![no_std]` zero-alloc Rust core + Cross-DSO CFI C++ ABI shim.
+// Drop-in replacement for proprietary Qualcomm `libsdmextension.so` on SM8750/SM8735.
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/sm8750",
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_sdm_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_sdm",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_sdm_test",
+    crate_name: "yasvara_sdm",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libsdmextension_yasvara",
+    stem: "libsdmextension",
+    vendor: true,
+    compile_multilib: "64",
+    sanitize: {
+        cfi: true,
+    },
+    header_libs: [
+        "display_core_headers",
+        "qti_kernel_headers",
+    ],
+    local_include_dirs: ["cpp"],
+    static_libs: [
+        "libyasvara_sdm_rs",
+    ],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libdisplaydebug",
+        "libsdmutils",
+    ],
+    srcs: [
+        "cpp/orig_loader.cpp",
+        "cpp/yas_dpps.cpp",
+        "cpp/yas_partial_update.cpp",
+        "cpp/yas_resource.cpp",
+        "cpp/yas_strategy.cpp",
+        "cpp/extension_proxy.cpp",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+        "-fno-operator-names",
+        "-DLOG_TAG=\"YasvaraSDM\"",
+    ],
+}

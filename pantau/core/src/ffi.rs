@@ -96,6 +96,20 @@ pub unsafe extern "C" fn pantau_engine_set_consumers(
 /// # Safety
 /// `eng` must be valid.
 #[no_mangle]
+pub unsafe extern "C" fn pantau_engine_set_chrome_consumers(
+    eng: *mut Engine,
+    consumers: u64,
+) -> LifeActions {
+    if eng.is_null() {
+        return LifeActions::default();
+    }
+    // SAFETY: per this function's contract.
+    unsafe { &mut *eng }.set_chrome_consumers(consumers)
+}
+
+/// # Safety
+/// `eng` must be valid.
+#[no_mangle]
 pub unsafe extern "C" fn pantau_engine_on_fps(eng: *mut Engine, fps_x100: u16) {
     if eng.is_null() {
         return;
@@ -304,4 +318,101 @@ pub unsafe extern "C" fn pantau_engine_push_net_meta(
         cell_level,
         cell_rsrp_dbm,
     )
+}
+
+/// # Safety
+/// `eng` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn pantau_engine_actions(eng: *const Engine) -> LifeActions {
+    if eng.is_null() {
+        return LifeActions::default();
+    }
+    // SAFETY: per this function's contract.
+    unsafe { &*eng }.actions()
+}
+
+/// Ingests raw byte-packed `FrameRec` / `BlurRec` / `LayerDeltaRec` batches drained from
+/// SurfaceFlinger via Binder Parcel (alignment-safe via `read_unaligned`, 0 heap alloc).
+///
+/// # Safety
+/// Non-null pointers must be readable for their respective byte lengths.
+#[no_mangle]
+pub unsafe extern "C" fn pantau_engine_ingest_sf_taps(
+    eng: *mut Engine,
+    frames: *const u8,
+    frame_bytes: usize,
+    blurs: *const u8,
+    blur_bytes: usize,
+    deltas: *const u8,
+    delta_bytes: usize,
+    drops: u32,
+) {
+    use core::mem::size_of;
+    use pantau_tap::wire::{BlurRec, FrameRec, LayerDeltaRec};
+
+    if eng.is_null() {
+        return;
+    }
+    // SAFETY: per this function's contract.
+    let e = unsafe { &mut *eng };
+
+    const CHUNK: usize = 64;
+    if !frames.is_null() && frame_bytes >= size_of::<FrameRec>() {
+        let total = frame_bytes / size_of::<FrameRec>();
+        let mut buf = [FrameRec::default(); CHUNK];
+        let mut off = 0usize;
+        while off < total {
+            let n = (total - off).min(CHUNK);
+            for i in 0..n {
+                // SAFETY: bounded by `frame_bytes`.
+                buf[i] = unsafe {
+                    core::ptr::read_unaligned(
+                        frames.add((off + i) * size_of::<FrameRec>()) as *const FrameRec
+                    )
+                };
+            }
+            e.ingest_sf_taps(&buf[..n], &[], &[], if off == 0 { drops } else { 0 });
+            off += n;
+        }
+    } else if drops > 0 {
+        e.ingest_sf_taps(&[], &[], &[], drops);
+    }
+
+    if !blurs.is_null() && blur_bytes >= size_of::<BlurRec>() {
+        let total = blur_bytes / size_of::<BlurRec>();
+        let mut buf = [BlurRec::default(); CHUNK];
+        let mut off = 0usize;
+        while off < total {
+            let n = (total - off).min(CHUNK);
+            for i in 0..n {
+                // SAFETY: bounded by `blur_bytes`.
+                buf[i] = unsafe {
+                    core::ptr::read_unaligned(
+                        blurs.add((off + i) * size_of::<BlurRec>()) as *const BlurRec
+                    )
+                };
+            }
+            e.ingest_sf_taps(&[], &buf[..n], &[], 0);
+            off += n;
+        }
+    }
+
+    if !deltas.is_null() && delta_bytes >= size_of::<LayerDeltaRec>() {
+        let total = delta_bytes / size_of::<LayerDeltaRec>();
+        let mut buf = [LayerDeltaRec::default(); CHUNK];
+        let mut off = 0usize;
+        while off < total {
+            let n = (total - off).min(CHUNK);
+            for i in 0..n {
+                // SAFETY: bounded by `delta_bytes`.
+                buf[i] = unsafe {
+                    core::ptr::read_unaligned(
+                        deltas.add((off + i) * size_of::<LayerDeltaRec>()) as *const LayerDeltaRec
+                    )
+                };
+            }
+            e.ingest_sf_taps(&[], &[], &buf[..n], 0);
+            off += n;
+        }
+    }
 }

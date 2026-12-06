@@ -217,6 +217,29 @@ bool  pantau_tap_slice_push(uint32_t uid, const PantauTraceSliceRec* rec);
 
 uint64_t pantau_tap_fnv1a64(const uint8_t* data, size_t len);
 
+#define PANTAU_RING_HEADER_SIZE 128u
+#define PANTAU_RING_FRAME       1u
+#define PANTAU_RING_UI_FRAME    2u
+#define PANTAU_RING_INPUT       3u
+#define PANTAU_RING_PRESENT     4u
+#define PANTAU_RING_LAYER_DELTA 5u
+#define PANTAU_RING_BLUR        6u
+#define PANTAU_RING_TRACE_SLICE 7u
+
+/* Private SurfaceFlinger::onTransact code ("YPTA") for pantaud Jejak M3/M5 ring control. */
+#define PANTAU_SF_TAP_CODE      0x59505441u
+#define PANTAU_SF_TAP_OP_ARM    1u
+#define PANTAU_SF_TAP_OP_DRAIN  2u
+#define PANTAU_SF_TAP_OP_DISARM 3u
+
+#define PANTAU_SF_TAP_MASK_FRAME (1u << 0)
+#define PANTAU_SF_TAP_MASK_BLUR  (1u << 1)
+#define PANTAU_SF_TAP_MASK_SCENE (1u << 2)
+
+bool   pantau_tap_init_ring(uint8_t* ring_base, size_t byte_len, uint16_t kind, uint32_t cap);
+size_t pantau_tap_drain_ring_bytes(uint8_t* ring_base, size_t ring_len, uint16_t kind,
+                                   uint8_t* out_buf, size_t out_cap, uint32_t* out_drops);
+
 #ifdef __cplusplus
 }
 #endif

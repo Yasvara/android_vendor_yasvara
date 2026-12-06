@@ -35,6 +35,9 @@ pub struct LifeActions {
     pub active_consumers: u64,
     pub focused_task_id: i32,
     pub focused_uid: u32,
+    pub tap_sf_mask: u32,    // bit0=frame, bit1=blur, bit2=scene
+    pub tap_uid_mode: u32,   // 0=off, u32::MAX=all, else single uid
+    pub tap_ttl_sec: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -43,6 +46,8 @@ pub struct LifeMachine {
     before_suspend: LifeState,
     hud_profile: HudProfile,
     panel_consumers: u64,
+    /// Status-bar traffic/watt bits. OR'd with the panel mask, never a replacement.
+    chrome_consumers: u64,
     capture_consumers: u64,
     capture_deadline_ns: u64, // 0 = no active capture lease
     pin_deadline_ns: u64,     // 0 = indefinite pin
@@ -65,6 +70,7 @@ impl LifeMachine {
             before_suspend: LifeState::Off,
             hud_profile: HudProfile::default(),
             panel_consumers: 0,
+            chrome_consumers: 0,
             capture_consumers: 0,
             capture_deadline_ns: 0,
             pin_deadline_ns: 0,
@@ -97,6 +103,12 @@ impl LifeMachine {
 
     pub fn set_panel_consumers(&mut self, m: u64, now_ns: u64) -> LifeActions {
         self.panel_consumers = m;
+        self.recompute(now_ns, false)
+    }
+
+    /// Status-bar chrome (traffic / watt). Independent of [`Self::set_panel_consumers`].
+    pub fn set_chrome_consumers(&mut self, m: u64, now_ns: u64) -> LifeActions {
+        self.chrome_consumers = m;
         self.recompute(now_ns, false)
     }
 
@@ -245,7 +257,7 @@ impl LifeMachine {
             LifeState::Session
         } else if pin_live {
             LifeState::Pinned
-        } else if capture_live || self.panel_consumers != 0 {
+        } else if capture_live || self.panel_consumers != 0 || self.chrome_consumers != 0 {
             LifeState::Diagnostic
         } else {
             LifeState::Off
@@ -265,14 +277,25 @@ impl LifeMachine {
         let active_consumers = match self.state {
             LifeState::Off | LifeState::Suspended => 0,
             // Strictly demand-driven: sample only what active HUD widgets, an open Pentas panel,
-            // or a TTL capture lease actually observe. When HUD is off and Sidebar is closed
-            // during a game, active_consumers == 0 -> timerfd disarmed -> 0% CPU overhead!
+            // status-bar chrome, or a TTL capture lease actually observe. When nothing is
+            // watching, active_consumers == 0 -> timerfd disarmed -> 0% CPU overhead.
             LifeState::Session | LifeState::Pinned => {
-                hud_consumers | self.panel_consumers | self.capture_consumers
+                hud_consumers
+                    | self.panel_consumers
+                    | self.capture_consumers
+                    | self.chrome_consumers
             }
-            LifeState::Diagnostic => self.panel_consumers | self.capture_consumers,
+            LifeState::Diagnostic => {
+                self.panel_consumers | self.capture_consumers | self.chrome_consumers
+            }
         };
-        let timer_ms = if active_consumers != 0 { 1000 } else { 0 };
+        let timer_ms = if self.capture_consumers != 0 {
+            250
+        } else if active_consumers != 0 {
+            1000
+        } else {
+            0
+        };
         LifeActions {
             state: self.state as u8,
             timer_ms,
@@ -282,6 +305,9 @@ impl LifeMachine {
             active_consumers,
             focused_task_id: self.focused_task_id,
             focused_uid: self.focused_uid,
+            tap_sf_mask: 0,
+            tap_uid_mode: 0,
+            tap_ttl_sec: 0,
         }
     }
 }
@@ -323,7 +349,7 @@ mod tests {
         let a = lm.start_capture(0, 15, 1_000_000_000);
         assert_eq!(a.state, LifeState::Diagnostic as u8);
         assert!(!a.hud_visible);
-        assert_eq!(a.timer_ms, 1000);
+        assert_eq!(a.timer_ms, 250);
 
         let a = lm.on_tick(16_000_000_000);
         assert_eq!(a.state, LifeState::Off as u8);
@@ -349,5 +375,33 @@ mod tests {
         assert_eq!(a.timer_ms, 0);
         assert_eq!(a.active_consumers, 0);
         assert!(a.allow_exit);
+    }
+
+    #[test]
+    fn chrome_mask_is_independent_of_panel() {
+        let mut lm = LifeMachine::new();
+        let a = lm.set_panel_consumers(mask::CPU, 1_000_000_000);
+        assert_eq!(a.active_consumers, mask::CPU);
+
+        let a = lm.set_chrome_consumers(mask::NET | mask::POWER, 2_000_000_000);
+        assert_eq!(a.active_consumers, mask::CPU | mask::NET | mask::POWER);
+        assert_eq!(a.timer_ms, 1000);
+        assert!(!a.allow_exit);
+
+        let a = lm.set_chrome_consumers(0, 3_000_000_000);
+        assert_eq!(a.active_consumers, mask::CPU);
+
+        lm.set_panel_consumers(0, 4_000_000_000);
+        let a = lm.set_chrome_consumers(mask::NET | mask::POWER, 5_000_000_000);
+        assert_eq!(a.state, LifeState::Diagnostic as u8);
+        assert_eq!(a.active_consumers, mask::NET | mask::POWER);
+
+        let a = lm.on_screen(false, 6_000_000_000);
+        assert_eq!(a.timer_ms, 0);
+        assert_eq!(a.active_consumers, 0);
+
+        let a = lm.on_screen(true, 7_000_000_000);
+        assert_eq!(a.active_consumers, mask::NET | mask::POWER);
+        assert_eq!(a.timer_ms, 1000);
     }
 }

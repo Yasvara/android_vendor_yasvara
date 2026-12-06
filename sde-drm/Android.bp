@@ -1,0 +1,97 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara SDE-DRM — `#![no_std]` zero-alloc Rust core + ABI-locked open-source C++ layer.
+// Drop-in replacement for proprietary Xiaomi/QTI `libsdedrm.so` on SM8750/SM8735.
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/sm8750",
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_drm_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_drm",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_drm_test",
+    crate_name: "yasvara_drm",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libsdedrm_yasvara",
+    stem: "libsdedrm",
+    vendor: true,
+    compile_multilib: "64",
+    sanitize: {
+        cfi: true,
+        integer_overflow: true,
+    },
+    header_libs: [
+        "display_core_headers",
+        "qti_kernel_headers",
+    ],
+    local_include_dirs: ["cpp"],
+    static_libs: [
+        "libyasvara_drm_rs",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdrm",
+        "libdrmutils",
+        "libdisplaydebug",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Werror",
+        "-Wno-missing-field-initializers",
+        "-Wno-unused-parameter",
+        "-Wno-sign-compare",
+        "-fno-operator-names",
+        "-DPP_DRM_ENABLE",
+        "-DLOG_TAG=\"SDE_DRM\"",
+    ],
+    srcs: [
+        "cpp/drm_manager.cpp",
+        "cpp/drm_connector.cpp",
+        "cpp/drm_encoder.cpp",
+        "cpp/drm_crtc.cpp",
+        "cpp/drm_plane.cpp",
+        "cpp/drm_atomic_req.cpp",
+        "cpp/drm_utils.cpp",
+        "cpp/drm_pp_manager.cpp",
+        "cpp/drm_property.cpp",
+        "cpp/drm_dpps_mgr_imp.cpp",
+        "cpp/drm_panel_feature_mgr.cpp",
+    ],
+}

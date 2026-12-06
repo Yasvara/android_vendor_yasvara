@@ -52,4 +52,11 @@ interface IPantau {
 
     /** Executes a structured `cmd pantau <cmd>` JSON query (`status`, `snap`, ...). */
     @utf8InCpp String query(in @utf8InCpp String cmd);
+
+    /**
+     * Status-bar chrome consumer mask (`NET` / `POWER`). OR'd with the Pentas panel mask
+     * from {@link #setConsumers}; passing 0 drops only the chrome bits. Pass 0 when the
+     * chips are hidden or the screen is off so the 1 Hz timer can disarm.
+     */
+    oneway void setChromeConsumers(long consumerMask);
 }

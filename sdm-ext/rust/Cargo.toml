@@ -1,0 +1,19 @@
+[package]
+name = "yasvara_sdm"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "yasvara_sdm"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+default = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = "thin"
+panic = "abort"
