@@ -496,7 +496,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   FeatureLicenseFactoryIntf *feature_license_factory_ = nullptr;
   bool first_cycle_ = true;
   bool registered_hw_events_ = false;
-  bool unified_draw_supported_ = true;  // By default supported, unless disabled by property.
+  bool unified_draw_supported_ = false;  // Disabled by default (kDrawDefault) unless opt-in via property.
   bool validated_ = false;  // display validation status based on sideband events driver events etc.
   shared_ptr<Fence> retire_fence_ = nullptr;
   DisplayDrawMethod draw_method_ = kDrawDefault;

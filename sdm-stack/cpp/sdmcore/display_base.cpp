@@ -367,8 +367,16 @@ DisplayError DisplayBase::Init() {
   SetupPanelFeatureFactory();
 
   InitBorderLayers();
-  // Assume unified draw is supported.
-  unified_draw_supported_ = true;
+  // Default to synchronous DrawMethod=0 (kDrawDefault); DrawMethod=2 exhibits rare
+  // 1-frame partial block glitches during video-mode AOD/composition transitions.
+  // Allow opt-in via vendor.display.enable_unified_draw=1 for future root-cause work.
+  unified_draw_supported_ = false;
+  prop = 0;
+  if (Debug::Get()->GetProperty("vendor.display.enable_unified_draw", &prop) == kErrorNone &&
+      prop == 1) {
+    unified_draw_supported_ = true;
+    DLOGI("Unified draw enabled via vendor.display.enable_unified_draw=1");
+  }
 
   return kErrorNone;
 

@@ -685,6 +685,12 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
     video_aod_state_ = 1;
     return kErrorNone;
   } else if (power_mode == sde_drm::DRMPowerMode::ON) {
+    if (hw_device_->vrefresh_ != 0 && hw_device_->vrefresh_ != 30) {
+      uint32_t req_idx = getModeIndexByFps(static_cast<int>(hw_device_->vrefresh_));
+      if (req_idx < hw_device_->connector_info_.modes.size()) {
+        saved_mode_index_ = req_idx;
+      }
+    }
     target_idx = saved_mode_index_;
   } else {
     return kErrorNone;
@@ -694,7 +700,10 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
   if (target_idx >= modes.size() || modes[target_idx].mode.vrefresh == 30) {
     target_idx = getModeIndexByFps(120);
   }
-  if (target_idx == hw_device_->current_mode_index_ || target_idx >= modes.size()) {
+  if (target_idx >= modes.size()) {
+    return kErrorNone;
+  }
+  if (target_idx == hw_device_->current_mode_index_ && !hw_device_->update_mode_) {
     return kErrorNone;
   }
 
@@ -703,12 +712,23 @@ DisplayError MiHwDeviceDrm::changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode
         mode.vdisplay, mode.vrefresh, hw_device_->current_mode_index_, target_idx);
   hw_device_->drm_atomic_intf_->Perform(sde_drm::DRMOps::CRTC_SET_MODE, hw_device_->token_.crtc_id,
                                         &mode);
-  int ret = hw_device_->NullCommit(false, true);
+  hw_device_->drm_atomic_intf_->Perform(sde_drm::DRMOps::CONNECTOR_SET_DSC_MODE,
+                                        hw_device_->token_.conn_id,
+                                        modes[target_idx].curr_compression_mode);
+  // Synchronous NullCommit prevents -EBUSY against an in-flight 30Hz UDFPS/AOD commit
+  // and ensures the panel exits 30Hz before PowerOn/PowerOff's own NullCommit.
+  int ret = hw_device_->NullCommit(true, true);
   if (ret == 0) {
     hw_device_->current_mode_index_ = target_idx;
+    hw_device_->update_mode_ = false;
+    if (hw_device_->vrefresh_ == mode.vrefresh) {
+      hw_device_->vrefresh_ = 0;
+    }
     return kErrorNone;
   }
-  DLOGE("Failed with error: %d", ret);
+  DLOGE("Failed with error: %d; deferring mode restore to next commit", ret);
+  hw_device_->current_mode_index_ = target_idx;
+  hw_device_->update_mode_ = true;
   return kErrorHardware;
 }
 
@@ -746,10 +766,44 @@ void MiHwDeviceDrm::updateQOSDataCached(const HWQosData &qos_data) {
 
 void MiHwDeviceDrm::changeFpsbyVideoAOD() {
   has_gxzw_anim_ = (mi_layer_flags_.gxzw_anim != 0);
-  if (!support_video_mode_30hz_aod_ || !hw_device_ || video_aod_state_ == 0) {
+  if (!support_video_mode_30hz_aod_ || !hw_device_) {
     return;
   }
-  uint32_t target_idx = static_cast<uint32_t>(hw_device_->connector_info_.modes.size());
+  const auto &modes = hw_device_->connector_info_.modes;
+  if (video_aod_state_ == 0) {
+    // Hard invariant: never allow the internal 30Hz AOD-only mode to leak into ON state.
+    uint32_t cur = hw_device_->current_mode_index_;
+    if (cur < modes.size() && modes[cur].mode.vrefresh == 30) {
+      uint32_t target_idx = saved_mode_index_;
+      if (hw_device_->vrefresh_ != 0 && hw_device_->vrefresh_ != 30) {
+        uint32_t req_idx = getModeIndexByFps(static_cast<int>(hw_device_->vrefresh_));
+        if (req_idx < modes.size()) {
+          target_idx = req_idx;
+        }
+      }
+      if (target_idx >= modes.size() || modes[target_idx].mode.vrefresh == 30) {
+        target_idx = getModeIndexByFps(120);
+      }
+      if (target_idx < modes.size()) {
+        DLOGW("Recovering leaked 30Hz mode in non-AOD state: %u -> %u", cur, target_idx);
+        hw_device_->current_mode_index_ = target_idx;
+        hw_device_->update_mode_ = true;
+      }
+    }
+    return;
+  }
+
+  // Keep saved_mode_index_ synced with SF's latest normal-mode request while in DOZE.
+  if (hw_device_->vrefresh_ != 0 && hw_device_->vrefresh_ != 30) {
+    uint32_t req_idx = getModeIndexByFps(static_cast<int>(hw_device_->vrefresh_));
+    if (req_idx < modes.size()) {
+      saved_mode_index_ = req_idx;
+    }
+  } else {
+    SaveNormalModeIndex();
+  }
+
+  uint32_t target_idx = static_cast<uint32_t>(modes.size());
   if (!has_gxzw_anim_ && !fp_auth_succeed_) {
     hw_device_->vrefresh_ = 0;
     target_idx = getModeIndexByFps(30);
@@ -759,8 +813,7 @@ void MiHwDeviceDrm::changeFpsbyVideoAOD() {
   } else {
     return;
   }
-  if (target_idx < hw_device_->connector_info_.modes.size() &&
-      hw_device_->current_mode_index_ != target_idx) {
+  if (target_idx < modes.size() && hw_device_->current_mode_index_ != target_idx) {
     hw_device_->current_mode_index_ = target_idx;
     hw_device_->update_mode_ = true;
   }
