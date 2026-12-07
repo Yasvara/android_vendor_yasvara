@@ -94,6 +94,13 @@ PRODUCT_COPY_FILES += \
     vendor/yasvara/prebuilt/common/etc/yasvara-sysconfig.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/sysconfig/yasvara-sysconfig.xml \
     vendor/yasvara/prebuilt/common/etc/init/init.yasvara-system_ext.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.yasvara-system_ext.rc
 
+ifneq ($(TARGET_BUILD_VARIANT),user)
+PRODUCT_COPY_FILES += \
+    vendor/yasvara/prebuilt/common/etc/init/init.yasvara-debug.rc:$(TARGET_COPY_OUT_SYSTEM_EXT)/etc/init/init.yasvara-debug.rc
+PRODUCT_PRODUCT_PROPERTIES += \
+    ro.yasvara.debug.supported=1
+endif
+
 # Enable SIP+VoIP on all targets
 PRODUCT_COPY_FILES += \
     frameworks/native/data/etc/android.software.sip.voip.xml:$(TARGET_COPY_OUT_PRODUCT)/etc/permissions/android.software.sip.voip.xml

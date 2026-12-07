@@ -1,0 +1,14 @@
+# Yasvara Lab on-demand debug & profiling controls (`persist.yasvara.debug.*`).
+# Default OFF for zero daily overhead; persists across reboots for boot/reboot debugging.
+system_internal_prop(yasvara_debug_prop)
+
+set_prop(platform_app_all, yasvara_debug_prop)
+set_prop(system_app, yasvara_debug_prop)
+set_prop(system_server, yasvara_debug_prop)
+set_prop(shell, yasvara_debug_prop)
+
+get_prop(platform_app_all, yasvara_debug_prop)
+get_prop(system_app, yasvara_debug_prop)
+get_prop(system_server, yasvara_debug_prop)
+get_prop(yasvara_rootd, yasvara_debug_prop)
+get_prop(shell, yasvara_debug_prop)

@@ -11,3 +11,5 @@ ro.yasvara.kaca.                 u:object_r:yasvara_kaca_prop:s0 prefix string
 persist.yasvara.liveboot         u:object_r:yasvara_kaca_prop:s0 exact string
 persist.yasvara.charger.theme    u:object_r:yasvara_kaca_prop:s0 exact string
 persist.yasvara.screen_off       u:object_r:yasvara_kaca_prop:s0 exact string
+persist.yasvara.debug.           u:object_r:yasvara_debug_prop:s0 prefix string
+ro.yasvara.debug.                u:object_r:yasvara_debug_prop:s0 prefix string

@@ -1,0 +1,81 @@
+# Yasvara Lab on-demand debug & profiling controls.
+# All toggles default to OFF (zero idle overhead) and persist across reboots
+# via `persist.yasvara.debug.*` so boot/reboot debugging stays armed until turned off.
+
+# --- Perfetto & ftrace ring buffer ---
+on property:persist.yasvara.debug.perfetto=1
+    write /sys/kernel/tracing/buffer_size_kb 1410
+    write /dev/sys/fs/by-name/userdata/iostat_enable 1
+    setprop persist.traced.enable 1
+
+on property:persist.yasvara.debug.perfetto=0
+    setprop persist.traced.enable 0
+    stop traced_perf
+    stop heapprofd
+    write /dev/sys/fs/by-name/userdata/iostat_enable 0
+    write /sys/kernel/tracing/tracing_on 0
+    write /sys/kernel/tracing/buffer_size_kb 1
+
+# Reclaim ~11 MB kernel ftrace ring buffer on normal boots when Perfetto is OFF.
+on property:sys.boot_completed=1 && property:persist.yasvara.debug.perfetto!=1
+    write /dev/sys/fs/by-name/userdata/iostat_enable 0
+    write /sys/kernel/tracing/tracing_on 0
+    write /sys/kernel/tracing/buffer_size_kb 1
+
+on property:sys.boot_completed=1 && property:persist.yasvara.debug.perfetto=1
+    write /dev/sys/fs/by-name/userdata/iostat_enable 1
+    write /sys/kernel/tracing/buffer_size_kb 1410
+
+# --- Simpleperf & kernel symbol visibility ---
+on property:persist.yasvara.debug.simpleperf=1
+    setprop security.perf_harden 0
+    setprop security.lower_kptr_restrict 1
+
+on property:persist.yasvara.debug.simpleperf=0
+    setprop security.perf_harden 1
+    setprop security.lower_kptr_restrict 0
+
+# --- Verbose audio HAL (PAL/AGM) & kernel printk loglevel ---
+on property:persist.yasvara.debug.logs=1
+    setprop persist.vendor.audio.pal.log.level 1
+    setprop persist.vendor.audio.agm.log.level 1
+    setprop persist.log.tag.PAL D
+    setprop persist.log.tag.AGM D
+    write /proc/sys/kernel/printk "6 6 1 7"
+    loglevel 6
+
+on property:persist.yasvara.debug.logs=0
+    setprop persist.vendor.audio.pal.log.level 0
+    setprop persist.vendor.audio.agm.log.level 0
+    setprop persist.log.tag.PAL E
+    setprop persist.log.tag.AGM E
+    write /proc/sys/kernel/printk "4 4 1 4"
+    loglevel 4
+
+on property:sys.boot_completed=1 && property:persist.yasvara.debug.logs=1
+    write /proc/sys/kernel/printk "6 6 1 7"
+    loglevel 6
+
+# --- Pstore (/dev/pmsg0) logcat mirror ---
+on property:persist.yasvara.debug.pmsg=1
+    setprop persist.logd.pmsg 1
+
+on property:persist.yasvara.debug.pmsg=0
+    setprop persist.logd.pmsg 0
+
+# --- SurfaceFlinger transaction tracing ---
+on property:persist.yasvara.debug.sf_trace=1
+    setprop debug.sf.enable_transaction_tracing true
+
+on property:persist.yasvara.debug.sf_trace=0
+    setprop debug.sf.enable_transaction_tracing false
+
+# --- Profcollectd on-demand ---
+on property:persist.yasvara.debug.profcollect=1
+    setprop persist.profcollectd.enabled_override true
+    start profcollectd
+
+on property:persist.yasvara.debug.profcollect=0
+    setprop persist.profcollectd.enabled_override false
+    setprop persist.profcollectd.enabled false
+    stop profcollectd
