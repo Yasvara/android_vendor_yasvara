@@ -6,6 +6,7 @@ name = "pasang-core"
 version = "0.1.0"
 edition = "2021"
 description = "Zero-dependency Rust OTA engine, liblp CoW extent-aliasing planner, CrAU payload parser, and recovery shared core for Yasvara ROM"
+license = "Apache-2.0"
 
 [lib]
 name = "pasang_core"
