@@ -35,6 +35,16 @@ on property:persist.yasvara.debug.simpleperf=0
     setprop security.perf_harden 1
     setprop security.lower_kptr_restrict 0
 
+# --- On-demand logd ---
+# logd always starts at `on init` (persist props from /data are not readable yet at
+# that point), then stops as soon as the persisted toggle is loaded with value 0.
+# Default (property unset) is ON; toggle from Laras (Lab > Advanced > Debug tools).
+on property:persist.yasvara.debug.logging=0
+    stop logd
+
+on property:persist.yasvara.debug.logging=1
+    start logd
+
 # --- Verbose audio HAL (PAL/AGM) & kernel printk loglevel ---
 on property:persist.yasvara.debug.logs=1
     setprop persist.vendor.audio.pal.log.level 1
