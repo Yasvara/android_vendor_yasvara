@@ -83,6 +83,7 @@
 #include <inttypes.h>
 
 #include "drm_utils.h"
+#include "yasvara_drm_rs.h"
 #include "drm_property.h"
 #include "drm_connector.h"
 
@@ -383,6 +384,14 @@ static inline vector<uint64_t> GetBitClkRates(const string &bitclk_rates) {
   return dyn_bitclk_list;
 }
 
+static inline bool ParseConnectorI32(const string &s, int32_t *out, const char *key) {
+  if (yas_parse_i32(reinterpret_cast<const uint8_t *>(s.data()), s.size(), out)) {
+    return true;
+  }
+  DRM_LOGW("Ignoring invalid %s token: '%s'", key, s.c_str());
+  return false;
+}
+
 static inline vector<uint32_t> GetFpValues(const string &fp_list) {
   stringstream line(fp_list);
   string fp {};
@@ -390,7 +399,10 @@ static inline vector<uint32_t> GetFpValues(const string &fp_list) {
 
   DRM_LOGI("Setting dynamic fp list: %s", fp_list.c_str());
   while (line >> fp) {
-    dyn_fp_list.emplace_back(std::stoi(fp));
+    int32_t parsed_fp = 0;
+    if (ParseConnectorI32(fp, &parsed_fp, "dyn_fp_list")) {
+      dyn_fp_list.emplace_back(static_cast<uint32_t>(parsed_fp));
+    }
   }
 
   return dyn_fp_list;
@@ -742,7 +754,10 @@ void DRMConnector::ParseCapabilities(uint64_t blob_id, DRMConnectorInfo *info) {
       ParseFormats(line.erase(0, pixel_formats.length()), &formats_supported);
       info->formats_supported = move(formats_supported);
     } else if (line.find(max_linewidth) != string::npos) {
-      info->max_linewidth = std::stoi(string(line, max_linewidth.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, max_linewidth.length()), &v, "max_linewidth")) {
+        info->max_linewidth = v;
+      }
     } else if (line.find(display_type) != string::npos) {
       info->is_primary = (string(line, display_type.length()) == "primary");
     } else if (line.find(panel_name) != string::npos) {
@@ -763,17 +778,29 @@ void DRMConnector::ParseCapabilities(uint64_t blob_id, DRMConnectorInfo *info) {
     } else if (line.find(qsync_support) != string::npos) {
       info->qsync_support = (string(line, qsync_support.length()) == "true");
     } else if (line.find(qsync_fps) != string::npos) {
-      info->qsync_fps = std::stoi(string(line, qsync_fps.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, qsync_fps.length()), &v, "qsync_fps")) {
+        info->qsync_fps = v;
+      }
     } else if (line.find(wb_ubwc) != string::npos) {
       info->is_wb_ubwc_supported = true;
     } else if (line.find(dyn_bitclk_support) != string::npos) {
       info->dyn_bitclk_support = (string(line, dyn_bitclk_support.length()) == "true");
     } else if (line.find(has_cwb_dither) != string::npos) {
-      info->has_cwb_dither = std::stoi(string(line, has_cwb_dither.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, has_cwb_dither.length()), &v, "has_cwb_dither")) {
+        info->has_cwb_dither = v;
+      }
     } else if (line.find(max_os_brightness) != string::npos) {
-      info->max_os_brightness = std::stoi(string(line, max_os_brightness.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, max_os_brightness.length()), &v, "max_os_brightness")) {
+        info->max_os_brightness = v;
+      }
     } else if (line.find(max_panel_backlight) != string::npos) {
-      info->max_panel_backlight = std::stoi(string(line, max_panel_backlight.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, max_panel_backlight.length()), &v, "max_panel_backlight")) {
+        info->max_panel_backlight = v;
+      }
     } else if (line.find(backlight_type) != string::npos) {
       if (string(line, backlight_type.length()) == "dcs") {
         info->backlight_type = string(line, backlight_type.length());
@@ -783,7 +810,10 @@ void DRMConnector::ParseCapabilities(uint64_t blob_id, DRMConnectorInfo *info) {
     } else if (line.find(dpu_ctl_op_sync) != string::npos) {
       info->dpu_ctl_op_sync = (string(line, dpu_ctl_op_sync.length()) == "true");
     } else if (line.find(has_cac_loopback) != string::npos) {
-      info->has_cac_loopback = std::stoi(string(line, has_cac_loopback.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, has_cac_loopback.length()), &v, "has_cac_loopback")) {
+        info->has_cac_loopback = v;
+      }
     } else if (line.find(dms_type) != string::npos) {
       info->dms_type = DMSType::DMS_VID_DISABLED;
       if (string(line, dms_type.length()) == "dms-vid-seamless") {
@@ -895,8 +925,10 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
       mode_item->sub_modes.push_back(submode);
       submode_item = &mode_item->sub_modes.at(submode_index++);
     } else if (line.find(preferred_submode_string) != string::npos) {
-      mode_item->curr_submode_index =
-                 std::stoi(string(line, preferred_submode_string.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, preferred_submode_string.length()), &v, "preferred_submode")) {
+        mode_item->curr_submode_index = v;
+      }
     } else if (line.find(topology) != string::npos) {
       if (!submode_item) {
         DRMSubModeInfo submode = {};
@@ -906,21 +938,45 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
       }
       submode_item->topology = GetTopologyEnum(string(line, topology.length()));
     } else if (line.find(pu_num_roi) != string::npos) {
-      mode_item->num_roi = std::stoi(string(line, pu_num_roi.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_num_roi.length()), &v, "num_roi")) {
+        mode_item->num_roi = v;
+      }
     } else if (line.find(pu_xstart) != string::npos) {
-      mode_item->xstart = std::stoi(string(line, pu_xstart.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_xstart.length()), &v, "xstart")) {
+        mode_item->xstart = v;
+      }
     } else if (line.find(pu_ystart) != string::npos) {
-      mode_item->ystart = std::stoi(string(line, pu_ystart.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_ystart.length()), &v, "ystart")) {
+        mode_item->ystart = v;
+      }
     } else if (line.find(pu_walign) != string::npos) {
-      mode_item->walign = std::stoi(string(line, pu_walign.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_walign.length()), &v, "walign")) {
+        mode_item->walign = v;
+      }
     } else if (line.find(pu_halign) != string::npos) {
-      mode_item->halign = std::stoi(string(line, pu_halign.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_halign.length()), &v, "halign")) {
+        mode_item->halign = v;
+      }
     } else if (line.find(pu_wmin) != string::npos) {
-      mode_item->wmin = std::stoi(string(line, pu_wmin.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_wmin.length()), &v, "wmin")) {
+        mode_item->wmin = v;
+      }
     } else if (line.find(pu_hmin) != string::npos) {
-      mode_item->hmin = std::stoi(string(line, pu_hmin.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_hmin.length()), &v, "hmin")) {
+        mode_item->hmin = v;
+      }
     } else if (line.find(pu_roimerge) != string::npos) {
-      mode_item->roi_merge = std::stoi(string(line, pu_roimerge.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pu_roimerge.length()), &v, "roi_merge")) {
+        mode_item->roi_merge = v;
+      }
     } else if (size_t key_start = line.find_first_not_of(" \t");
                key_start != string::npos &&
                line.compare(key_start, bit_clk_rate.length(), bit_clk_rate) == 0) {
@@ -932,13 +988,25 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
         DRM_LOGW("Ignoring invalid bit_clk_rate line: '%s'", line.c_str());
       }
     } else if (line.find(mdp_transfer_time_us) != string::npos) {
-      mode_item->transfer_time_us = std::stoi(string(line, mdp_transfer_time_us.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, mdp_transfer_time_us.length()), &v, "transfer_time_us")) {
+        mode_item->transfer_time_us = v;
+      }
     } else if (line.find(mdp_transfer_time_us_min) != string::npos) {
-      mode_item->transfer_time_us_min = std::stoi(string(line, mdp_transfer_time_us_min.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, mdp_transfer_time_us_min.length()), &v, "transfer_time_us_min")) {
+        mode_item->transfer_time_us_min = v;
+      }
     } else if (line.find(mdp_transfer_time_us_max) != string::npos) {
-      mode_item->transfer_time_us_max = std::stoi(string(line, mdp_transfer_time_us_max.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, mdp_transfer_time_us_max.length()), &v, "transfer_time_us_max")) {
+        mode_item->transfer_time_us_max = v;
+      }
     } else if (line.find(allowed_mode_switch) != string::npos) {
-      mode_item->allowed_mode_switch = std::stoi(string(line, allowed_mode_switch.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, allowed_mode_switch.length()), &v, "allowed_mode_switch")) {
+        mode_item->allowed_mode_switch = v;
+      }
     } else if (line.find(panel_mode_caps) != string::npos) {
       if (!submode_item) {
         DRMSubModeInfo submode = {};
@@ -946,13 +1014,25 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
         submode_item = &mode_item->sub_modes.at(submode_index++);
         submode_index = 0;
       }
-      submode_item->panel_mode_caps = std::stoi(string(line, panel_mode_caps.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, panel_mode_caps.length()), &v, "panel_mode_caps")) {
+        submode_item->panel_mode_caps = v;
+      }
     } else if (line.find(has_cwb_crop) != string::npos) {
-      mode_item->has_cwb_crop = std::stoi(string(line, has_cwb_crop.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, has_cwb_crop.length()), &v, "has_cwb_crop")) {
+        mode_item->has_cwb_crop = v;
+      }
     } else if (line.find(has_dedicated_cwb_support) != string::npos) {
-      mode_item->has_dedicated_cwb = std::stoi(string(line, has_dedicated_cwb_support.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, has_dedicated_cwb_support.length()), &v, "has_dedicated_cwb")) {
+        mode_item->has_dedicated_cwb = v;
+      }
     } else if (line.find(max_cwb) != string::npos) {
-      mode_item->max_cwb = std::stoi(string(line, max_cwb.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, max_cwb.length()), &v, "max_cwb")) {
+        mode_item->max_cwb = v;
+      }
     } else if (line.find(dyn_bitclk_list) != string::npos) {
       if (!submode_item) {
         DRMSubModeInfo submode = {};
@@ -982,9 +1062,15 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
         submode_item = &mode_item->sub_modes.at(submode_index++);
         submode_index = 0;
       }
-      submode_item->panel_compression_mode = std::stoi(string(line, compression_mode.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, compression_mode.length()), &v, "panel_compression_mode")) {
+        submode_item->panel_compression_mode = v;
+      }
     } else if (line.find(qsync_min_fps) != string::npos) {
-      mode_item->qsync_min_fps = std::stoi(string(line, qsync_min_fps.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, qsync_min_fps.length()), &v, "qsync_min_fps")) {
+        mode_item->qsync_min_fps = v;
+      }
     } else if (line.find(bpp_mode) != string::npos) {
       if (!submode_item) {
         DRMSubModeInfo submode = {};
@@ -992,13 +1078,25 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
         submode_item = &mode_item->sub_modes.at(submode_index++);
         submode_index = 0;
       }
-      submode_item->bpp_mode = std::stoi(string(line, bpp_mode.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, bpp_mode.length()), &v, "bpp_mode")) {
+        submode_item->bpp_mode = v;
+      }
     } else if (line.find(avr_step_fps) != string::npos) {
-      mode_item->avr_step_fps = std::stoi(string(line, avr_step_fps.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, avr_step_fps.length()), &v, "avr_step_fps")) {
+        mode_item->avr_step_fps = v;
+      }
     } else if (line.find(early_ept_timeout) != string::npos) {
-      mode_item->early_ept_timeout = std::stoi(string(line, early_ept_timeout.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, early_ept_timeout.length()), &v, "early_ept_timeout")) {
+        mode_item->early_ept_timeout = v;
+      }
     } else if (line.find(vhm_support) != string::npos) {
-      mode_item->vhm_support = (std::stoi(string(line, vhm_support.length())) == 1);
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, vhm_support.length()), &v, "vhm_support")) {
+        mode_item->vhm_support = (v == 1);
+      }
     } else if (line.find(pixel_clk_khz) != string::npos) {
       if (!submode_item) {
         DRMSubModeInfo submode = {};
@@ -1006,7 +1104,10 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
         submode_item = &mode_item->sub_modes.at(submode_index++);
         submode_index = 0;
       }
-      submode_item->pixel_clk_khz = std::stoi(string(line, pixel_clk_khz.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, pixel_clk_khz.length()), &v, "pixel_clk_khz")) {
+        submode_item->pixel_clk_khz = v;
+      }
     }
   }
 
@@ -1251,13 +1352,25 @@ void DRMConnector::ParseMiModeProperties(uint64_t blob_id, DRMConnectorInfo *inf
       }
       mode_item = &info->modes.at(index++);
     } else if (line.find(timing_refresh_rate) != string::npos) {
-      mode_item->timing_refresh_rate = std::stoi(string(line, timing_refresh_rate.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, timing_refresh_rate.length()), &v, "timing_refresh_rate")) {
+        mode_item->timing_refresh_rate = v;
+      }
     } else if (line.find(ddic_mode) != string::npos) {
-      mode_item->ddic_mode = std::stoi(string(line, ddic_mode.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, ddic_mode.length()), &v, "ddic_mode")) {
+        mode_item->ddic_mode = v;
+      }
     } else if (line.find(sf_refresh_rate) != string::npos) {
-      mode_item->sf_refresh_rate = std::stoi(string(line, sf_refresh_rate.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, sf_refresh_rate.length()), &v, "sf_refresh_rate")) {
+        mode_item->sf_refresh_rate = v;
+      }
     } else if (line.find(ddic_min_refresh_rate) != string::npos) {
-      mode_item->ddic_min_refresh_rate = std::stoi(string(line, ddic_min_refresh_rate.length()));
+      int32_t v = 0;
+      if (ParseConnectorI32(string(line, ddic_min_refresh_rate.length()), &v, "ddic_min_refresh_rate")) {
+        mode_item->ddic_min_refresh_rate = v;
+      }
     }
   }
 

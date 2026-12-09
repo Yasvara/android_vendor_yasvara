@@ -41,6 +41,7 @@
 #include <drm_logger.h>
 #include <drm/drm_fourcc.h>
 #include <string.h>
+#include <cstring>
 
 #include <algorithm>
 #include <map>
@@ -870,7 +871,15 @@ void DRMCrtc::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
       uint64_t dest_scaler = va_arg(args, uint64_t);
       sde_drm_dest_scaler_data *ds_data = reinterpret_cast<sde_drm_dest_scaler_data *>
                                            (dest_scaler);
+#ifndef SDM_VIRTUAL_DRIVER
+      if ((blob_staging_valid_ & kCrtcBlobDestScaler) &&
+          std::memcmp(&dest_scale_data_, ds_data, sizeof(sde_drm_dest_scaler_data)) == 0) {
+        break;
+      }
+#endif
       dest_scale_data_ = *ds_data;
+      blob_staging_valid_ |= kCrtcBlobDestScaler;
+      blob_dirty_ |= kCrtcBlobDestScaler;
       AddCachedProperty(req, obj_id, prop_id,
                   reinterpret_cast<uint64_t>(&dest_scale_data_), false /* cache */,
                   prop_cache_);
@@ -944,6 +953,7 @@ void DRMCrtc::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
 
     case DRMOps::CRTC_RESET_CACHE: {
       yas_prop_cache_clear(&prop_cache_);
+      ClearBlobCache();
     } break;
 
     case DRMOps::CRTC_SET_UBWC_CLK: {
@@ -962,6 +972,48 @@ void DRMCrtc::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
   }
 }
 
+void DRMCrtc::CommitBlobCache() {
+  if (!blob_dirty_) {
+    return;
+  }
+#ifdef SDE_MAX_ROI_V1
+  if (blob_dirty_ & kCrtcBlobRoi) committed_roi_v1_ = roi_v1_;
+#endif
+#if defined SDE_MAX_DIM_LAYERS
+  if (blob_dirty_ & kCrtcBlobDimStages) committed_dim_layer_v1_ = drm_dim_layer_v1_;
+#endif
+  if (blob_dirty_ & kCrtcBlobDestScaler) committed_dest_scale_data_ = dest_scale_data_;
+  if (blob_dirty_ & kCrtcBlobNoiseLayer) committed_noise_layer_v1_ = drm_noise_layer_v1_;
+  blob_committed_valid_ = blob_staging_valid_;
+  blob_committed_enabled_ = blob_staging_enabled_;
+  blob_dirty_ = 0;
+}
+
+void DRMCrtc::RollbackBlobCache() {
+  if (!blob_dirty_) {
+    return;
+  }
+#ifdef SDE_MAX_ROI_V1
+  if (blob_dirty_ & kCrtcBlobRoi) roi_v1_ = committed_roi_v1_;
+#endif
+#if defined SDE_MAX_DIM_LAYERS
+  if (blob_dirty_ & kCrtcBlobDimStages) drm_dim_layer_v1_ = committed_dim_layer_v1_;
+#endif
+  if (blob_dirty_ & kCrtcBlobDestScaler) dest_scale_data_ = committed_dest_scale_data_;
+  if (blob_dirty_ & kCrtcBlobNoiseLayer) drm_noise_layer_v1_ = committed_noise_layer_v1_;
+  blob_staging_valid_ = blob_committed_valid_;
+  blob_staging_enabled_ = blob_committed_enabled_;
+  blob_dirty_ = 0;
+}
+
+void DRMCrtc::ClearBlobCache() {
+  blob_staging_valid_ = 0;
+  blob_committed_valid_ = 0;
+  blob_dirty_ = 0;
+  blob_staging_enabled_ = 0;
+  blob_committed_enabled_ = 0;
+}
+
 void DRMCrtc::SetROI(drmModeAtomicReq *req, uint32_t obj_id, uint32_t num_roi, DRMRect *crtc_rois,
                      DRMRect *spr_rois) {
 #ifdef SDE_MAX_ROI_V1
@@ -969,31 +1021,49 @@ void DRMCrtc::SetROI(drmModeAtomicReq *req, uint32_t obj_id, uint32_t num_roi, D
     return;
   }
   if (!num_roi || !crtc_rois || !spr_rois) {
+#ifndef SDM_VIRTUAL_DRIVER
+    if ((blob_staging_valid_ & kCrtcBlobRoi) && !(blob_staging_enabled_ & kCrtcBlobRoi)) {
+      return;
+    }
+#endif
+    blob_staging_valid_ |= kCrtcBlobRoi;
+    blob_staging_enabled_ &= ~kCrtcBlobRoi;
+    blob_dirty_ |= kCrtcBlobRoi;
     AddCachedProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::ROI_V1),
                 0, false /* cache */, prop_cache_);
     DRM_LOGD("CRTC ROI is set to NULL to indicate full frame update");
     return;
   }
-  memset(&roi_v1_, 0, sizeof(roi_v1_));
-  roi_v1_.num_rects = num_roi;
+  sde_drm_roi_v1 next_roi = {};
+  next_roi.num_rects = num_roi;
 
   for (uint32_t i = 0; i < num_roi; i++) {
-    roi_v1_.roi[i].x1 = crtc_rois[i].left;
-    roi_v1_.roi[i].x2 = crtc_rois[i].right;
-    roi_v1_.roi[i].y1 = crtc_rois[i].top;
-    roi_v1_.roi[i].y2 = crtc_rois[i].bottom;
+    next_roi.roi[i].x1 = crtc_rois[i].left;
+    next_roi.roi[i].x2 = crtc_rois[i].right;
+    next_roi.roi[i].y1 = crtc_rois[i].top;
+    next_roi.roi[i].y2 = crtc_rois[i].bottom;
     DRM_LOGD("CRTC %d, ROI[l,t,b,r][%d %d %d %d]", obj_id,
-             roi_v1_.roi[i].x1, roi_v1_.roi[i].y1, roi_v1_.roi[i].x2, roi_v1_.roi[i].y2);
+             next_roi.roi[i].x1, next_roi.roi[i].y1, next_roi.roi[i].x2, next_roi.roi[i].y2);
 #ifdef SDE_DRM_SPR_ROI
-    roi_v1_.roi_feature_flags = SDE_DRM_ROI_SPR_FLAG_EN;
-    roi_v1_.spr_roi[i].x1 = spr_rois[i].left;
-    roi_v1_.spr_roi[i].x2 = spr_rois[i].right;
-    roi_v1_.spr_roi[i].y1 = spr_rois[i].top;
-    roi_v1_.spr_roi[i].y2 = spr_rois[i].bottom;
-    DRM_LOGD("CRTC %d, SPR ROI[l,t,b,r][%d %d %d %d]", obj_id, roi_v1_.spr_roi[i].x1,
-             roi_v1_.spr_roi[i].y1, roi_v1_.spr_roi[i].x2, roi_v1_.spr_roi[i].y2);
+    next_roi.roi_feature_flags = SDE_DRM_ROI_SPR_FLAG_EN;
+    next_roi.spr_roi[i].x1 = spr_rois[i].left;
+    next_roi.spr_roi[i].x2 = spr_rois[i].right;
+    next_roi.spr_roi[i].y1 = spr_rois[i].top;
+    next_roi.spr_roi[i].y2 = spr_rois[i].bottom;
+    DRM_LOGD("CRTC %d, SPR ROI[l,t,b,r][%d %d %d %d]", obj_id, next_roi.spr_roi[i].x1,
+             next_roi.spr_roi[i].y1, next_roi.spr_roi[i].x2, next_roi.spr_roi[i].y2);
 #endif
   }
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kCrtcBlobRoi) && (blob_staging_enabled_ & kCrtcBlobRoi) &&
+      std::memcmp(&roi_v1_, &next_roi, sizeof(roi_v1_)) == 0) {
+    return;
+  }
+#endif
+  roi_v1_ = next_roi;
+  blob_staging_valid_ |= kCrtcBlobRoi;
+  blob_staging_enabled_ |= kCrtcBlobRoi;
+  blob_dirty_ |= kCrtcBlobRoi;
   AddCachedProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::ROI_V1),
               reinterpret_cast<uint64_t>(&roi_v1_), false /* cache */, prop_cache_);
 #endif
@@ -1003,47 +1073,61 @@ void DRMCrtc::SetSolidfillStages(drmModeAtomicReq *req, uint32_t obj_id,
                                  const std::vector<DRMSolidfillStage> *solid_fills) {
 #if defined SDE_MAX_DIM_LAYERS
   const uint32_t count = solid_fills->size();
-  if (count == 0) {
-    if (last_solidfill_nonzero_) {
-      memset(&drm_dim_layer_v1_, 0, sizeof(drm_dim_layer_v1_));
-      last_solidfill_nonzero_ = false;
-    }
-  } else {
-    memset(&drm_dim_layer_v1_, 0, sizeof(drm_dim_layer_v1_));
-    last_solidfill_nonzero_ = true;
+#ifndef SDM_VIRTUAL_DRIVER
+  if (count == 0 && (blob_staging_valid_ & kCrtcBlobDimStages) &&
+      !(blob_staging_enabled_ & kCrtcBlobDimStages)) {
+    return;
   }
+#endif
+  sde_drm_dim_layer_v1 next_dim = {};
   uint32_t shift;
 
-  drm_dim_layer_v1_.num_layers = count;
+  next_dim.num_layers = count;
   for (uint32_t i = 0; i < count; i++) {
     const DRMSolidfillStage &sf = solid_fills->at(i);
     float plane_alpha = (sf.plane_alpha / 65535.0f);
-    drm_dim_layer_v1_.layer_cfg[i].stage = sf.z_order;
-    drm_dim_layer_v1_.layer_cfg[i].rect.x1 = (uint16_t)sf.bounding_rect.left;
-    drm_dim_layer_v1_.layer_cfg[i].rect.y1 = (uint16_t)sf.bounding_rect.top;
-    drm_dim_layer_v1_.layer_cfg[i].rect.x2 = (uint16_t)sf.bounding_rect.right;
-    drm_dim_layer_v1_.layer_cfg[i].rect.y2 = (uint16_t)sf.bounding_rect.bottom;
-    drm_dim_layer_v1_.layer_cfg[i].flags =
+    next_dim.layer_cfg[i].stage = sf.z_order;
+    next_dim.layer_cfg[i].rect.x1 = (uint16_t)sf.bounding_rect.left;
+    next_dim.layer_cfg[i].rect.y1 = (uint16_t)sf.bounding_rect.top;
+    next_dim.layer_cfg[i].rect.x2 = (uint16_t)sf.bounding_rect.right;
+    next_dim.layer_cfg[i].rect.y2 = (uint16_t)sf.bounding_rect.bottom;
+    next_dim.layer_cfg[i].flags =
       sf.is_exclusion_rect ? SDE_DRM_DIM_LAYER_EXCLUSIVE : SDE_DRM_DIM_LAYER_INCLUSIVE;
 
     // @sde_mdss_color: expects in [g b r a] order where as till now solidfill is in [a r g b].
     // As no support for passing plane alpha, Multiply Alpha color component with plane_alpa.
     shift = kSolidFillHwBitDepth - sf.color_bit_depth;
-    drm_dim_layer_v1_.layer_cfg[i].color_fill.color_0 = (sf.green & 0x3FF) << shift;
-    drm_dim_layer_v1_.layer_cfg[i].color_fill.color_1 = (sf.blue & 0x3FF) << shift;
-    drm_dim_layer_v1_.layer_cfg[i].color_fill.color_2 = (sf.red & 0x3FF) << shift;
+    next_dim.layer_cfg[i].color_fill.color_0 = (sf.green & 0x3FF) << shift;
+    next_dim.layer_cfg[i].color_fill.color_1 = (sf.blue & 0x3FF) << shift;
+    next_dim.layer_cfg[i].color_fill.color_2 = (sf.red & 0x3FF) << shift;
     // alpha is set as 8 or 16 bit depending on range max
     if (alpha_range_.second == UINT8_MAX) {
       uint32_t alpha = (sf.color_bit_depth == 8) ? sf.alpha : sf.alpha >> 8;
-      drm_dim_layer_v1_.layer_cfg[i].color_fill.color_3 = (uint32_t)((alpha & 0xFF) * plane_alpha);
+      next_dim.layer_cfg[i].color_fill.color_3 = (uint32_t)((alpha & 0xFF) * plane_alpha);
     } else {
       uint32_t alpha = (sf.color_bit_depth == 8) ? (sf.alpha << 8) + sf.alpha : sf.alpha;
-      drm_dim_layer_v1_.layer_cfg[i].color_fill.color_3 =
+      next_dim.layer_cfg[i].color_fill.color_3 =
           (uint32_t)((alpha & 0xFFFF) * plane_alpha);
     }
     DRM_LOGD("CRTC %d: Set solid fill alpha %d", obj_id,
-             drm_dim_layer_v1_.layer_cfg[i].color_fill.color_3);
+             next_dim.layer_cfg[i].color_fill.color_3);
   }
+#ifndef SDM_VIRTUAL_DRIVER
+  if (count > 0 && (blob_staging_valid_ & kCrtcBlobDimStages) &&
+      (blob_staging_enabled_ & kCrtcBlobDimStages) &&
+      std::memcmp(&drm_dim_layer_v1_, &next_dim, sizeof(drm_dim_layer_v1_)) == 0) {
+    return;
+  }
+#endif
+  drm_dim_layer_v1_ = next_dim;
+  last_solidfill_nonzero_ = (count != 0);
+  blob_staging_valid_ |= kCrtcBlobDimStages;
+  if (count != 0) {
+    blob_staging_enabled_ |= kCrtcBlobDimStages;
+  } else {
+    blob_staging_enabled_ &= ~kCrtcBlobDimStages;
+  }
+  blob_dirty_ |= kCrtcBlobDimStages;
   AddCachedProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::DIM_STAGES_V1),
               reinterpret_cast<uint64_t> (&drm_dim_layer_v1_), false /* cache */,
               prop_cache_);
@@ -1052,25 +1136,44 @@ void DRMCrtc::SetSolidfillStages(drmModeAtomicReq *req, uint32_t obj_id,
 
 void DRMCrtc::SetNoiseLayerConfig(drmModeAtomicReq *req, uint32_t obj_id,
                                  const DRMNoiseLayerConfig *noise_cfg) {
+#ifndef SDM_VIRTUAL_DRIVER
+  if (!noise_cfg->enable && (blob_staging_valid_ & kCrtcBlobNoiseLayer) &&
+      !(blob_staging_enabled_ & kCrtcBlobNoiseLayer)) {
+    return;
+  }
+#endif
   drm_msm_noise_layer_cfg *cfg = nullptr;
-  drm_noise_layer_v1_ = {};
+  drm_msm_noise_layer_cfg next_noise = {};
   if (noise_cfg->enable) {
-    drm_noise_layer_v1_.flags = noise_cfg->temporal_en ? DRM_NOISE_TEMPORAL_FLAG : 0;
-    drm_noise_layer_v1_.zposn = noise_cfg->zpos_noise;
-    drm_noise_layer_v1_.zposattn = noise_cfg->zpos_attn;
-    drm_noise_layer_v1_.strength = noise_cfg->noise_strength;
+    next_noise.flags = noise_cfg->temporal_en ? DRM_NOISE_TEMPORAL_FLAG : 0;
+    next_noise.zposn = noise_cfg->zpos_noise;
+    next_noise.zposattn = noise_cfg->zpos_attn;
+    next_noise.strength = noise_cfg->noise_strength;
     // set noise alpha and attn to 16 bit if range max is not UINT8_MAX
     // TODO(user): invert and reset when attn factor and alpha noise is given as 16 bit
-    drm_noise_layer_v1_.attn_factor = (alpha_range_.second == UINT8_MAX)
-                                          ? noise_cfg->attn_factor
-                                          : (noise_cfg->attn_factor << 8) + noise_cfg->attn_factor;
-    drm_noise_layer_v1_.alpha_noise = (alpha_range_.second == UINT8_MAX)
-                                          ? noise_cfg->alpha_noise
-                                          : (noise_cfg->alpha_noise << 8) + noise_cfg->alpha_noise;
+    next_noise.attn_factor = (alpha_range_.second == UINT8_MAX)
+                                 ? noise_cfg->attn_factor
+                                 : (noise_cfg->attn_factor << 8) + noise_cfg->attn_factor;
+    next_noise.alpha_noise = (alpha_range_.second == UINT8_MAX)
+                                 ? noise_cfg->alpha_noise
+                                 : (noise_cfg->alpha_noise << 8) + noise_cfg->alpha_noise;
+#ifndef SDM_VIRTUAL_DRIVER
+    if ((blob_staging_valid_ & kCrtcBlobNoiseLayer) &&
+        (blob_staging_enabled_ & kCrtcBlobNoiseLayer) &&
+        std::memcmp(&drm_noise_layer_v1_, &next_noise, sizeof(drm_noise_layer_v1_)) == 0) {
+      return;
+    }
+#endif
+    drm_noise_layer_v1_ = next_noise;
     DRM_LOGD("CRTC %d: Set noise attn %d alpha %d", obj_id, drm_noise_layer_v1_.attn_factor,
              drm_noise_layer_v1_.alpha_noise);
     cfg = &drm_noise_layer_v1_;
+    blob_staging_enabled_ |= kCrtcBlobNoiseLayer;
+  } else {
+    blob_staging_enabled_ &= ~kCrtcBlobNoiseLayer;
   }
+  blob_staging_valid_ |= kCrtcBlobNoiseLayer;
+  blob_dirty_ |= kCrtcBlobNoiseLayer;
   AddCachedProperty(req, obj_id, prop_mgr_.GetPropertyId(DRMProperty::NOISE_LAYER_V1),
               reinterpret_cast<uint64_t>(cfg), false /* cache */, prop_cache_);
 }
@@ -1110,8 +1213,10 @@ void DRMCrtc::PostCommit(bool success) {
       is_lut_configured_ = true;
     }
     yas_prop_cache_commit(&prop_cache_);
+    CommitBlobCache();
   } else {
     yas_prop_cache_rollback(&prop_cache_);
+    RollbackBlobCache();
   }
 }
 
@@ -1121,6 +1226,7 @@ void DRMCrtc::PostValidate(bool success) {
   }
 
   yas_prop_cache_rollback(&prop_cache_);
+  RollbackBlobCache();
 }
 
 void DRMCrtc::ClearVotesCache() {

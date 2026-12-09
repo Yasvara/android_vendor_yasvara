@@ -83,6 +83,7 @@
 #include <algorithm>
 
 #include "drm_utils.h"
+#include "yasvara_drm_rs.h"
 #include "drm_plane.h"
 #include "drm_property.h"
 
@@ -715,6 +716,30 @@ DRMPlane::~DRMPlane() {
   drmModeFreePlane(drm_plane_);
 }
 
+static inline bool ParsePlaneI32(const string &s, int32_t *out, const char *key) {
+  if (yas_parse_i32(reinterpret_cast<const uint8_t *>(s.data()), s.size(), out)) {
+    return true;
+  }
+  DRM_LOGW("Ignoring invalid %s token: '%s'", key, s.c_str());
+  return false;
+}
+
+static inline bool ParsePlaneU64(const string &s, uint64_t *out, const char *key) {
+  if (yas_parse_u64(reinterpret_cast<const uint8_t *>(s.data()), s.size(), out)) {
+    return true;
+  }
+  DRM_LOGW("Ignoring invalid %s token: '%s'", key, s.c_str());
+  return false;
+}
+
+static inline bool ParsePlaneF32(const string &s, float *out, const char *key) {
+  if (yas_parse_f32(reinterpret_cast<const uint8_t *>(s.data()), s.size(), out)) {
+    return true;
+  }
+  DRM_LOGW("Ignoring invalid %s token: '%s'", key, s.c_str());
+  return false;
+}
+
 void DRMPlane::GetTypeInfo(const PropertyMap &prop_map) {
   uint64_t blob_id = 0;
   drmModePropertyRes *prop = nullptr;
@@ -786,47 +811,100 @@ void DRMPlane::GetTypeInfo(const PropertyMap &prop_map) {
       ParseFormats(line.erase(0, pixel_formats.length()), &formats_supported);
       info->formats_supported = std::move(formats_supported);
     } else if (line.find(max_linewidth) != string::npos) {
-      info->max_linewidth = std::stoi(line.erase(0, max_linewidth.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, max_linewidth.length()), &v, "max_linewidth")) {
+        info->max_linewidth = v;
+      }
     } else if (line.find(max_upscale) != string::npos) {
-      info->max_upscale = std::stoi(line.erase(0, max_upscale.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, max_upscale.length()), &v, "max_upscale")) {
+        info->max_upscale = v;
+      }
     } else if (line.find(max_downscale) != string::npos) {
-      info->max_downscale = std::stoi(line.erase(0, max_downscale.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, max_downscale.length()), &v, "max_downscale")) {
+        info->max_downscale = v;
+      }
     } else if (line.find(max_horizontal_deci) != string::npos) {
-      info->max_horizontal_deci = std::stoi(line.erase(0, max_horizontal_deci.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, max_horizontal_deci.length()), &v, "max_horizontal_deci")) {
+        info->max_horizontal_deci = v;
+      }
     } else if (line.find(max_vertical_deci) != string::npos) {
-      info->max_vertical_deci = std::stoi(line.erase(0, max_vertical_deci.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, max_vertical_deci.length()), &v, "max_vertical_deci")) {
+        info->max_vertical_deci = v;
+      }
     } else if (line.find(master_plane_id) != string::npos) {
-      info->master_plane_id = std::stoi(line.erase(0, master_plane_id.length()));
-      DRM_LOGI("info->master_plane_id: detected master_plane=%d", info->master_plane_id);
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, master_plane_id.length()), &v, "master_plane_id")) {
+        info->master_plane_id = v;
+        DRM_LOGI("info->master_plane_id: detected master_plane=%d", info->master_plane_id);
+      }
     } else if (line.find(max_pipe_bw) != string::npos) {
-      info->max_pipe_bandwidth = std::stoull(line.erase(0, max_pipe_bw.length()));
+      uint64_t v = 0;
+      if (ParsePlaneU64(line.erase(0, max_pipe_bw.length()), &v, "max_pipe_bw")) {
+        info->max_pipe_bandwidth = v;
+      }
     } else if (line.find(max_pipe_bw_high) != string::npos) {
-      info->max_pipe_bandwidth_high = std::stoull(line.erase(0, max_pipe_bw_high.length()));
+      uint64_t v = 0;
+      if (ParsePlaneU64(line.erase(0, max_pipe_bw_high.length()), &v, "max_pipe_bw_high")) {
+        info->max_pipe_bandwidth_high = v;
+      }
     } else if (line.find(scaler_version) != string::npos) {
-      info->qseed3_version =
-        PopulateQseedStepVersion(std::stoi(line.erase(0, scaler_version.length())));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, scaler_version.length()), &v, "scaler_version")) {
+        info->qseed3_version = PopulateQseedStepVersion(v);
+      }
     } else if (line.find(block_sec_ui) != string::npos) {
-      info->block_sec_ui = !!(std::stoi(line.erase(0, block_sec_ui.length())));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, block_sec_ui.length()), &v, "block_sec_ui")) {
+        info->block_sec_ui = !!v;
+      }
     } else if (line.find(true_inline_rot_rev) != string::npos) {
-      info->inrot_version =
-        PopulateInlineRotationVersion(std::stoi(line.erase(0, true_inline_rot_rev.length())));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, true_inline_rot_rev.length()), &v, "true_inline_rot_rev")) {
+        info->inrot_version = PopulateInlineRotationVersion(v);
+      }
     } else if (line.find(true_inline_dwnscale_rt_numerator) != string::npos) {
-      info->true_inline_dwnscale_rt_num = std::stof(line.erase(0,
-        true_inline_dwnscale_rt_numerator.length()));
+      float v = 0.0f;
+      if (ParsePlaneF32(line.erase(0, true_inline_dwnscale_rt_numerator.length()), &v,
+                        "true_inline_dwnscale_rt_num")) {
+        info->true_inline_dwnscale_rt_num = v;
+      }
     } else if (line.find(true_inline_dwnscale_rt_denominator) != string::npos) {
-      info->true_inline_dwnscale_rt_denom = std::stof(line.erase(0,
-        true_inline_dwnscale_rt_denominator.length()));
+      float v = 0.0f;
+      if (ParsePlaneF32(line.erase(0, true_inline_dwnscale_rt_denominator.length()), &v,
+                        "true_inline_dwnscale_rt_denom")) {
+        info->true_inline_dwnscale_rt_denom = v;
+      }
     } else if (line.find(true_inline_max_height) != string::npos) {
-      info->max_rotation_linewidth = std::stoi(line.erase(0, true_inline_max_height.length()));
-    }  else if (line.find(pipe_idx) != string::npos) {
-      info->pipe_idx = std::stoi(line.erase(0, pipe_idx.length()));
-    }  else if (line.find(demura_block) != string::npos) {
-      info->demura_block_capability = std::stoi(line.erase(0, demura_block.length()));
-    }  else if (line.find(cac_mode) != string::npos) {
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, true_inline_max_height.length()), &v,
+                        "true_inline_max_height")) {
+        info->max_rotation_linewidth = v;
+      }
+    } else if (line.find(pipe_idx) != string::npos) {
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, pipe_idx.length()), &v, "pipe_idx")) {
+        info->pipe_idx = v;
+      }
+    } else if (line.find(demura_block) != string::npos) {
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, demura_block.length()), &v, "demura_block")) {
+        info->demura_block_capability = v;
+      }
+    } else if (line.find(cac_mode) != string::npos) {
       // Assign first four bits of cac mode to bitset
-      info->cac_mode = 0xF & std::stoi(line.erase(0, cac_mode.length()));
-    }  else if (line.find(cac_parent_rect) != string::npos) {
-      info->cac_parent_rect = std::stoi(line.erase(0, cac_parent_rect.length()));
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, cac_mode.length()), &v, "cac_mode")) {
+        info->cac_mode = 0xF & v;
+      }
+    } else if (line.find(cac_parent_rect) != string::npos) {
+      int32_t v = 0;
+      if (ParsePlaneI32(line.erase(0, cac_parent_rect.length()), &v, "cac_parent_rect")) {
+        info->cac_parent_rect = v;
+      }
     }
 
   }
@@ -1012,11 +1090,61 @@ bool DRMPlane::ConfigureScalerLUT(drmModeAtomicReq *req, uint32_t dir_lut_blob_i
   return true;
 }
 
+void DRMPlane::CommitBlobCache() {
+  if (!blob_dirty_) {
+    return;
+  }
+  if (blob_dirty_ & kBlobExclRect) committed_excl_rect_ = excl_rect_copy_;
+  if (blob_dirty_ & kBlobSrcRectExt) committed_src_rect_extn_ = src_rect_extn_copy_;
+  if (blob_dirty_ & kBlobDstRectExt) committed_dst_rect_extn_ = dst_rect_extn_copy_;
+  if (blob_dirty_ & kBlobImgSizeRect) committed_img_size_rect_ = img_size_rect_copy_;
+  if (blob_dirty_ & kBlobScalerV2) committed_scaler_v2_config_ = scaler_v2_config_copy_;
+  if (blob_dirty_ & kBlobCscV1) committed_csc_type_ = staging_csc_type_;
+  if (blob_dirty_ & kBlobDgmCscV1) committed_csc_config_ = csc_config_copy_;
+  blob_committed_valid_ = blob_staging_valid_;
+  blob_committed_enabled_ = blob_staging_enabled_;
+  blob_dirty_ = 0;
+}
+
+void DRMPlane::RollbackBlobCache() {
+  if (!blob_dirty_) {
+    return;
+  }
+  if (blob_dirty_ & kBlobExclRect) excl_rect_copy_ = committed_excl_rect_;
+  if (blob_dirty_ & kBlobSrcRectExt) src_rect_extn_copy_ = committed_src_rect_extn_;
+  if (blob_dirty_ & kBlobDstRectExt) dst_rect_extn_copy_ = committed_dst_rect_extn_;
+  if (blob_dirty_ & kBlobImgSizeRect) img_size_rect_copy_ = committed_img_size_rect_;
+  if (blob_dirty_ & kBlobScalerV2) scaler_v2_config_copy_ = committed_scaler_v2_config_;
+  if (blob_dirty_ & kBlobCscV1) staging_csc_type_ = committed_csc_type_;
+  if (blob_dirty_ & kBlobDgmCscV1) csc_config_copy_ = committed_csc_config_;
+  blob_staging_valid_ = blob_committed_valid_;
+  blob_staging_enabled_ = blob_committed_enabled_;
+  blob_dirty_ = 0;
+}
+
+void DRMPlane::ClearBlobCache() {
+  blob_staging_valid_ = 0;
+  blob_committed_valid_ = 0;
+  blob_dirty_ = 0;
+  blob_staging_enabled_ = 0;
+  blob_committed_enabled_ = 0;
+  staging_csc_type_ = kCscTypeMax;
+  committed_csc_type_ = kCscTypeMax;
+}
+
 void DRMPlane::SetExclRect(drmModeAtomicReq *req, DRMRect rect) {
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::EXCL_RECT);
   drm_clip_rect clip_rect;
   SetRect(rect, &clip_rect);
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kBlobExclRect) &&
+      std::memcmp(&excl_rect_copy_, &clip_rect, sizeof(clip_rect)) == 0) {
+    return;
+  }
+#endif
   excl_rect_copy_ = clip_rect;
+  blob_staging_valid_ |= kBlobExclRect;
+  blob_dirty_ |= kBlobExclRect;
   AddCachedProperty(req, drm_plane_->plane_id, prop_id, reinterpret_cast<uint64_t>
               (&excl_rect_copy_), false /* cache */, prop_cache_);
   DRM_LOGD("Plane %d: Setting exclusion rect [x,y,w,h][%d,%d,%d,%d]", drm_plane_->plane_id,
@@ -1031,7 +1159,15 @@ void DRMPlane::SetSrcExtnRect(drmModeAtomicReq *req, DRMRect rect) {
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::SRC_RECT_EXT);
   drm_clip_rect clip_rect;
   SetRect(rect, &clip_rect);
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kBlobSrcRectExt) &&
+      std::memcmp(&src_rect_extn_copy_, &clip_rect, sizeof(clip_rect)) == 0) {
+    return;
+  }
+#endif
   src_rect_extn_copy_ = clip_rect;
+  blob_staging_valid_ |= kBlobSrcRectExt;
+  blob_dirty_ |= kBlobSrcRectExt;
   AddCachedProperty(req, drm_plane_->plane_id, prop_id, reinterpret_cast<uint64_t>
               (&src_rect_extn_copy_), false /* cache */, prop_cache_);
   DRM_LOGD("Plane %d: Setting src extn rect [x,y,w,h][%d,%d,%d,%d]", drm_plane_->plane_id,
@@ -1046,7 +1182,15 @@ void DRMPlane::SetDstExtnRect(drmModeAtomicReq *req, DRMRect rect) {
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::DST_RECT_EXT);
   drm_clip_rect clip_rect;
   SetRect(rect, &clip_rect);
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kBlobDstRectExt) &&
+      std::memcmp(&dst_rect_extn_copy_, &clip_rect, sizeof(clip_rect)) == 0) {
+    return;
+  }
+#endif
   dst_rect_extn_copy_ = clip_rect;
+  blob_staging_valid_ |= kBlobDstRectExt;
+  blob_dirty_ |= kBlobDstRectExt;
   AddCachedProperty(req, drm_plane_->plane_id, prop_id, reinterpret_cast<uint64_t>
               (&dst_rect_extn_copy_), false /* cache */, prop_cache_);
   DRM_LOGD("Plane %d: Setting dst extn rect [x,y,w,h][%d,%d,%d,%d]", drm_plane_->plane_id,
@@ -1061,7 +1205,15 @@ void DRMPlane::SetImgSizeRect(drmModeAtomicReq *req, DRMRect rect) {
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::IMG_SIZE_RECT);
   drm_clip_rect clip_rect;
   SetRect(rect, &clip_rect);
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kBlobImgSizeRect) &&
+      std::memcmp(&img_size_rect_copy_, &clip_rect, sizeof(clip_rect)) == 0) {
+    return;
+  }
+#endif
   img_size_rect_copy_ = clip_rect;
+  blob_staging_valid_ |= kBlobImgSizeRect;
+  blob_dirty_ |= kBlobImgSizeRect;
   AddCachedProperty(req, drm_plane_->plane_id, prop_id, reinterpret_cast<uint64_t>
               (&img_size_rect_copy_), false /* cache */, prop_cache_);
   DRM_LOGD("Plane %d: Setting img size rect [x,y,w,h][%d,%d,%d,%d]", drm_plane_->plane_id,
@@ -1081,6 +1233,15 @@ bool DRMPlane::SetCscConfig(drmModeAtomicReq *req, DRMCscType csc_type) {
   if (!prop_mgr_.IsPropertyAvailable(DRMProperty::CSC_V1)) {
     return false;
   }
+
+#ifndef SDM_VIRTUAL_DRIVER
+  if ((blob_staging_valid_ & kBlobCscV1) && staging_csc_type_ == csc_type) {
+    return true;
+  }
+#endif
+  staging_csc_type_ = csc_type;
+  blob_staging_valid_ |= kBlobCscV1;
+  blob_dirty_ |= kBlobCscV1;
 
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::CSC_V1);
   if (csc_type == kCscTypeMax) {
@@ -1240,14 +1401,32 @@ bool DRMPlane::SetScalerConfig(drmModeAtomicReq *req, uint64_t handle) {
   if (prop_mgr_.IsPropertyAvailable(DRMProperty::SCALER_V2)) {
     auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::SCALER_V2);
     sde_drm_scaler_v2 *scaler_v2_config = reinterpret_cast<sde_drm_scaler_v2 *>(handle);
+    const bool enable = scaler_v2_config->enable != 0;
+#ifndef SDM_VIRTUAL_DRIVER
+    if (blob_staging_valid_ & kBlobScalerV2) {
+      const bool prev_enable = (blob_staging_enabled_ & kBlobScalerV2) != 0;
+      if (!enable && !prev_enable) {
+        return true;
+      }
+      if (enable && prev_enable &&
+          std::memcmp(&scaler_v2_config_copy_, scaler_v2_config, sizeof(sde_drm_scaler_v2)) == 0) {
+        return true;
+      }
+    }
+#endif
     uint64_t scaler_data = 0;
     // The address needs to be valid even after async commit, since we are sending address to
     // driver directly, instead of blob. So we need to copy over contents that client sent. Client
     // may have sent an address of object on stack which will be released after this call.
-    scaler_v2_config_copy_ = *scaler_v2_config;
-    if (scaler_v2_config_copy_.enable) {
+    if (enable) {
+      scaler_v2_config_copy_ = *scaler_v2_config;
       scaler_data = reinterpret_cast<uint64_t>(&scaler_v2_config_copy_);
+      blob_staging_enabled_ |= kBlobScalerV2;
+    } else {
+      blob_staging_enabled_ &= ~kBlobScalerV2;
     }
+    blob_staging_valid_ |= kBlobScalerV2;
+    blob_dirty_ |= kBlobScalerV2;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id, scaler_data, false /* cache */,
                 prop_cache_);
     return true;
@@ -1279,9 +1458,11 @@ void DRMPlane::PostValidate(uint32_t crtc_id, bool success) {
       ResetColorLUTs(true, nullptr);
     }
     yas_prop_cache_rollback(&prop_cache_);
+    RollbackBlobCache();
   } else if (assigned_crtc_id_ == crtc_id) {
     // Roll back pending property writes from Unset(is_commit=false) during Validate()
     yas_prop_cache_rollback(&prop_cache_);
+    RollbackBlobCache();
   }
 }
 
@@ -1315,6 +1496,7 @@ void DRMPlane::PostCommit(uint32_t crtc_id, bool success) {
   // If we have set a pipe OR unset a pipe during commit, update states
   if (requested_crtc == crtc_id || assigned_crtc == crtc_id) {
     yas_prop_cache_commit(&prop_cache_);
+    CommitBlobCache();
     SetAssignedCrtc(requested_crtc);
     SetRequestedCrtc(0);
   }
@@ -1840,6 +2022,7 @@ void DRMPlane::Unset(bool is_commit, drmModeAtomicReq *req) {
 
   if (is_commit) {
     yas_prop_cache_clear(&prop_cache_);
+    ClearBlobCache();
   }
 }
 
@@ -1848,16 +2031,34 @@ bool DRMPlane::SetDgmCscConfig(drmModeAtomicReq *req, uint64_t handle) {
       prop_mgr_.IsPropertyAvailable(DRMProperty::CSC_DMA_V1)) {
     auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::CSC_DMA_V1);
     sde_drm_csc_v1 *csc_v1 = reinterpret_cast<sde_drm_csc_v1 *>(handle);
-    uint64_t csc_v1_data = 0;
     sde_drm_csc_v1 csc_v1_tmp = {};
-    csc_config_copy_ = *csc_v1;
-    if (std::memcmp(&csc_config_copy_, &csc_v1_tmp, sizeof(sde_drm_csc_v1)) != 0) {
-      csc_v1_data = reinterpret_cast<uint64_t>(&csc_config_copy_);
+    const bool non_zero = (std::memcmp(csc_v1, &csc_v1_tmp, sizeof(sde_drm_csc_v1)) != 0);
+#ifndef SDM_VIRTUAL_DRIVER
+    if (blob_staging_valid_ & kBlobDgmCscV1) {
+      const bool prev_non_zero = (blob_staging_enabled_ & kBlobDgmCscV1) != 0;
+      if (!non_zero && !prev_non_zero) {
+        return true;
+      }
+      if (non_zero && prev_non_zero &&
+          std::memcmp(&csc_config_copy_, csc_v1, sizeof(sde_drm_csc_v1)) == 0) {
+        return true;
+      }
     }
+#endif
+    uint64_t csc_v1_data = 0;
+    if (non_zero) {
+      csc_config_copy_ = *csc_v1;
+      csc_v1_data = reinterpret_cast<uint64_t>(&csc_config_copy_);
+      blob_staging_enabled_ |= kBlobDgmCscV1;
+    } else {
+      blob_staging_enabled_ &= ~kBlobDgmCscV1;
+    }
+    blob_staging_valid_ |= kBlobDgmCscV1;
+    blob_dirty_ |= kBlobDgmCscV1;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id,
-                reinterpret_cast<uint64_t>(csc_v1_data), false /* cache */,
+                csc_v1_data, false /* cache */,
                 prop_cache_);
-    dgm_csc_in_use_ = (csc_v1_data != 0);
+    dgm_csc_in_use_ = non_zero;
     DRM_LOGV("Plane %d in_use = %d", drm_plane_->plane_id, dgm_csc_in_use_);
 
     return true;
@@ -1948,6 +2149,7 @@ void DRMPlane::ResetColorLUT(DRMPPFeatureID id, drmModeAtomicReq *req) {
 
 void DRMPlane::ResetCache(drmModeAtomicReq *req) {
   yas_prop_cache_clear(&prop_cache_);
+  ClearBlobCache();
 }
 
 void DRMPlane::ResetPlanesLUT(drmModeAtomicReq *req) {

@@ -78,6 +78,15 @@ class DRMCrtc {
                           const std::vector<DRMSolidfillStage> *solid_fills);
   void SetNoiseLayerConfig(drmModeAtomicReq *req, uint32_t obj_id,
                            const DRMNoiseLayerConfig *noise_cfg);
+  enum CrtcBlobSlot : uint32_t {
+    kCrtcBlobRoi = 1u << 0,
+    kCrtcBlobDimStages = 1u << 1,
+    kCrtcBlobDestScaler = 1u << 2,
+    kCrtcBlobNoiseLayer = 1u << 3,
+  };
+  void CommitBlobCache();
+  void RollbackBlobCache();
+  void ClearBlobCache();
   void ClearVotesCache();
 
   // Currently hardcoded to 10. In future we need to query bit depth from driver.
@@ -96,14 +105,23 @@ class DRMCrtc {
   std::unique_ptr<DRMPPManager> pp_mgr_{};
   YasPropCache prop_cache_ {};
   bool last_solidfill_nonzero_ = true;
+  uint32_t blob_staging_valid_ = 0;
+  uint32_t blob_committed_valid_ = 0;
+  uint32_t blob_dirty_ = 0;
+  uint32_t blob_staging_enabled_ = 0;
+  uint32_t blob_committed_enabled_ = 0;
 #if defined SDE_MAX_DIM_LAYERS
   sde_drm_dim_layer_v1 drm_dim_layer_v1_ {};
+  sde_drm_dim_layer_v1 committed_dim_layer_v1_ {};
 #endif
 #ifdef SDE_MAX_ROI_V1
   sde_drm_roi_v1 roi_v1_ {};
+  sde_drm_roi_v1 committed_roi_v1_ {};
 #endif
   sde_drm_dest_scaler_data dest_scale_data_ = {};
+  sde_drm_dest_scaler_data committed_dest_scale_data_ = {};
   drm_msm_noise_layer_cfg drm_noise_layer_v1_ = {};
+  drm_msm_noise_layer_cfg committed_noise_layer_v1_ = {};
 };
 
 class DRMCrtcManager {

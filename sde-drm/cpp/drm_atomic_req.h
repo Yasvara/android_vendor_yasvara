@@ -50,10 +50,22 @@ class DRMAtomicReq : public DRMAtomicReqInterface {
   int Init(const DRMDisplayToken &tok);
 
  private:
+  static constexpr size_t kPropStatsOpCount =
+      static_cast<size_t>(DRMOps::CONNECTOR_SET_EMV_INFO) + 1;
+  void RecordPropStats(DRMOps opcode, int delta);
+  void FlushPropStats(int commit_props);
+
   drmModeAtomicReq *drm_atomic_req_ = {};
   DRMManager *drm_mgr_ = {};
   int fd_ = -1;
   DRMDisplayToken token_ = {};
+  bool prop_stats_enabled_ = false;
+  uint32_t prop_stats_frames_ = 0;
+  uint32_t prop_stats_validate_props_ = 0;
+  uint32_t prop_stats_commit_props_ = 0;
+  uint32_t prop_stats_unset_props_ = 0;
+  uint32_t prop_stats_obj_[4] = {};
+  uint32_t prop_stats_by_op_[kPropStatsOpCount] = {};
 };
 
 }  // namespace sde_drm

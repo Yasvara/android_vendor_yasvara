@@ -4,6 +4,7 @@
 #ifndef YASVARA_DRM_RS_H_
 #define YASVARA_DRM_RS_H_
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -40,6 +41,10 @@ void yas_prop_cache_clear(struct YasPropCache *cache);
 
 uint32_t yas_drm_property_from_name(const uint8_t *name, size_t len);
 size_t yas_parse_formats(const uint8_t *line, size_t len, struct YasDrmFormat *out, size_t cap);
+
+bool yas_parse_i32(const uint8_t *s, size_t len, int32_t *out);
+bool yas_parse_u64(const uint8_t *s, size_t len, uint64_t *out);
+bool yas_parse_f32(const uint8_t *s, size_t len, float *out);
 
 #ifdef __cplusplus
 }

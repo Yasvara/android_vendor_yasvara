@@ -111,6 +111,18 @@ class DRMPlane {
 
  private:
   typedef std::map<DRMProperty, std::tuple<uint64_t, drmModePropertyRes *>> PropertyMap;
+  enum BlobSlot : uint32_t {
+    kBlobExclRect = 1u << 0,
+    kBlobSrcRectExt = 1u << 1,
+    kBlobDstRectExt = 1u << 2,
+    kBlobImgSizeRect = 1u << 3,
+    kBlobScalerV2 = 1u << 4,
+    kBlobCscV1 = 1u << 5,
+    kBlobDgmCscV1 = 1u << 6,
+  };
+  void CommitBlobCache();
+  void RollbackBlobCache();
+  void ClearBlobCache();
   void ParseProperties();
   void GetTypeInfo(const PropertyMap &props);
   void PerformWrapper(DRMOps code, drmModeAtomicReq *req, ...);
@@ -130,9 +142,24 @@ class DRMPlane {
   std::unique_ptr<DRMPPManager> pp_mgr_ {};
   YasPropCache prop_cache_ {};
 
+  // Committed copies and staging/committed/dirty bitmasks for pointer-valued props
+  drm_clip_rect committed_excl_rect_ = {};
+  drm_clip_rect committed_src_rect_extn_ = {};
+  drm_clip_rect committed_dst_rect_extn_ = {};
+  drm_clip_rect committed_img_size_rect_ = {};
+  uint32_t blob_staging_valid_ = 0;
+  uint32_t blob_committed_valid_ = 0;
+  uint32_t blob_dirty_ = 0;
+  uint32_t blob_staging_enabled_ = 0;
+  uint32_t blob_committed_enabled_ = 0;
+  DRMCscType staging_csc_type_ = kCscTypeMax;
+  DRMCscType committed_csc_type_ = kCscTypeMax;
+
   // Only applicable to planes that have scaler
   sde_drm_scaler_v2 scaler_v2_config_copy_ = {};
+  sde_drm_scaler_v2 committed_scaler_v2_config_ = {};
   sde_drm_csc_v1 csc_config_copy_ = {};
+  sde_drm_csc_v1 committed_csc_config_ = {};
   bool is_lut_configured_ = false;
 
   bool dgm_csc_in_use_ = false;
