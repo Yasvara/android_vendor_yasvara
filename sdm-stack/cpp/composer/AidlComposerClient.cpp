@@ -1089,8 +1089,22 @@ Error AidlComposerClient::CommandEngine::execute(const std::vector<DisplayComman
   mCommandIndex = 0;
 
   for (const auto &displayCmd : commands) {
-    ExecuteCommand(displayCmd.brightness, &CommandEngine::executeSetDisplayBrightness,
-                   displayCmd.display, *displayCmd.brightness);
+    const bool has_frame_commit =
+        displayCmd.validateDisplay || displayCmd.presentDisplay ||
+        displayCmd.presentOrValidateDisplay;
+    if (displayCmd.brightness) {
+      const float brightness = displayCmd.brightness->brightness;
+      if (std::isnan(brightness) || brightness > 1.0f ||
+          (brightness < 0.0f && brightness != -1.0f)) {
+        writeError("executeSetDisplayBrightness", Error::BadParameter);
+      } else if (has_frame_commit) {
+        mPendingBrightness[displayCmd.display] = brightness;
+      } else {
+        mPendingBrightness.erase(displayCmd.display);
+        ExecuteCommand(displayCmd.brightness, &CommandEngine::executeSetDisplayBrightness,
+                       displayCmd.display, *displayCmd.brightness);
+      }
+    }
     for (const auto &layerCmd : displayCmd.layers) {
       ExecuteCommand(layerCmd.cursorPosition, &CommandEngine::executeSetLayerCursorPosition,
                      displayCmd.display, layerCmd.layer, *layerCmd.cursorPosition);
@@ -1260,6 +1274,19 @@ void AidlComposerClient::CommandEngine::executeSetDisplayBrightness(
     writeError(__FUNCTION__, Error::BadConfig);
   }
 }
+
+void AidlComposerClient::CommandEngine::flushPendingDisplayBrightness(int64_t display) {
+  auto it = mPendingBrightness.find(display);
+  if (it == mPendingBrightness.end()) {
+    return;
+  }
+  const float brightness = it->second;
+  mPendingBrightness.erase(it);
+  auto err = mClient.settings_->SetDisplayBrightness(display, brightness, true);
+  if (err != sdm::kErrorNone) {
+    writeError("executeSetDisplayBrightness", Error::BadConfig);
+  }
+}
 void AidlComposerClient::CommandEngine::executeSetOutputBuffer(uint64_t display,
                                                                const Buffer &buffer) {
   bool useCache = !buffer.handle;
@@ -1353,6 +1380,7 @@ void AidlComposerClient::CommandEngine::executeAcceptDisplayChanges(int64_t disp
 
 Error AidlComposerClient::CommandEngine::presentDisplay(int64_t display,
                                                         shared_ptr<Fence> *presentFence) {
+  flushPendingDisplayBrightness(display);
   auto err = mClient.drawcycle_->PresentDisplay(display, presentFence);
   if (err != sdm::kErrorNone) {
     return Error::BadConfig;

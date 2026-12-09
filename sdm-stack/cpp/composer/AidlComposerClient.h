@@ -23,6 +23,7 @@
 #pragma once
 
 #include <log/log.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <string>
@@ -339,6 +340,7 @@ class AidlComposerClient : public BnComposerClient,
     void executeSetColorTransform(int64_t display, const std::vector<float> &matrix);
     void executeSetClientTarget(int64_t display, const ClientTarget &command);
     void executeSetDisplayBrightness(uint64_t display, const DisplayBrightness &command);
+    void flushPendingDisplayBrightness(int64_t display);
     void executeSetOutputBuffer(uint64_t display, const Buffer &buffer);
     void executeValidateDisplay(int64_t display,
                                 const std::optional<ClockMonotonicTimestamp> expectedPresentTime,
@@ -399,6 +401,7 @@ class AidlComposerClient : public BnComposerClient,
     AidlComposerClient &mClient;
     std::unique_ptr<ComposerServiceWriter> mWriter;
     int32_t mCommandIndex;
+    std::unordered_map<int64_t, float> mPendingBrightness;
 
     // Buffer cache impl
     enum class BufferCache {
