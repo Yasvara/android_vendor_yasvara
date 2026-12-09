@@ -88,6 +88,67 @@ void yas_layer_table_clear(YasLayerIndexTable *t);
 // Insertion sort on (z, idx) pairs — O(N) on already-sorted frames.
 void yas_sort_z_pairs(YasLayerZPair *pairs, size_t len);
 
+// Per-SDMLayer 4-slot FIFO ring cache for immutable SnapAlloc buffer metadata.
+#define YAS_SNAP_META_CACHE_CAP 4
+#define YAS_SNAP_META_NAME_CAP 256
+#define YAS_SNAP_META_UBWC_TILES 7
+
+#define YAS_SNAP_META_FLAG_VIDEO (1u << 0)
+#define YAS_SNAP_META_FLAG_SECURE (1u << 1)
+#define YAS_SNAP_META_FLAG_SECURE_CAMERA (1u << 2)
+#define YAS_SNAP_META_FLAG_SECURE_DISPLAY (1u << 3)
+#define YAS_SNAP_META_FLAG_INTERLACE (1u << 4)
+#define YAS_SNAP_META_FLAG_SINGLE_BUFFER (1u << 5)
+#define YAS_SNAP_META_FLAG_HAS_REFRESH_RATE (1u << 6)
+#define YAS_SNAP_META_FLAG_UBWC_VALID (1u << 7)
+#define YAS_SNAP_META_FLAG_NAME_OVERFLOW (1u << 8)
+#define YAS_SNAP_META_FLAG_FD_IS_DATA0 (1u << 9)
+
+#define YAS_SNAP_META_MISS 0u
+#define YAS_SNAP_META_HIT 1u
+#define YAS_SNAP_META_DYNAMIC 2u
+
+typedef struct YasSnapMetaSlot {
+  uintptr_t handle_ptr;
+  uint64_t buffer_id;
+  uint64_t usage;
+  int32_t base_format;
+  int32_t format;
+  uint32_t aligned_width;
+  uint32_t aligned_height;
+  uint32_t unaligned_width;
+  uint32_t unaligned_height;
+  uint32_t stride;
+  uint32_t size;
+  uint32_t frame_rate;
+  uint32_t flags;
+  uint32_t ubwc_tiles[YAS_SNAP_META_UBWC_TILES];
+  uint16_t name_len;
+  uint8_t dynamic_md;
+  uint8_t valid;
+  uint8_t name[YAS_SNAP_META_NAME_CAP];
+} YasSnapMetaSlot;
+
+typedef struct YasSnapMetaLookup {
+  const YasSnapMetaSlot *slot;
+  uint32_t index;
+  uint8_t status;
+  uint8_t _pad[3];
+} YasSnapMetaLookup;
+
+typedef struct YasSnapMetaCache {
+  YasSnapMetaSlot slots[YAS_SNAP_META_CACHE_CAP];
+  uint32_t next_slot;
+} YasSnapMetaCache;
+
+void yas_snap_meta_cache_init(YasSnapMetaCache *c);
+YasSnapMetaLookup yas_snap_meta_cache_lookup_ptr(const YasSnapMetaCache *c,
+                                                 uintptr_t handle_ptr);
+YasSnapMetaLookup yas_snap_meta_cache_lookup_id(YasSnapMetaCache *c,
+                                                uint64_t buffer_id,
+                                                uintptr_t new_handle_ptr);
+uint32_t yas_snap_meta_cache_put(YasSnapMetaCache *c, const YasSnapMetaSlot *entry);
+
 // ---------------------------------------------------------------------------
 // 4. composer-service — Flat 2D BufferSlotCache + MiHwcExtension helpers
 // ---------------------------------------------------------------------------

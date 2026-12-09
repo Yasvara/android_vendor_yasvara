@@ -114,6 +114,7 @@ SDMLayer::SDMLayer(Display display_id, BufferAllocator *buf_allocator)
       buffer_allocator_(buf_allocator) {
   layer_ = new Layer();
   geometry_changes_ |= kAdded;
+  yas_snap_meta_cache_init(&snap_meta_cache_);
 
   // Initialize pointer to snapalloc
   const std::string snapalloc_lib_name =
@@ -159,6 +160,226 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
     }
   }
 
+  LayerBuffer *layer_buffer = &layer_->input_buffer;
+  const uintptr_t handle_ptr = reinterpret_cast<uintptr_t>(handle);
+  const bool same_active_handle =
+      (static_cast<uint64_t>(handle_ptr) == layer_buffer->buffer_id) && (buffer_fd_ >= 0);
+
+  YasSnapMetaLookup lookup =
+      yas_snap_meta_cache_lookup_ptr(&snap_meta_cache_, handle_ptr);
+  bool need_fd_refresh = !same_active_handle;
+  bool has_bid = false;
+  uint64_t bid = 0;
+  if (lookup.status == YAS_SNAP_META_MISS) {
+    if (GetMetadata(handle, MetadataType::BUFFER_ID, &bid, snapmapper_) == Error::NONE &&
+        bid != 0) {
+      has_bid = true;
+      lookup = yas_snap_meta_cache_lookup_id(&snap_meta_cache_, bid, handle_ptr);
+    }
+    need_fd_refresh = true;
+  }
+
+  bool use_fast_path =
+      (lookup.status == YAS_SNAP_META_HIT) &&
+      (lookup.slot != nullptr) &&
+      (lookup.index < YAS_SNAP_META_CACHE_CAP);
+  Dataspace client_csc = {};
+  bool client_csc_valid = false;
+  if (use_fast_path) {
+    const CachedColorPod &color = snap_color_slots_[lookup.index];
+    if (dataspace_ != 0) {
+      client_csc_valid = buffer_allocator_->GetSDMColorSpace(dataspace_, &client_csc);
+      if (client_csc_valid && IsBT2020(client_csc.colorPrimaries) &&
+          !color.csc_from_snapalloc) {
+        use_fast_path = false;
+      }
+    } else if (!color.csc_from_snapalloc) {
+      use_fast_path = false;
+    }
+  }
+
+  if (use_fast_path) {
+    const YasSnapMetaSlot *cached = lookup.slot;
+    CachedColorPod &color = snap_color_slots_[lookup.index];
+
+    if (need_fd_refresh) {
+      int fd = -1;
+      if ((cached->flags & YAS_SNAP_META_FLAG_FD_IS_DATA0) &&
+          handle->num_fds > 0 && handle->buffer_data[0] >= 0) {
+        fd = handle->buffer_data[0];
+      } else {
+        snapmapper_->GetMetadata(*handle, MetadataType::FD, &fd);
+      }
+      if (fd < 0) {
+        return kErrorParameters;
+      }
+      int old_fd = buffer_fd_;
+      buffer_fd_ = ::dup(fd);
+      if (old_fd >= 0) {
+        ::close(old_fd);
+      }
+    }
+
+    LayerBufferFormat base_fmt = static_cast<LayerBufferFormat>(cached->base_format);
+    LayerBufferFormat final_fmt = static_cast<LayerBufferFormat>(cached->format);
+    if ((base_fmt != layer_buffer->format && final_fmt != layer_buffer->format) ||
+        (cached->aligned_width != layer_buffer->width) ||
+        (cached->aligned_height != layer_buffer->height)) {
+      geometry_changes_ |= kBufferGeometry;
+    }
+
+    layer_buffer->format = final_fmt;
+    layer_buffer->width = cached->aligned_width;
+    layer_buffer->height = cached->aligned_height;
+    layer_buffer->unaligned_width = cached->unaligned_width;
+    layer_buffer->unaligned_height = cached->unaligned_height;
+    layer_buffer->flags.video = (cached->flags & YAS_SNAP_META_FLAG_VIDEO) != 0;
+
+    if (cached->flags & YAS_SNAP_META_FLAG_NAME_OVERFLOW) {
+      std::string name;
+      snapmapper_->GetMetadata(*handle, MetadataType::NAME, &name);
+      name_ = std::move(name);
+    } else if (cached->name_len > 0) {
+      name_.assign(reinterpret_cast<const char *>(cached->name), cached->name_len);
+    } else {
+      name_.clear();
+    }
+
+    const bool has_rr = (cached->flags & YAS_SNAP_META_FLAG_HAS_REFRESH_RATE) != 0;
+    if (has_rr) {
+      has_metadata_refresh_rate_ = true;
+    }
+    const uint32_t frame_rate = has_rr ? cached->frame_rate : layer_->frame_rate;
+    const bool interlace = (cached->flags & YAS_SNAP_META_FLAG_INTERLACE) != 0;
+    if (interlace != layer_buffer->flags.interlace) {
+      DLOGI("Layer buffer interlaced metadata has changed. old=%d, new=%d",
+            layer_buffer->flags.interlace, interlace);
+    }
+    if ((interlace != layer_buffer->flags.interlace) || (frame_rate != layer_->frame_rate)) {
+      layer_->frame_rate = frame_rate;
+      layer_buffer->flags.interlace = interlace;
+      layer_->update_mask.set(kMetadataUpdate);
+    }
+
+    for (int i = 0; i < NUM_UBWC_CR_STATS_LAYERS; i++) {
+      layer_buffer->ubwc_crstats[i].clear();
+    }
+    if (cached->flags & YAS_SNAP_META_FLAG_UBWC_VALID) {
+      static constexpr uint32_t kTileSizes[YAS_SNAP_META_UBWC_TILES] = {
+          32, 64, 96, 128, 160, 192, 256};
+      auto &cr_vec = layer_buffer->ubwc_crstats[0];
+      cr_vec.reserve(YAS_SNAP_META_UBWC_TILES);
+      for (size_t i = 0; i < YAS_SNAP_META_UBWC_TILES; i++) {
+        cr_vec.push_back(std::make_pair(kTileSizes[i], cached->ubwc_tiles[i]));
+      }
+    }
+
+    single_buffer_ = (cached->flags & YAS_SNAP_META_FLAG_SINGLE_BUFFER) != 0;
+
+    // Drop dynamic-only state. A static slot must not keep the previous
+    // buffer's histogram, Dolby metadata, or dynamic HDR payload.
+    if (layer_buffer->dynamicMetadata.dynamicMetaDataValid) {
+      layer_buffer->dynamicMetadata.dynamicMetaDataValid = false;
+      layer_buffer->dynamicMetadata.dynamicMetaDataLen = 0;
+      layer_->update_mask.set(kContentMetadata);
+    }
+    if (layer_buffer->hist_data.stats_valid) {
+      layer_buffer->hist_data.stats_valid = false;
+      layer_buffer->hist_data.stats_info.clear();
+      layer_->update_mask.set(kContentMetadata);
+    }
+    if (has_anamorphic_md_) {
+      layer_buffer->anamorphicMetadata = {};
+      has_anamorphic_md_ = false;
+    }
+    if (layer_buffer->extended_content_metadata) {
+      layer_buffer->extended_content_metadata = nullptr;
+      layer_->update_mask.set(kContentMetadata);
+    }
+    layer_buffer->timestamp_data.valid = false;
+
+    // Match ValidateAndSetCSC: SetCSC runs only when the client dataspace is
+    // unset or BT2020. An SDR client dataspace must not inherit this slot's
+    // mastering display, matrix, content light, or remapping info.
+    const bool restore_snapalloc_csc =
+        color.csc_from_snapalloc &&
+        (dataspace_ == 0 || (client_csc_valid && IsBT2020(client_csc.colorPrimaries)));
+    if (restore_snapalloc_csc) {
+      if (dataspace_ == 0 &&
+          (layer_buffer->dataspace.transfer != color.dataspace.transfer ||
+           layer_buffer->dataspace.colorPrimaries != color.dataspace.colorPrimaries ||
+           layer_buffer->dataspace.range != color.dataspace.range)) {
+        layer_buffer->dataspace = color.dataspace;
+        layer_->update_mask.set(kMetadataUpdate);
+      }
+      if (layer_buffer->matrixCoefficients != color.matrixCoefficients) {
+        layer_buffer->matrixCoefficients = color.matrixCoefficients;
+        layer_->update_mask.set(kMetadataUpdate);
+      }
+      if (color.masteringDisplayInfo.colorVolumeSEIEnabled &&
+          !SameConfig(&color.masteringDisplayInfo,
+                      &layer_buffer->masteringDisplayInfo,
+                      UINT32(sizeof(QtiMasteringDisplay)))) {
+        layer_buffer->masteringDisplayInfo = color.masteringDisplayInfo;
+        layer_->update_mask.set(kContentMetadata);
+      }
+      if (color.contentLightLevel.lightLevelSEIEnabled &&
+          !SameConfig(&color.contentLightLevel,
+                      &layer_buffer->contentLightLevel,
+                      UINT32(sizeof(QtiContentLightLevel)))) {
+        layer_buffer->contentLightLevel = color.contentLightLevel;
+        layer_->update_mask.set(kContentMetadata);
+      }
+      if (color.cRI.criEnabled &&
+          !SameConfig(&color.cRI, &layer_buffer->cRI,
+                      UINT32(sizeof(QtiColorRemappingInfo)))) {
+        layer_buffer->cRI = color.cRI;
+        layer_->update_mask.set(kMetadataUpdate);
+      }
+    }
+
+    if (dataspace_ != 0) {
+      if (!client_csc_valid) {
+        dataspace_supported_ = false;
+      } else {
+        if (layer_buffer->dataspace.transfer != client_csc.transfer ||
+            layer_buffer->dataspace.colorPrimaries != client_csc.colorPrimaries ||
+            layer_buffer->dataspace.range != client_csc.range) {
+          layer_buffer->dataspace.transfer = client_csc.transfer;
+          layer_buffer->dataspace.colorPrimaries = client_csc.colorPrimaries;
+          layer_buffer->dataspace.range = client_csc.range;
+          layer_->update_mask.set(kMetadataUpdate);
+        }
+        dataspace_supported_ = true;
+      }
+    } else {
+      dataspace_supported_ = true;
+    }
+
+    secure_ = (cached->flags & YAS_SNAP_META_FLAG_SECURE) != 0;
+    const bool secure_camera = (cached->flags & YAS_SNAP_META_FLAG_SECURE_CAMERA) != 0;
+    const bool secure_display = (cached->flags & YAS_SNAP_META_FLAG_SECURE_DISPLAY) != 0;
+    if (secure_ != layer_buffer->flags.secure ||
+        secure_camera != layer_buffer->flags.secure_camera ||
+        secure_display != layer_buffer->flags.secure_display) {
+      layer_->update_mask.set(kSecurity);
+    }
+    layer_buffer->flags.secure = secure_;
+    layer_buffer->flags.secure_camera = secure_camera;
+    layer_buffer->flags.secure_display = secure_display;
+
+    layer_buffer->acquire_fence = acquire_fence;
+    layer_buffer->planes[0].fd = buffer_fd_;
+    layer_buffer->planes[0].offset = 0;
+    layer_buffer->planes[0].stride = cached->stride;
+    layer_buffer->size = cached->size;
+    buffer_flipped_ = !same_active_handle;
+    layer_buffer->buffer_id = static_cast<uint64_t>(handle_ptr);
+    layer_buffer->handle_id = cached->buffer_id;
+    layer_buffer->usage = cached->usage;
+    return kErrorNone;
+  }
+
   int fd;
   snapmapper_->GetMetadata(*handle, MetadataType::FD, &fd);
 
@@ -166,7 +387,6 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
     return kErrorParameters;
   }
 
-  LayerBuffer *layer_buffer = &layer_->input_buffer;
   int32_t aligned_width, aligned_height;
   // Get custom width and height
   snapmapper_->GetMetadata(*handle, MetadataType::CUSTOM_DIMENSIONS_STRIDE, &aligned_width);
@@ -209,7 +429,9 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
   snapmapper_->GetMetadata(*handle, MetadataType::BUFFER_TYPE, &buffer_type);
 
   layer_buffer->flags.video = (buffer_type == 1) ? true : false;
-  if (SetMetaData(handle, layer_) != kErrorNone) {
+  bool has_dynamic_md = false;
+  bool used_snapalloc_csc = false;
+  if (SetMetaData(handle, layer_, &has_dynamic_md, &used_snapalloc_csc) != kErrorNone) {
     return kErrorParameters;
   }
 
@@ -255,16 +477,73 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
   buffer_flipped_ = reinterpret_cast<uint64_t>(handle) != layer_buffer->buffer_id;
   layer_buffer->buffer_id = reinterpret_cast<uint64_t>(handle);
 
-  err = GetMetadata(handle, MetadataType::BUFFER_ID, &layer_buffer->handle_id,
-                    snapmapper_);
-
-  if (err != Error::NONE) {
-    DLOGW("Failed to retrieve buffer id");
+  if (has_bid) {
+    layer_buffer->handle_id = bid;
+  } else {
+    err = GetMetadata(handle, MetadataType::BUFFER_ID, &layer_buffer->handle_id,
+                      snapmapper_);
+    if (err != Error::NONE) {
+      DLOGW("Failed to retrieve buffer id");
+    }
   }
   err = GetMetadata(handle, MetadataType::USAGE, &layer_buffer->usage,
                     snapmapper_);
   if (err != Error::NONE) {
     DLOGW("Failed to retrieve handle usage");
+  }
+
+  YasSnapMetaSlot slot = {};
+  slot.handle_ptr = handle_ptr;
+  slot.buffer_id = layer_buffer->handle_id;
+  slot.usage = layer_buffer->usage;
+  slot.base_format = static_cast<int32_t>(format);
+  slot.format = static_cast<int32_t>(layer_buffer->format);
+  slot.aligned_width = layer_buffer->width;
+  slot.aligned_height = layer_buffer->height;
+  slot.unaligned_width = layer_buffer->unaligned_width;
+  slot.unaligned_height = layer_buffer->unaligned_height;
+  slot.stride = layer_buffer->planes[0].stride;
+  slot.size = layer_buffer->size;
+  slot.frame_rate = layer_->frame_rate;
+  if (layer_buffer->flags.video) slot.flags |= YAS_SNAP_META_FLAG_VIDEO;
+  if (secure_) slot.flags |= YAS_SNAP_META_FLAG_SECURE;
+  if (secure_camera) slot.flags |= YAS_SNAP_META_FLAG_SECURE_CAMERA;
+  if (secure_display) slot.flags |= YAS_SNAP_META_FLAG_SECURE_DISPLAY;
+  if (layer_buffer->flags.interlace) slot.flags |= YAS_SNAP_META_FLAG_INTERLACE;
+  if (single_buffer_) slot.flags |= YAS_SNAP_META_FLAG_SINGLE_BUFFER;
+  if (has_metadata_refresh_rate_) slot.flags |= YAS_SNAP_META_FLAG_HAS_REFRESH_RATE;
+  if (layer_buffer->ubwc_crstats[0].size() == YAS_SNAP_META_UBWC_TILES) {
+    slot.flags |= YAS_SNAP_META_FLAG_UBWC_VALID;
+    for (size_t i = 0; i < YAS_SNAP_META_UBWC_TILES; i++) {
+      slot.ubwc_tiles[i] = layer_buffer->ubwc_crstats[0][i].second;
+    }
+  }
+  if (handle->num_fds > 0 && handle->buffer_data[0] == fd) {
+    slot.flags |= YAS_SNAP_META_FLAG_FD_IS_DATA0;
+  }
+  if (name_.size() <= YAS_SNAP_META_NAME_CAP) {
+    slot.name_len = static_cast<uint16_t>(name_.size());
+    if (slot.name_len > 0) {
+      std::memcpy(slot.name, name_.data(), slot.name_len);
+    }
+  } else {
+    slot.flags |= YAS_SNAP_META_FLAG_NAME_OVERFLOW;
+    slot.name_len = 0;
+  }
+  slot.dynamic_md = has_dynamic_md ? 1 : 0;
+  slot.valid = 1;
+
+  CachedColorPod color_pod = {};
+  color_pod.dataspace = layer_buffer->dataspace;
+  color_pod.matrixCoefficients = layer_buffer->matrixCoefficients;
+  color_pod.masteringDisplayInfo = layer_buffer->masteringDisplayInfo;
+  color_pod.contentLightLevel = layer_buffer->contentLightLevel;
+  color_pod.cRI = layer_buffer->cRI;
+  color_pod.csc_from_snapalloc = used_snapalloc_csc;
+
+  uint32_t slot_idx = yas_snap_meta_cache_put(&snap_meta_cache_, &slot);
+  if (slot_idx < YAS_SNAP_META_CACHE_CAP) {
+    snap_color_slots_[slot_idx] = color_pod;
   }
   return kErrorNone;
 }
@@ -592,6 +871,7 @@ SDMLayer::SetLayerPerFrameMetadata(uint32_t num_elements,
                    UINT32(sizeof(QtiContentLightLevel))))) {
     layer_->update_mask.set(kContentMetadata);
     geometry_changes_ |= kDataspace;
+    yas_snap_meta_cache_init(&snap_meta_cache_);
   }
   return kErrorNone;
 }
@@ -624,6 +904,7 @@ DisplayError SDMLayer::SetLayerPerFrameMetadataBlobs(
         dyn_metadata.dynamicMetaDataLen = sizes[i];
         std::memcpy(dyn_metadata.dynamicMetaDataPayload, metadata, sizes[i]);
         layer_->update_mask.set(kContentMetadata);
+        yas_snap_meta_cache_init(&snap_meta_cache_);
       }
       break;
     default:
@@ -705,7 +986,9 @@ void SDMLayer::GetUBWCStatsFromMetaData(UBWCStats *cr_stats, UbwcCrStatsVector *
   }   // if (cr_stats->bDatvalid)
 }
 
-DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer) {
+DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer,
+                                   bool *has_dynamic_md,
+                                   bool *used_snapalloc_csc) {
   LayerBuffer *layer_buffer = &layer->input_buffer;
 
   std::string name = "";
@@ -762,11 +1045,12 @@ DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer) {
   single_buffer_ = (single_buffer == 1);
 
   // Handle colorMetaData / Dataspace handling now
-  ValidateAndSetCSC(handle);
+  ValidateAndSetCSC(handle, has_dynamic_md, used_snapalloc_csc);
 
-  bool extended_md_set;
+  bool extended_md_set = false;
   snapmapper_->GetMetadataState(*handle, MetadataType::CUSTOM_CONTENT_METADATA, &extended_md_set);
   if (extended_md_set) {
+    if (has_dynamic_md) *has_dynamic_md = true;
     std::shared_ptr<CustomContentMetadata> dv_md = std::make_shared<CustomContentMetadata>();
     auto err =
         snapmapper_->GetMetadata(*handle, MetadataType::CUSTOM_CONTENT_METADATA, dv_md.get());
@@ -790,11 +1074,16 @@ DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer) {
   auto err = snapmapper_->GetMetadataState(*handle, MetadataType::ANAMORPHIC_COMPRESSION_METADATA,
                                            &anamorphic_compression_md_set);
   if (anamorphic_compression_md_set) {
+    if (has_dynamic_md) *has_dynamic_md = true;
+    has_anamorphic_md_ = true;
     err = snapmapper_->GetMetadata(*handle, MetadataType::ANAMORPHIC_COMPRESSION_METADATA,
                                    &layer_buffer->anamorphicMetadata);
     if (err) {
       DLOGW("Failed to get anamorphic compression metadata");
     }
+  } else if (has_anamorphic_md_) {
+    layer_buffer->anamorphicMetadata = {};
+    has_anamorphic_md_ = false;
   }
 
   if (!ignore_sdr_histogram_md_ || IsHdr(layer_buffer->dataspace.colorPrimaries,
@@ -803,6 +1092,7 @@ DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer) {
     if (layer_->update_mask.test(kContentMetadata) == false &&
         GetMetadata(handle, MetadataType::VIDEO_HISTOGRAM_STATS, &histogram,
                     snapmapper_) == Error::NONE) {
+      if (has_dynamic_md) *has_dynamic_md = true;
       uint32_t bins = histogram.stat_len / sizeof(histogram.stats_info[0]);
       layer_buffer->hist_data.display_width = layer_buffer->unaligned_width;
       layer_buffer->hist_data.display_height = layer_buffer->unaligned_height;
@@ -824,6 +1114,7 @@ DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer) {
   bool timestamp_set = false;
   snapmapper_->GetMetadataState(*handle, MetadataType::VIDEO_TS_INFO, &timestamp_set);
   if (timestamp_set) {
+    if (has_dynamic_md) *has_dynamic_md = true;
     VideoTimestampInfo timestamp_info = {};
     int err = static_cast<int>(snapmapper_->GetMetadata(*handle, MetadataType::VIDEO_TS_INFO, &timestamp_info));
 
@@ -858,7 +1149,8 @@ void CopyMetadataFromBuffer(ColorMetadata *new_metadata, LayerBuffer *buffer) {
   new_metadata->dynamicMetadata = buffer->dynamicMetadata;
 }
 
-void SDMLayer::ValidateAndSetCSC(const SnapHandle *handle) {
+void SDMLayer::ValidateAndSetCSC(const SnapHandle *handle, bool *has_dynamic_md,
+                                 bool *used_snapalloc_csc) {
   LayerBuffer *layer_buffer = &layer_->input_buffer;
   bool use_color_metadata = true;
   Dataspace csc;
@@ -893,6 +1185,9 @@ void SDMLayer::ValidateAndSetCSC(const SnapHandle *handle) {
     ColorMetadata new_metadata;
     CopyMetadataFromBuffer(&new_metadata, layer_buffer);
     if (sdm::SetCSC(handle, &new_metadata, snapmapper_) == Error::NONE) {
+      if (used_snapalloc_csc) {
+        *used_snapalloc_csc = true;
+      }
       // If dataspace is KNOWN, overwrite the snapalloc metadata CSC using the
       // previously derived CSC from dataspace.
       if (dataspace_ != 0) {
@@ -947,6 +1242,9 @@ void SDMLayer::ValidateAndSetCSC(const SnapHandle *handle) {
                       UINT32(sizeof(QtiColorRemappingInfo)))) {
         layer_buffer->cRI = new_metadata.cRI;
         layer_->update_mask.set(kMetadataUpdate);
+      }
+      if (new_metadata.dynamicMetadata.dynamicMetaDataValid && has_dynamic_md) {
+        *has_dynamic_md = true;
       }
       if (new_metadata.dynamicMetadata.dynamicMetaDataValid &&
           ((new_metadata.dynamicMetadata.dynamicMetaDataLen !=

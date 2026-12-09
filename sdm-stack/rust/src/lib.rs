@@ -7,6 +7,7 @@ pub mod composer_cache;
 pub mod fb_cache;
 pub mod layer_scan;
 pub mod layer_table;
+pub mod snap_meta_cache;
 
 #[cfg(feature = "standalone")]
 #[panic_handler]

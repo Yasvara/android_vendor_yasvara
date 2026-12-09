@@ -60,6 +60,7 @@
 #include <set>
 
 #include "core/buffer_allocator.h"
+#include "yasvara_sdm_stack_rs.h"
 
 namespace sdm {
 
@@ -225,10 +226,27 @@ private:
   void SetRect(const SDMRect &source, LayerRect *target, bool round = false);
   uint32_t GetUint32Color(const SDMColor &source);
 
+  struct CachedColorPod {
+    Dataspace dataspace = {};
+    QtiMatrixCoEfficients matrixCoefficients = {};
+    QtiMasteringDisplay masteringDisplayInfo = {};
+    QtiContentLightLevel contentLightLevel = {};
+    QtiColorRemappingInfo cRI = {};
+    bool csc_from_snapalloc = false;
+  };
+
+  YasSnapMetaCache snap_meta_cache_ = {};
+  CachedColorPod snap_color_slots_[YAS_SNAP_META_CACHE_CAP] = {};
+  bool has_anamorphic_md_ = false;
+
   void GetUBWCStatsFromMetaData(UBWCStats *cr_stats, UbwcCrStatsVector *cr_vec);
-  DisplayError SetMetaData(const SnapHandle *handle, Layer *layer);
+  DisplayError SetMetaData(const SnapHandle *handle, Layer *layer,
+                           bool *has_dynamic_md = nullptr,
+                           bool *used_snapalloc_csc = nullptr);
   uint32_t RoundToStandardFPS(float fps);
-  void ValidateAndSetCSC(const SnapHandle *handle);
+  void ValidateAndSetCSC(const SnapHandle *handle,
+                         bool *has_dynamic_md = nullptr,
+                         bool *used_snapalloc_csc = nullptr);
   void SetDirtyRegions(const SDMRegion& surface_damage);
 };
 
