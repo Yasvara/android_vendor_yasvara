@@ -55,7 +55,13 @@ cc_library_shared {
     vendor: true,
     compile_multilib: "64",
     sanitize: {
-        integer_overflow: true,
+        cfi: false,
+        integer_overflow: false,
+        scs: false,
+        memtag_heap: false,
+    },
+    lto: {
+        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -86,6 +92,7 @@ cc_library_shared {
     ],
     cflags: [
         "-O3",
+        "-fno-stack-protector",
         "-Wall",
         "-Werror",
         "-Wno-missing-field-initializers",
@@ -119,7 +126,13 @@ cc_library_shared {
     vendor: true,
     compile_multilib: "64",
     sanitize: {
-        integer_overflow: true,
+        cfi: false,
+        integer_overflow: false,
+        scs: false,
+        memtag_heap: false,
+    },
+    lto: {
+        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -153,6 +166,7 @@ cc_library_shared {
     ],
     cflags: [
         "-O3",
+        "-fno-stack-protector",
         "-Wall",
         "-Werror",
         "-Wno-missing-field-initializers",
@@ -193,7 +207,13 @@ cc_library_shared {
     vendor: true,
     compile_multilib: "64",
     sanitize: {
-        integer_overflow: true,
+        cfi: false,
+        integer_overflow: false,
+        scs: false,
+        memtag_heap: false,
+    },
+    lto: {
+        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -228,6 +248,7 @@ cc_library_shared {
     ],
     cflags: [
         "-O3",
+        "-fno-stack-protector",
         "-Wall",
         "-Werror",
         "-Wno-missing-field-initializers",
@@ -251,7 +272,13 @@ cc_binary {
     relative_install_path: "hw",
     compile_multilib: "64",
     sanitize: {
-        integer_overflow: true,
+        cfi: false,
+        integer_overflow: false,
+        scs: false,
+        memtag_heap: false,
+    },
+    lto: {
+        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -318,6 +345,7 @@ cc_binary {
     ],
     cflags: [
         "-O3",
+        "-fno-stack-protector",
         "-Wall",
         "-Werror",
         "-Wno-missing-field-initializers",

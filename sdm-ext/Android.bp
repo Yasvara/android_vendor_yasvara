@@ -51,7 +51,13 @@ cc_library_shared {
     vendor: true,
     compile_multilib: "64",
     sanitize: {
-        cfi: true,
+        cfi: false,
+        integer_overflow: false,
+        scs: false,
+        memtag_heap: false,
+    },
+    lto: {
+        thin: true,
     },
     header_libs: [
         "display_core_headers",
@@ -77,6 +83,7 @@ cc_library_shared {
     ],
     cflags: [
         "-O3",
+        "-fno-stack-protector",
         "-Wall",
         "-Wextra",
         "-Wno-unused-parameter",
