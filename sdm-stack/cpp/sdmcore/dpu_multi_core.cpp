@@ -838,6 +838,34 @@ DisplayError DPUMultiCore::GetDynamicDSIClock(uint64_t *bit_clk_rate) {
   return kErrorNone;
 }
 
+DisplayError DPUMultiCore::GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates) {
+  if (!bit_clk_rates) {
+    return kErrorParameters;
+  }
+  bit_clk_rates->clear();
+  bool first = true;
+  for (auto hw_intf : hw_intf_) {
+    std::vector<uint64_t> core_rates;
+    DisplayError error = hw_intf.second->GetSupportedDSIClock(&core_rates);
+    if (error != kErrorNone) {
+      return error;
+    }
+    if (first) {
+      *bit_clk_rates = std::move(core_rates);
+      first = false;
+    } else {
+      bit_clk_rates->erase(
+          std::remove_if(bit_clk_rates->begin(), bit_clk_rates->end(),
+                         [&core_rates](uint64_t rate) {
+                           return std::find(core_rates.begin(), core_rates.end(), rate) ==
+                                  core_rates.end();
+                         }),
+          bit_clk_rates->end());
+    }
+  }
+  return kErrorNone;
+}
+
 DisplayError DPUMultiCore::GetDisplayIdentificationData(uint8_t *out_port, uint32_t *out_data_size,
                                                         uint8_t *out_data) {
   uint8_t out_port_temp = 0;

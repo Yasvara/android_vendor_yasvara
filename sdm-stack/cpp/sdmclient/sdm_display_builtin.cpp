@@ -37,6 +37,7 @@
 #include <utils/debug.h>
 #include <utils/utils.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -1116,6 +1117,23 @@ DisplayError SDMDisplayBuiltIn::SetDynamicDSIClock() {
 DisplayError SDMDisplayBuiltIn::ScheduleDynamicDSIClock(uint64_t bitclk) {
   if (scheduled_dynamic_dsi_clk_) {
     return kErrorPermission;
+  }
+
+  if (bitclk == 0 || !display_intf_) {
+    return kErrorNotSupported;
+  }
+
+  std::vector<uint64_t> supported_rates;
+  DisplayError err = display_intf_->GetSupportedDSIClock(&supported_rates);
+  if (err != kErrorNone ||
+      std::find(supported_rates.begin(), supported_rates.end(), bitclk) == supported_rates.end()) {
+    DLOGW("Rejecting unsupported dynamic DSI clock: %" PRIu64, bitclk);
+    return kErrorNotSupported;
+  }
+
+  uint64_t curr_clk = 0;
+  if (display_intf_->GetDynamicDSIClock(&curr_clk) == kErrorNone && curr_clk == bitclk) {
+    return kErrorNone;
   }
 
   DTRACE_SCOPED();

@@ -293,6 +293,10 @@ DisplayError DPUSingleCore::GetDynamicDSIClock(uint64_t *bit_clk_rate) {
   return hw_intf_->GetDynamicDSIClock(bit_clk_rate);
 }
 
+DisplayError DPUSingleCore::GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates) {
+  return hw_intf_->GetSupportedDSIClock(bit_clk_rates);
+}
+
 DisplayError DPUSingleCore::GetDisplayIdentificationData(uint8_t *out_port, uint32_t *out_data_size,
                                                          uint8_t *out_data) {
   return hw_intf_->GetDisplayIdentificationData(out_port, out_data_size, out_data);

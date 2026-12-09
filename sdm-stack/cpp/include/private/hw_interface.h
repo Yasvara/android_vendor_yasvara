@@ -13,6 +13,7 @@
 #include <private/panel_feature_property_intf.h>
 #include <utils/constants.h>
 #include <string>
+#include <vector>
 
 #include <private/hw_info_interface.h>
 
@@ -129,6 +130,7 @@ class HWInterface {
   virtual DisplayError SetJitterConfig(uint32_t jitter_type, float value, uint32_t time) = 0;
   virtual DisplayError SetDynamicDSIClock(uint64_t bit_clk_rate) = 0;
   virtual DisplayError GetDynamicDSIClock(uint64_t *bit_clk_rate) = 0;
+  virtual DisplayError GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates) = 0;
   virtual DisplayError GetDisplayIdentificationData(uint8_t *out_port, uint32_t *out_data_size,
                                                     uint8_t *out_data) = 0;
   virtual DisplayError SetFrameTrigger(FrameTriggerMode mode) = 0;

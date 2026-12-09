@@ -1199,6 +1199,36 @@ void HWDeviceDRM::PopulateHWPanelInfo() {
   hw_panel_info_.dyn_bitclk_support = connector_info_.dyn_bitclk_support;
   hw_panel_info_.dpu_ctl_op_sync = connector_info_.dpu_ctl_op_sync;
 
+  if (!bitclk_table_logged_ && !connector_info_.modes.empty()) {
+    DLOGW("Panel bitclk table: dyn_bitclk_support=%d modes=%zu",
+          connector_info_.dyn_bitclk_support, connector_info_.modes.size());
+    for (size_t i = 0; i < connector_info_.modes.size(); i++) {
+      const auto &mode_item = connector_info_.modes[i];
+      if (mode_item.sub_modes.empty()) {
+        DLOGW("Mode[%zu]: vrefresh=%u bit_clk_rate=%" PRIu64
+              " default_bit_clk_rate=%" PRIu64 " curr_submode_index=%u dyn_bitclk_list=[]",
+              i, mode_item.mode.vrefresh, mode_item.curr_bit_clk_rate,
+              mode_item.default_bit_clk_rate, mode_item.curr_submode_index);
+        continue;
+      }
+      for (size_t j = 0; j < mode_item.sub_modes.size(); j++) {
+        const auto &sub = mode_item.sub_modes[j];
+        std::string rates_str;
+        for (size_t k = 0; k < sub.dyn_bitclk_list.size(); k++) {
+          if (k > 0) {
+            rates_str += " ";
+          }
+          rates_str += std::to_string(sub.dyn_bitclk_list[k]);
+        }
+        DLOGW("Mode[%zu] submode[%zu]: vrefresh=%u bit_clk_rate=%" PRIu64
+              " default_bit_clk_rate=%" PRIu64 " curr_submode_index=%u dyn_bitclk_list=[%s]",
+              i, j, mode_item.mode.vrefresh, mode_item.curr_bit_clk_rate,
+              mode_item.default_bit_clk_rate, mode_item.curr_submode_index, rates_str.c_str());
+      }
+    }
+    bitclk_table_logged_ = true;
+  }
+
   // no supprt for 90 rotation only flips or 180 supported
   hw_panel_info_.panel_orientation.rotation = 0;
   hw_panel_info_.panel_orientation.flip_horizontal =
@@ -1373,7 +1403,45 @@ void HWDeviceDRM::SetDisplaySwitchMode(uint32_t index) {
         if (sub_mode.panel_compression_mode == target_compression) {
           connector_info_.modes[mode_index].curr_submode_index = submode_idx;
           index = mode_index;
-          to_set.curr_bit_clk_rate = GetSupportedBitClkRate(index, target_bit_clk);
+          const auto &dst_list =
+              connector_info_.modes[index].sub_modes[submode_idx].dyn_bitclk_list;
+          if (!connector_info_.dyn_bitclk_support || dst_list.empty()) {
+            // Static-clock panel or submode without a dynamic bitclk list: keep the
+            // destination mode's own bit_clk_rate from the mode blob.
+            if (connector_info_.modes[index].curr_bit_clk_rate == 0 &&
+                connector_info_.modes[index].default_bit_clk_rate != 0) {
+              connector_info_.modes[index].curr_bit_clk_rate =
+                  connector_info_.modes[index].default_bit_clk_rate;
+            }
+            to_set.curr_bit_clk_rate = connector_info_.modes[index].curr_bit_clk_rate;
+          } else {
+            uint64_t request_clk = target_bit_clk;
+            if (request_clk == 0 ||
+                std::find(dst_list.begin(), dst_list.end(), request_clk) == dst_list.end()) {
+              uint64_t dst_curr = connector_info_.modes[index].curr_bit_clk_rate;
+              uint64_t dst_default = connector_info_.modes[index].default_bit_clk_rate;
+              if (dst_curr != 0 &&
+                  std::find(dst_list.begin(), dst_list.end(), dst_curr) != dst_list.end()) {
+                request_clk = dst_curr;
+              } else if (dst_default != 0 &&
+                         std::find(dst_list.begin(), dst_list.end(), dst_default) !=
+                             dst_list.end()) {
+                request_clk = dst_default;
+              } else {
+                for (uint64_t rate : dst_list) {
+                  if (rate != 0) {
+                    request_clk = rate;
+                    break;
+                  }
+                }
+              }
+            }
+            uint64_t chosen_clk = GetSupportedBitClkRate(index, request_clk);
+            if (chosen_clk != 0) {
+              connector_info_.modes[index].curr_bit_clk_rate = chosen_clk;
+              to_set.curr_bit_clk_rate = chosen_clk;
+            }
+          }
           break;
         }
       }
@@ -3603,6 +3671,10 @@ DisplayError HWDeviceDRM::GetDynamicDSIClock(uint64_t *bit_clk_rate) {
   return kErrorNotSupported;
 }
 
+DisplayError HWDeviceDRM::GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates) {
+  return kErrorNotSupported;
+}
+
 DisplayError HWDeviceDRM::UpdateTransferTime(uint32_t transfer_time) {
   connector_info_.modes[current_mode_index_].transfer_time_us = transfer_time;
   PopulateHWPanelInfo();
@@ -3785,29 +3857,49 @@ void HWDeviceDRM::SetTopologySplit(HWTopology hw_topology, uint32_t *split_numbe
 
 uint64_t HWDeviceDRM::GetSupportedBitClkRate(uint32_t new_mode_index,
                                 uint64_t bit_clk_rate_request) {
-  if (current_mode_index_ == new_mode_index) {
-    uint32_t submode_idx = connector_info_.modes[current_mode_index_].curr_submode_index;
-    sde_drm::DRMSubModeInfo curr_sub_mode =
-                         connector_info_.modes[current_mode_index_].sub_modes[submode_idx];
-    if ((std::find(curr_sub_mode.dyn_bitclk_list.begin(), curr_sub_mode.dyn_bitclk_list.end(),
-         bit_clk_rate_request) != curr_sub_mode.dyn_bitclk_list.end())) {
-      return bit_clk_rate_request;
-    } else {
-      DLOGW("Requested rate not supported: %" PRIu64, bit_clk_rate_request);
-      return connector_info_.modes[current_mode_index_].curr_bit_clk_rate;
+  if (new_mode_index >= connector_info_.modes.size()) {
+    DLOGW("Invalid mode index %u (modes=%zu)", new_mode_index, connector_info_.modes.size());
+    return 0;
+  }
+  const auto &target_mode = connector_info_.modes[new_mode_index];
+  uint32_t submode_idx = target_mode.curr_submode_index;
+  if (submode_idx >= target_mode.sub_modes.size()) {
+    DLOGW("Invalid submode_idx %u for mode %u", submode_idx, new_mode_index);
+    return target_mode.curr_bit_clk_rate ? target_mode.curr_bit_clk_rate
+                                         : target_mode.default_bit_clk_rate;
+  }
+
+  const auto &dyn_list = target_mode.sub_modes[submode_idx].dyn_bitclk_list;
+  if (bit_clk_rate_request != 0 &&
+      std::find(dyn_list.begin(), dyn_list.end(), bit_clk_rate_request) != dyn_list.end()) {
+    return bit_clk_rate_request;
+  }
+
+  DLOGW("Requested rate not supported: %" PRIu64, bit_clk_rate_request);
+
+  auto is_in_list = [&dyn_list](uint64_t rate) {
+    return rate != 0 && std::find(dyn_list.begin(), dyn_list.end(), rate) != dyn_list.end();
+  };
+
+  if (!dyn_list.empty()) {
+    if (current_mode_index_ == new_mode_index && is_in_list(target_mode.curr_bit_clk_rate)) {
+      return target_mode.curr_bit_clk_rate;
+    }
+    if (is_in_list(target_mode.default_bit_clk_rate)) {
+      return target_mode.default_bit_clk_rate;
+    }
+    for (uint64_t rate : dyn_list) {
+      if (rate != 0) {
+        return rate;
+      }
     }
   }
 
-  uint32_t submode_idx = connector_info_.modes[new_mode_index].curr_submode_index;
-  sde_drm::DRMSubModeInfo curr_sub_mode =
-                       connector_info_.modes[new_mode_index].sub_modes[submode_idx];
-  if ((std::find(curr_sub_mode.dyn_bitclk_list.begin(), curr_sub_mode.dyn_bitclk_list.end(),
-       bit_clk_rate_request) != curr_sub_mode.dyn_bitclk_list.end())) {
-    return bit_clk_rate_request;
-  } else {
-    DLOGW("Requested rate not supported: %" PRIu64, bit_clk_rate_request);
-    return connector_info_.modes[new_mode_index].default_bit_clk_rate;
+  if (current_mode_index_ == new_mode_index && target_mode.curr_bit_clk_rate != 0) {
+    return target_mode.curr_bit_clk_rate;
   }
+  return target_mode.default_bit_clk_rate ? target_mode.default_bit_clk_rate
+                                          : target_mode.curr_bit_clk_rate;
 }
 
 bool HWDeviceDRM::SetupConcurrentWriteback(const HWLayersInfo &hw_layer_info, bool validate,

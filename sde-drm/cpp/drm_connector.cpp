@@ -336,14 +336,49 @@ DRMConnector *DRMConnectorManager::FindConnectorLocked(uint32_t obj_id) const {
   return nullptr;
 }
 
+static inline bool ParseBitClkRateToken(const string &token, uint64_t *out_rate) {
+  if (!out_rate) {
+    return false;
+  }
+  size_t start = token.find_first_not_of(" \t\r\n");
+  if (start == string::npos) {
+    return false;
+  }
+  size_t end = token.find_last_not_of(" \t\r\n");
+  string trimmed = token.substr(start, end - start + 1);
+  if (trimmed.empty() || trimmed[0] == '-') {
+    return false;
+  }
+  // libsdedrm is built with -fno-exceptions, so std::stoull cannot be used.
+  errno = 0;
+  char *parse_end = nullptr;
+  unsigned long long parsed = strtoull(trimmed.c_str(), &parse_end, 10);
+  if (parse_end == trimmed.c_str() || *parse_end != '\0' || errno == ERANGE || parsed == 0) {
+    return false;
+  }
+  *out_rate = static_cast<uint64_t>(parsed);
+  return true;
+}
+
 static inline vector<uint64_t> GetBitClkRates(const string &bitclk_rates) {
-  stringstream line(bitclk_rates);
+  string normalized = bitclk_rates;
+  for (char &ch : normalized) {
+    if (ch == ',') {
+      ch = ' ';
+    }
+  }
+  stringstream line(normalized);
   string bitclk_rate {};
   vector<uint64_t> dyn_bitclk_list {};
 
   DRM_LOGI("Setting dynamic bitclk list: %s", bitclk_rates.c_str());
   while (line >> bitclk_rate) {
-    dyn_bitclk_list.push_back(std::stoi(bitclk_rate));
+    uint64_t parsed_rate = 0;
+    if (ParseBitClkRateToken(bitclk_rate, &parsed_rate)) {
+      dyn_bitclk_list.push_back(parsed_rate);
+    } else {
+      DRM_LOGW("Ignoring invalid dyn_bitclk_list token: '%s'", bitclk_rate.c_str());
+    }
   }
   return dyn_bitclk_list;
 }
@@ -886,9 +921,16 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
       mode_item->hmin = std::stoi(string(line, pu_hmin.length()));
     } else if (line.find(pu_roimerge) != string::npos) {
       mode_item->roi_merge = std::stoi(string(line, pu_roimerge.length()));
-    } else if (line.find(bit_clk_rate) != string::npos) {
-      mode_item->default_bit_clk_rate = std::stoi(string(line, bit_clk_rate.length()));
-      mode_item->curr_bit_clk_rate = std::stoi(string(line, bit_clk_rate.length()));
+    } else if (size_t key_start = line.find_first_not_of(" \t");
+               key_start != string::npos &&
+               line.compare(key_start, bit_clk_rate.length(), bit_clk_rate) == 0) {
+      uint64_t parsed_rate = 0;
+      if (ParseBitClkRateToken(line.substr(key_start + bit_clk_rate.length()), &parsed_rate)) {
+        mode_item->default_bit_clk_rate = parsed_rate;
+        mode_item->curr_bit_clk_rate = parsed_rate;
+      } else {
+        DRM_LOGW("Ignoring invalid bit_clk_rate line: '%s'", line.c_str());
+      }
     } else if (line.find(mdp_transfer_time_us) != string::npos) {
       mode_item->transfer_time_us = std::stoi(string(line, mdp_transfer_time_us.length()));
     } else if (line.find(mdp_transfer_time_us_min) != string::npos) {

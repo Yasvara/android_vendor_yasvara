@@ -186,18 +186,47 @@ DisplayError HWPeripheralDRM::SetDynamicDSIClock(uint64_t bit_clk_rate) {
     return kErrorNotSupported;
   }
 
-  if (GetSupportedBitClkRate(current_mode_index_, bit_clk_rate) ==
-      connector_info_.modes[current_mode_index_].curr_bit_clk_rate) {
+  uint32_t submode_idx = connector_info_.modes[current_mode_index_].curr_submode_index;
+  const auto &sub_modes = connector_info_.modes[current_mode_index_].sub_modes;
+  if (submode_idx >= sub_modes.size()) {
+    return kErrorNotSupported;
+  }
+
+  const auto &dyn_list = sub_modes[submode_idx].dyn_bitclk_list;
+  uint64_t supported_rate = GetSupportedBitClkRate(current_mode_index_, bit_clk_rate);
+  if (bit_clk_rate == 0 || supported_rate == 0 || supported_rate != bit_clk_rate ||
+      std::find(dyn_list.begin(), dyn_list.end(), supported_rate) == dyn_list.end()) {
+    return kErrorNotSupported;
+  }
+
+  if (supported_rate == connector_info_.modes[current_mode_index_].curr_bit_clk_rate) {
     return kErrorNone;
   }
 
-  bit_clk_rate_ = bit_clk_rate;
+  bit_clk_rate_ = supported_rate;
   return kErrorNone;
 }
 
 DisplayError HWPeripheralDRM::GetDynamicDSIClock(uint64_t *bit_clk_rate) {
   // Update bit_rate corresponding to current refresh rate.
-  *bit_clk_rate = (uint32_t)connector_info_.modes[current_mode_index_].curr_bit_clk_rate;
+  *bit_clk_rate = connector_info_.modes[current_mode_index_].curr_bit_clk_rate;
+  return kErrorNone;
+}
+
+DisplayError HWPeripheralDRM::GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates) {
+  if (!bit_clk_rates) {
+    return kErrorParameters;
+  }
+  bit_clk_rates->clear();
+  if (!hw_panel_info_.dyn_bitclk_support ||
+      current_mode_index_ >= connector_info_.modes.size()) {
+    return kErrorNotSupported;
+  }
+  const auto &curr_mode = connector_info_.modes[current_mode_index_];
+  if (curr_mode.curr_submode_index >= curr_mode.sub_modes.size()) {
+    return kErrorNotSupported;
+  }
+  *bit_clk_rates = curr_mode.sub_modes[curr_mode.curr_submode_index].dyn_bitclk_list;
   return kErrorNone;
 }
 

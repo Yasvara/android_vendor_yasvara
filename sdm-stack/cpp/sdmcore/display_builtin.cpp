@@ -2754,8 +2754,7 @@ DisplayError DisplayBuiltIn::GetSupportedDSIClock(std::vector<uint64_t> *bitclk_
     return kErrorNotSupported;
   }
 
-  *bitclk_rates = client_ctx_.hw_panel_info.bitclk_rates;
-  return kErrorNone;
+  return dpu_core_mux_->GetSupportedDSIClock(bitclk_rates);
 }
 
 DisplayError DisplayBuiltIn::SetJitterConfig(uint32_t jitter_type, float value, uint32_t time) {
@@ -2787,7 +2786,10 @@ DisplayError DisplayBuiltIn::SetDynamicDSIClock(uint64_t bit_clk_rate) {
   }
 
   uint64_t current_clk = 0;
-  std::vector<uint64_t> &clk_rates = client_ctx_.hw_panel_info.bitclk_rates;
+  std::vector<uint64_t> clk_rates;
+  if (dpu_core_mux_->GetSupportedDSIClock(&clk_rates) != kErrorNone) {
+    return kErrorNotSupported;
+  }
   GetDynamicDSIClock(&current_clk);
   bool valid = std::find(clk_rates.begin(), clk_rates.end(), bit_clk_rate) != clk_rates.end();
   if (current_clk == bit_clk_rate || !valid) {

@@ -63,6 +63,7 @@ class DPUSingleCore : public DPUCoreMux {
   DisplayError SetDisplayDppsAdROI(void *payload);
   DisplayError SetDynamicDSIClock(uint64_t bit_clk_rate);
   DisplayError GetDynamicDSIClock(uint64_t *bit_clk_rate);
+  DisplayError GetSupportedDSIClock(std::vector<uint64_t> *bit_clk_rates);
   DisplayError GetDisplayIdentificationData(uint8_t *out_port, uint32_t *out_data_size,
                                             uint8_t *out_data);
   DisplayError SetFrameTrigger(FrameTriggerMode mode, uint32_t core_id);
