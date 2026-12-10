@@ -1025,6 +1025,34 @@ mod tests {
     }
 
     #[test]
+    fn qseed3_statusbar_unscaled_and_wallpaper_scaled_blend_cfg() {
+        use crate::abi::DisplayError_kErrorNone;
+        use crate::qseed3::{compute_qseed3, YasScaleOut};
+
+        // VRI[StatusBar]#2: 1280x170 -> 1280x170 (unscaled DMA, harus full zeroed)
+        let mut sb = YasScaleOut::default();
+        assert_eq!(
+            compute_qseed3(1280.0, 170.0, 1280.0, 170.0, false, &mut sb),
+            DisplayError_kErrorNone
+        );
+        assert_eq!(sb.enable_scale, 0);
+        assert_eq!(sb.blend_cfg, 0);
+
+        // Wallpaper#0: 1141x2471 -> 1280x2772 (scaled VIG, bilinear -> blend_cfg 0, ext == src)
+        let mut wp = YasScaleOut::default();
+        assert_eq!(
+            compute_qseed3(1141.0, 2471.0, 1280.0, 2772.0, false, &mut wp),
+            DisplayError_kErrorNone
+        );
+        assert_eq!(wp.enable_scale, 1);
+        assert_eq!(wp.blend_cfg, 0);
+        assert_eq!(wp.planes[0].left_ext, 1141);
+        assert_eq!(wp.planes[0].top_ext, 2471);
+        assert_eq!(wp.planes[0].left_rpt, 1);
+        assert_eq!(wp.planes[0].top_rpt, 1);
+    }
+
+    #[test]
     fn qseed3_pixel_extension_satisfies_sde_plane_validate_scaler_v2() {
         use crate::abi::DisplayError_kErrorNone;
         use crate::qseed3::{compute_qseed3, YasScaleOut};

@@ -94,7 +94,9 @@ pub fn compute_qseed3(
     out.y_rgb_filter = FILTER_BILINEAR;
     out.uv_filter = FILTER_BILINEAR;
     out.alpha_filter = ALPHA_BILINEAR;
-    out.blend_cfg = 1;
+    // 0 = kBlendFilterCircular; kBlendFilterSeparable (1) demands a separable LUT
+    // upload which we never do (lut_flag = 0), matching Ghidra GetSDMBlendingFilter.
+    out.blend_cfg = 0;
     out.dst_width = dst_w;
     out.dst_height = dst_h;
 
