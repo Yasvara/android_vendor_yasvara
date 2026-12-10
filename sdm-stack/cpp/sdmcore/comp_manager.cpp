@@ -1083,6 +1083,9 @@ DisplayError CompManager::CaptureCwb(Handle display_ctx, const LayerBuffer &outp
   DisplayCompositionContext *display_comp_ctx =
       reinterpret_cast<DisplayCompositionContext *>(display_ctx);
   DisplayError error = kErrorNone;
+  if (!cwb_mgr_intf_) {
+    return kErrorNotSupported;
+  }
   error = cwb_mgr_intf_->CaptureCwb(display_comp_ctx->display_id.GetDisplayId(), kCwbClientExternal,
                                     output_buffer, cwb_config, this);
   return error;
@@ -1129,6 +1132,9 @@ bool CompManager::HasPendingCwbRequest(Handle display_ctx) {
 
   DisplayCompositionContext *display_comp_ctx =
       reinterpret_cast<DisplayCompositionContext *>(display_ctx);
+  if (!cwb_mgr_intf_) {
+    return false;
+  }
   return cwb_mgr_intf_->HasPendingCwbRequest(display_comp_ctx->display_id.GetDisplayId());
 }
 

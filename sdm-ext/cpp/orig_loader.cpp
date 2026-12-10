@@ -111,27 +111,36 @@ uint32_t GetIdlePolicy() {
   }
 
 #define YAS_FORWARD_FACTORY(SYM) YAS_FORWARD_FACTORY_RET(void *, SYM)
+// Unreferenced / dead cold symbols on onyx (0 refs in sdm-stack): return nullptr directly
+// without triggering dlopen("libsdmextension_orig.so").
+#define YAS_DEAD_FACTORY_RET(RET, SYM)                                      extern "C" __attribute__((visibility("default"))) RET SYM() {               return nullptr;                                                         }
+#define YAS_DEAD_FACTORY(SYM) YAS_DEAD_FACTORY_RET(void *, SYM)
 
-YAS_FORWARD_FACTORY(GetCpuHintInterface)
+// 14 dead cold symbols (0 references in sdm-stack)
+YAS_DEAD_FACTORY(GetCpuHintInterface)
+// CoreImpl::InitializeSDMUtils() dereferences the result without a null check, so this
+// one must forward to the original instead of returning nullptr (SIGSEGV at boot).
 YAS_FORWARD_FACTORY(GetUtilsFactoryIntf)
+YAS_DEAD_FACTORY(GetPanelFeatureFactoryPrivIntf)
+YAS_DEAD_FACTORY(GetDemuraJournalFactoryIntf)
+YAS_DEAD_FACTORY(GetDemuraFileHandlerFactoryIntf)
+YAS_DEAD_FACTORY(GetDemuraTnIpcUvmFactIntf)
+YAS_DEAD_FACTORY(GetDemuraTnEventHandlerFactIntf)
+YAS_DEAD_FACTORY(GetDemuraTnTimerFactIntf)
+YAS_DEAD_FACTORY(GetDemuraTnCaptureFactoryIntf)
+YAS_DEAD_FACTORY(GetChecksumIntf)
+YAS_DEAD_FACTORY(GetPaHistFactIntf)
+YAS_DEAD_FACTORY(GetDisplayThermalFactoryIntf)
+YAS_DEAD_FACTORY(GetDisplayEventFactIntf)
+
+// 6 symbols referenced in sdm-stack (forwarded only when orig fallback is active)
 YAS_FORWARD_FACTORY(GetVmFileXferClientFactIntfExtn)
-YAS_FORWARD_FACTORY(GetPanelFeatureFactoryPrivIntf)
 YAS_FORWARD_FACTORY(GetPanelFeatureFactoryIntf)
 YAS_FORWARD_FACTORY(GetNoiseAlgoFactoryIntf)
-YAS_FORWARD_FACTORY(GetDemuraJournalFactoryIntf)
-YAS_FORWARD_FACTORY(GetDemuraFileHandlerFactoryIntf)
-YAS_FORWARD_FACTORY(GetDemuraTnIpcUvmFactIntf)
 YAS_FORWARD_FACTORY(GetDemuraTnCoreUvmFactoryIntf)
-YAS_FORWARD_FACTORY(GetDemuraTnEventHandlerFactIntf)
-YAS_FORWARD_FACTORY(GetDemuraTnTimerFactIntf)
-YAS_FORWARD_FACTORY(GetDemuraTnCaptureFactoryIntf)
-YAS_FORWARD_FACTORY(GetChecksumIntf)
-YAS_FORWARD_FACTORY(GetPaHistFactIntf)
-YAS_FORWARD_FACTORY(GetDisplayThermalFactoryIntf)
 YAS_FORWARD_FACTORY(GetFeatureLicenseFactoryIntf)
-YAS_FORWARD_FACTORY(GetDisplayEventFactIntf)
 
 namespace sdm {
-YAS_FORWARD_FACTORY_RET(CwbManagerInterface *, GetCwbManagerInterface)
+YAS_DEAD_FACTORY_RET(CwbManagerInterface *, GetCwbManagerInterface)
 YAS_FORWARD_FACTORY_RET(DispEventProxyFactIntf *, GetDispEventProxyFactIntf)
 }  // namespace sdm
