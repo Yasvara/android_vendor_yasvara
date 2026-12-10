@@ -10,7 +10,11 @@ pub mod partial_update;
 pub mod precheck;
 pub mod rect;
 pub mod resource;
+pub mod capabilities;
+pub mod cwb;
+pub mod qseed3;
 pub mod strategy;
+pub mod tonemap;
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use partial_update::{YasPuConfig, YasPuEngine, YasPuFrameIn, YasPuOut};
@@ -333,6 +337,137 @@ pub extern "C" fn yas_sdm_compression_ratio(
         is_rotator_dst != 0,
         is_ubwc_v4 != 0,
     )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_compute_default_qos(
+    panel_w: u32,
+    panel_h: u32,
+    fps: u32,
+    v_total: u32,
+    h_total: u32,
+    max_sde_clk: u32,
+    ib_fudge_x100: u32,
+    out: *mut resource::YasQosData,
+) -> i32 {
+    if out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    resource::compute_default_qos(
+        panel_w,
+        panel_h,
+        fps,
+        v_total,
+        h_total,
+        max_sde_clk,
+        ib_fudge_x100,
+        &mut *out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_is_rotator_format(hw: *const YasHwCoreCaps, fmt: u32) -> u8 {
+    if hw.is_null() {
+        return 0;
+    }
+    if resource::is_rotator_format(&*hw, fmt) { 1 } else { 0 }
+}
+
+// =============================== Capabilities C ABI ====================
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_default_caps_from_hw(has_hdr: u8, has_dv: u8) -> u32 {
+    capabilities::default_caps_from_hw(has_hdr != 0, has_dv != 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_get_capability(
+    hw_cap_flags: u32,
+    capability: i32,
+    support_out: *mut u8,
+) -> i32 {
+    if support_out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    capabilities::get_capability(hw_cap_flags, capability, &mut *support_out)
+}
+
+// =============================== QSEED3 & Color C ABI ==================
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_compute_qseed3(
+    src_w: f32,
+    src_h: f32,
+    dst_w: f32,
+    dst_h: f32,
+    is_yuv420: u8,
+    out: *mut qseed3::YasScaleOut,
+) -> i32 {
+    if out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    qseed3::compute_qseed3(src_w, src_h, dst_w, dst_h, is_yuv420 != 0, &mut *out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_classify_color_pipeline(layer: *const tonemap::YasColorLayerIn) -> u8 {
+    if layer.is_null() {
+        return tonemap::COLOR_PIPE_NONE;
+    }
+    tonemap::classify_color_pipeline(&*layer)
+}
+
+// =============================== CWB Engine C ABI ======================
+
+struct CwbSlot {
+    in_use: AtomicBool,
+    engine: core::cell::UnsafeCell<cwb::YasCwbEngine>,
+}
+unsafe impl Sync for CwbSlot {}
+
+static CWB_SLOT: CwbSlot = CwbSlot {
+    in_use: AtomicBool::new(false),
+    engine: core::cell::UnsafeCell::new(cwb::YasCwbEngine::new()),
+};
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_init(wb_ids: *const i32, count: u32) -> i32 {
+    let mut ids = [0i32; cwb::WB_MAX_CONNECTORS];
+    let n = (count as usize).min(cwb::WB_MAX_CONNECTORS);
+    if !wb_ids.is_null() && n > 0 {
+        let mut i = 0usize;
+        while i < n {
+            ids[i] = *wb_ids.add(i);
+            i += 1;
+        }
+    }
+    (*CWB_SLOT.engine.get()).init(&ids[..n]);
+    CWB_SLOT.in_use.store(true, Ordering::Release);
+    abi::DisplayError_kErrorNone
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_enqueue(req: *const cwb::YasCwbRequest) -> i32 {
+    if req.is_null() || !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return abi::DisplayError_kErrorParameters;
+    }
+    (*CWB_SLOT.engine.get()).enqueue(&*req)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_has_pending(display_id: u32) -> u8 {
+    if !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return 0;
+    }
+    if (*CWB_SLOT.engine.get()).has_pending(display_id) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_teardown(display_id: u32) -> u8 {
+    if !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return 0;
+    }
+    if (*CWB_SLOT.engine.get()).teardown(display_id) { 1 } else { 0 }
 }
 
 // =============================== Unit Tests ============================
@@ -823,5 +958,208 @@ mod tests {
         assert!((compression_ratio(0x0c, true, false, true) - 7.5).abs() < 1e-5);
         assert!((compression_ratio(0x0c, true, false, false) - 4.0).abs() < 1e-5);
         assert!((compression_ratio(0x01, false, false, true) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn capabilities_o1_bitmask_matches_sm8735_hdr() {
+        use crate::capabilities::{default_caps_from_hw, get_capability};
+        use crate::abi::{
+            DisplayError_kErrorNone, DisplayError_kErrorNotSupported,
+            FeatureCapability_kDolbyVisionCapability, FeatureCapability_kHDR10Capability,
+            FeatureCapability_kHDR10PlusCapability,
+        };
+        let caps = default_caps_from_hw(true, false);
+        let mut sup = 0u8;
+        assert_eq!(get_capability(caps, FeatureCapability_kHDR10Capability, &mut sup), DisplayError_kErrorNone);
+        assert_eq!(sup, 1);
+        assert_eq!(get_capability(caps, FeatureCapability_kHDR10PlusCapability, &mut sup), DisplayError_kErrorNone);
+        assert_eq!(sup, 1);
+        assert_eq!(get_capability(caps, FeatureCapability_kDolbyVisionCapability, &mut sup), DisplayError_kErrorNone);
+        assert_eq!(sup, 0);
+        assert_eq!(get_capability(caps, 999, &mut sup), DisplayError_kErrorNotSupported);
+    }
+
+    #[test]
+    fn default_qos_computes_non_zero_floor_without_orig() {
+        use crate::resource::{compute_default_qos, YasQosData};
+        use crate::abi::DisplayError_kErrorNone;
+        let mut qos = YasQosData::default();
+        assert_eq!(compute_default_qos(1280, 2772, 120, 2848, 1370, 0, 125, &mut qos), DisplayError_kErrorNone);
+        assert_eq!(qos.valid, 1);
+        assert!(qos.clock_hz > 400_000_000);
+        assert!(qos.core_ab_bps > 4_000_000_000);
+        assert!(qos.core_ib_bps > qos.core_ab_bps);
+        assert_eq!(qos.ubwc_clock_hz, qos.clock_hz);
+    }
+
+    #[test]
+    fn cwb_engine_queues_and_preempts_wb_by_priority() {
+        use crate::cwb::{YasCwbEngine, YasCwbRequest, WB_USAGE_CWB_EXTERNAL, WB_USAGE_CWB_INTERNAL, WB_USAGE_WFD};
+        use crate::abi::DisplayError_kErrorNone;
+        let mut eng = YasCwbEngine::new();
+        eng.init(&[101]);
+        assert_eq!(eng.register_display(0, 0), DisplayError_kErrorNone);
+        assert_eq!(eng.register_display(1, 1), DisplayError_kErrorNone);
+
+        let mut req = YasCwbRequest::default();
+        req.req_id = 42;
+        req.display_id = 0;
+        req.client = WB_USAGE_CWB_INTERNAL;
+        assert_eq!(eng.enqueue(&req), DisplayError_kErrorNone);
+        assert!(eng.has_pending(0));
+
+        let mut out_req = YasCwbRequest::default();
+        let mut wb = -1;
+        assert_eq!(eng.dequeue_for_commit(0, &mut out_req, &mut wb), DisplayError_kErrorNone);
+        assert_eq!(out_req.req_id, 42);
+        assert_eq!(wb, 101);
+        assert!(!eng.has_pending(0));
+
+        // Higher-priority WFD preempts CWB_INTERNAL
+        assert_eq!(eng.acquire_wb(1, WB_USAGE_WFD), 101);
+        // Lower-priority CWB_EXTERNAL cannot preempt WFD
+        assert_eq!(eng.acquire_wb(0, WB_USAGE_CWB_EXTERNAL), -1);
+        eng.release_wb(101);
+        assert_eq!(eng.acquire_wb(0, WB_USAGE_CWB_EXTERNAL), 101);
+        assert!(eng.teardown(0));
+    }
+
+    #[test]
+    fn qseed3_pixel_extension_satisfies_sde_plane_validate_scaler_v2() {
+        use crate::abi::DisplayError_kErrorNone;
+        use crate::qseed3::{compute_qseed3, YasScaleOut};
+
+        // Kasus persis dmesg_black.txt: plane121 crop 1141x2471 (src 1536x2720) -> 1280x2772
+        let mut sc = YasScaleOut::default();
+        assert_eq!(
+            compute_qseed3(1141.0, 2471.0, 1280.0, 2772.0, false, &mut sc),
+            DisplayError_kErrorNone
+        );
+        let p0 = sc.planes[0];
+        // Kontrak kernel: num_ext_pxls_lr == src + left_ftch + right_ftch; overfetch=0 -> == src
+        assert_eq!(p0.left_ext, 1141);
+        assert_eq!(p0.top_ext, 2471);
+
+        // Kasus persis plane83: crop 1280x2771 (src 1280x2784) -> 1280x2772 (vertical-only scale)
+        let mut sc2 = YasScaleOut::default();
+        assert_eq!(
+            compute_qseed3(1280.0, 2771.0, 1280.0, 2772.0, false, &mut sc2),
+            DisplayError_kErrorNone
+        );
+        let q0 = sc2.planes[0];
+        assert_eq!(q0.left_ext, 1280);
+        assert_eq!(q0.top_ext, 2771);
+
+        // Chroma 4:2:0 plane: kernel meng-halve src chroma sebelum fetch
+        let mut sc3 = YasScaleOut::default();
+        assert_eq!(
+            compute_qseed3(1920.0, 1080.0, 1280.0, 720.0, true, &mut sc3),
+            DisplayError_kErrorNone
+        );
+        let u1 = sc3.planes[1];
+        assert_eq!(u1.left_ext, u1.src_width as i32);
+        assert_eq!(u1.top_ext, u1.src_height as i32);
+    }
+
+    #[test]
+    fn qseed3_and_tonemap_handle_scaled_sdr_yuv_and_source_split_inline_rot() {
+        use crate::qseed3::{compute_qseed3, YasScaleOut};
+        use crate::tonemap::{
+            classify_color_pipeline, YasColorLayerIn, YasToneMapCache,
+            COLOR_PIPE_HDR_TONEMAP, COLOR_PIPE_NONE, PRIMARIES_BT2020, PRIMARIES_BT709_5,
+            TRANSFER_SMPTE_170M, TRANSFER_SMPTE_ST2084, TRANSFER_SRGB,
+        };
+        use crate::resource::{
+            resource_prepare, YasHwPipeCap, YasPipeTable, YasResLayerIn, YasResPrepareIn,
+            YasResPrepareOut, PIPE_TYPE_DMA, PIPE_TYPE_VIG, SUBBLOCK_DMA, SUBBLOCK_VIG,
+        };
+        use crate::precheck::YasHwCoreCaps;
+        use crate::rect::YasRect;
+        use crate::strategy::LFLAG_YUV;
+        use crate::abi::DisplayError_kErrorNone;
+
+        // 1. QSEED3 1080p YUV420 -> 1280x720 downscale
+        let mut sc = YasScaleOut::default();
+        assert_eq!(compute_qseed3(1920.0, 1080.0, 1280.0, 720.0, true, &mut sc), DisplayError_kErrorNone);
+        assert_eq!(sc.enable_scale, 1);
+        assert_eq!(sc.planes[0].src_width, 1920);
+        assert_eq!(sc.planes[1].src_width, 960); // 4:2:0 chroma halved
+        assert!(sc.planes[0].phase_step_x > (1 << 21)); // downscale > 1.0
+
+        // 2. ToneMap classification + LRU cache
+        let mut sdr_yuv = YasColorLayerIn::default();
+        sdr_yuv.layer_id = 77;
+        sdr_yuv.is_yuv = 1;
+        sdr_yuv.src_primaries = PRIMARIES_BT709_5;
+        sdr_yuv.src_transfer = TRANSFER_SMPTE_170M;
+        sdr_yuv.blend_primaries = PRIMARIES_BT709_5;
+        sdr_yuv.blend_transfer = TRANSFER_SRGB;
+        sdr_yuv.layer_brightness = 1.0;
+        let mut cache = YasToneMapCache::new();
+        let (k1, hit1) = cache.lookup_or_classify(&sdr_yuv);
+        assert_eq!(k1, COLOR_PIPE_NONE);
+        assert!(!hit1);
+        let (k2, hit2) = cache.lookup_or_classify(&sdr_yuv);
+        assert_eq!(k2, COLOR_PIPE_NONE);
+        assert!(hit2);
+
+        let mut hdr = sdr_yuv;
+        hdr.src_primaries = PRIMARIES_BT2020;
+        hdr.src_transfer = TRANSFER_SMPTE_ST2084;
+        assert_eq!(classify_color_pipeline(&hdr), COLOR_PIPE_HDR_TONEMAP);
+
+        // 3. Source-split wide layer (>2560px) + inline-rot layer in resource_prepare
+        let mut hw = YasHwCoreCaps::default();
+        hw.max_pipe_width = 2560;
+        hw.max_pipe_width_dma = 2560;
+        hw.max_scaler_pipe_width = 2560;
+        hw.max_scale_up = 20;
+        hw.max_scale_down = 4;
+        hw.is_src_split = 1;
+        hw.has_qseed3 = 1;
+        hw.has_inline_rot = 1;
+        hw.inrot_max_downscale = 2.2;
+
+        let mut pt = YasPipeTable::default();
+        pt.count = 4;
+        pt.pipes[0] = YasHwPipeCap { pipe_id: 100, pipe_idx: 0, pipe_type: PIPE_TYPE_VIG, sub_block_type: SUBBLOCK_VIG, is_virtual: 0, block_sec_ui: 0 };
+        pt.pipes[1] = YasHwPipeCap { pipe_id: 101, pipe_idx: 1, pipe_type: PIPE_TYPE_VIG, sub_block_type: SUBBLOCK_VIG, is_virtual: 0, block_sec_ui: 0 };
+        pt.pipes[2] = YasHwPipeCap { pipe_id: 102, pipe_idx: 2, pipe_type: PIPE_TYPE_VIG, sub_block_type: SUBBLOCK_VIG, is_virtual: 0, block_sec_ui: 0 };
+        pt.pipes[3] = YasHwPipeCap { pipe_id: 200, pipe_idx: 3, pipe_type: PIPE_TYPE_DMA, sub_block_type: SUBBLOCK_DMA, is_virtual: 0, block_sec_ui: 0 };
+
+        let mut pin = YasResPrepareIn::default();
+        pin.mixer_w = 3840;
+        pin.mixer_h = 2160;
+        pin.hw_layer_count = 2;
+        // Layer 0: 3840x2160 YUV -> needs dual-pipe source split (2 VIG pipes) + QSEED3
+        pin.layers[0] = YasResLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 3840.0, 2160.0),
+            dst_rect: YasRect::new(0.0, 0.0, 3840.0, 2160.0),
+            format: 0x207,
+            flags: LFLAG_YUV,
+            bpp_x2: 3,
+            is_ubwc: 1,
+            ..Default::default()
+        };
+        // Layer 1: 1080x1920 rotated 90 deg -> 1920x1080 inline rotator (1 VIG pipe)
+        pin.layers[1] = YasResLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 1080.0, 1920.0),
+            dst_rect: YasRect::new(0.0, 0.0, 1920.0, 1080.0),
+            format: 0x00c,
+            transform_bits: 4,
+            bpp_x2: 8,
+            is_ubwc: 1,
+            ..Default::default()
+        };
+
+        let mut pout = YasResPrepareOut::default();
+        assert_eq!(resource_prepare(&hw, &pt, &pin, &mut pout), DisplayError_kErrorNone);
+        assert_eq!(pout.count, 2);
+        assert_eq!(pout.pipes[0].has_right_pipe, 1);
+        assert_eq!(pout.pipes[0].scale_valid, 1);
+        assert_eq!(pout.pipes[0].right_scale_valid, 1);
+        assert_eq!(pout.pipes[1].use_inline_rot, 1);
+        assert!(pout.qos.rot_prefill_bw_bps > 0);
+        assert!(pout.qos.rot_clock_hz > 0);
     }
 }

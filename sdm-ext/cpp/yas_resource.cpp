@@ -170,36 +170,65 @@ inline bool IsBlendSpaceHdr(const sdm::PrimariesTransfer &bs) {
 }
 
 inline bool LayerNeedsColorPipeline(const sdm::Layer &l, const sdm::PrimariesTransfer &bs) {
-  if (l.layer_brightness != 1.0f) return true;
-  if (l.flags.color_transform) return true;
-  if (l.request.flags.tone_map) return true;
   const sdm::LayerBuffer &buf = l.input_buffer;
-  if (buf.flags.hdr) return true;
-  if (IsHighBitDepthFormat(buf.format)) return true;
   const auto &ds = buf.dataspace;
-  if (ds.range == QtiRange_Extended) return true;
-  if (ds.colorPrimaries == QtiColorPrimaries_BT2020) return true;
-  if (ds.transfer == QtiTransfer_SMPTE_ST2084 ||
-      ds.transfer == QtiTransfer_HLG ||
-      ds.transfer == QtiTransfer_Linear) {
-    return true;
+  YasColorLayerIn ci = {};
+  ci.layer_id = l.layer_id;
+  ci.src_primaries = static_cast<uint32_t>(ds.colorPrimaries);
+  ci.src_transfer = static_cast<uint32_t>(ds.transfer);
+  ci.src_range = static_cast<uint32_t>(ds.range);
+  ci.blend_primaries = static_cast<uint32_t>(bs.primaries);
+  ci.blend_transfer = static_cast<uint32_t>(bs.transfer);
+  ci.layer_brightness = l.layer_brightness;
+  ci.is_yuv = (buf.flags.video || static_cast<uint32_t>(buf.format) >= 0x100u) ? 1u : 0u;
+  ci.is_high_bit_depth = IsHighBitDepthFormat(buf.format) ? 1u : 0u;
+  ci.is_hdr = buf.flags.hdr ? 1u : 0u;
+  ci.is_solid_fill = l.flags.solid_fill ? 1u : 0u;
+  ci.has_color_transform = l.flags.color_transform ? 1u : 0u;
+  ci.has_tonemap_req = l.request.flags.tone_map ? 1u : 0u;
+  ci.has_hdr_metadata = (buf.dynamicMetadata.dynamicMetaDataValid ||
+                         buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
+                         buf.contentLightLevel.lightLevelSEIEnabled)
+                            ? 1u
+                            : 0u;
+  return yas_sdm_classify_color_pipeline(&ci) != 0;
+}
+
+inline void ApplyScaleOut(const YasScaleOut &src, sdm::HWScaleData *dst) {
+  if (!dst) return;
+  dst->enable.scale = src.enable_scale;
+  dst->enable.direction_detection = src.enable_dir;
+  dst->enable.detail_enhance = 0;
+  dst->enable.dyn_exp_disable = 0;
+  if (!src.enable_scale) return;
+  dst->dst_width = src.dst_width;
+  dst->dst_height = src.dst_height;
+  dst->y_rgb_filter_cfg = static_cast<sdm::ScalingFilterConfig>(src.y_rgb_filter);
+  dst->uv_filter_cfg = static_cast<sdm::ScalingFilterConfig>(src.uv_filter);
+  dst->alpha_filter_cfg = static_cast<sdm::HWAlphaInterpolation>(src.alpha_filter);
+  dst->blend_cfg = static_cast<sdm::HWBlendingFilter>(src.blend_cfg);
+  for (int p = 0; p < YAS_QSEED3_MAX_PLANES; p++) {
+    const YasScalePlaneOut &sp = src.planes[p];
+    sdm::HWPlane &dp = dst->plane[p];
+    dp.init_phase_x = sp.init_phase_x;
+    dp.phase_step_x = sp.phase_step_x;
+    dp.init_phase_y = sp.init_phase_y;
+    dp.phase_step_y = sp.phase_step_y;
+    dp.preload_x = sp.preload_x;
+    dp.preload_y = sp.preload_y;
+    dp.src_width = sp.src_width;
+    dp.src_height = sp.src_height;
+    dp.left.extension = sp.left_ext;
+    dp.top.extension = sp.top_ext;
+    dp.left.repeat = sp.left_rpt;
+    dp.top.repeat = sp.top_rpt;
+    dp.right.repeat = sp.right_rpt;
+    dp.bottom.repeat = sp.btm_rpt;
+    dp.left.overfetch = 0;
+    dp.top.overfetch = 0;
+    dp.right.overfetch = 0;
+    dp.bottom.overfetch = 0;
   }
-  if (!l.flags.solid_fill) {
-    if (bs.primaries != 0 && bs.primaries != QtiColorPrimaries_Max &&
-        ds.colorPrimaries != 0 && ds.colorPrimaries != bs.primaries) {
-      return true;
-    }
-    if (bs.transfer != 0 && bs.transfer != QtiTransfer_Max &&
-        ds.transfer != 0 && ds.transfer != bs.transfer) {
-      return true;
-    }
-  }
-  if (buf.dynamicMetadata.dynamicMetaDataValid ||
-      buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
-      buf.contentLightLevel.lightLevelSEIEnabled) {
-    return true;
-  }
-  return false;
 }
 
 }  // namespace
@@ -377,10 +406,8 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
       }
       if (updated) break;
     }
-    if (!updated) {
-      // Layer not programmed on HW this frame (GPU composed or culled): do not retain stale fence
-      slot.fence.reset();
-    }
+    // Parity with SpecFenceMgr::CacheReleaseFences: keep active slot fence intact until
+    // SpecFenceStart prunes removed layer_ids, preventing premature buffer reuse during GPU<->SDE.
   }
 }
 
@@ -452,7 +479,22 @@ void YasResourceProxy::UpdateDispEntry(DispEntry *e, sdm::DisplayId display_id,
 }
 
 void YasResourceProxy::FetchDefaultQos(DispEntry *e) {
-  if (!e || !orig_res_) return;
+  if (!e) return;
+  uint32_t fudge = 125u;
+  for (size_t i = 0; i < core_count_; i++) {
+    if (cores_[i].core_id == e->core_id) {
+      fudge = ib_fudge_x100_[i];
+      break;
+    }
+  }
+  const uint32_t pw = e->panel_w > 0 ? e->panel_w : e->caps.mixer_w;
+  const uint32_t ph = e->panel_h > 0 ? e->panel_h : e->caps.mixer_h;
+  if (yas_sdm_compute_default_qos(pw, ph, e->fps, e->v_total, e->h_total, e->max_sde_clk, fudge,
+                                  &e->default_qos) == sdm::kErrorNone &&
+      e->default_qos.valid) {
+    return;
+  }
+  if (!orig_res_) return;
   std::map<uint32_t, sdm::HWQosData> qos_map;
   if (orig_res_->GetDefaultQoSData(e->handle, &qos_map) == sdm::kErrorNone && !qos_map.empty()) {
     auto it = qos_map.find(e->core_id);
@@ -613,44 +655,58 @@ void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPre
       cfg.hw_solidfill_stage.is_exclusion_rect = false;
     } else {
       cfg.use_solidfill_stage = false;
-      if (cfg.hw_pipes.size() != 1) {
-        cfg.hw_pipes.resize(1);
+      cfg.use_inline_rot = (po.use_inline_rot != 0);
+      const size_t pipe_cnt = (po.has_right_pipe != 0) ? 2u : 1u;
+      if (cfg.hw_pipes.size() != pipe_cnt) {
+        cfg.hw_pipes.resize(pipe_cnt);
       }
-      sdm::HWPipeInfo &pi = cfg.hw_pipes[0];
-      pi.pair = nullptr;
-      pi.rect = 255;
-      pi.pipe_id = po.pipe_id;
-      pi.pipe_idx = po.pipe_idx;
-      pi.sub_block_type = static_cast<sdm::HWSubBlockType>(po.sub_block_type);
-      pi.src_roi = {po.src_roi.left, po.src_roi.top, po.src_roi.right, po.src_roi.bottom};
-      pi.dst_roi = {po.dst_roi.left, po.dst_roi.top, po.dst_roi.right, po.dst_roi.bottom};
-      pi.ext_src_roi = {};
-      pi.ext_dst_roi = {};
-      pi.img_roi = {};
-      pi.excl_rect = {};
-      pi.horizontal_decimation = 0;
-      pi.vertical_decimation = 0;
-      pi.scale_data.enable.scale = 0;
-      pi.scale_data.enable.direction_detection = 0;
-      pi.scale_data.enable.detail_enhance = 0;
-      pi.scale_data.enable.dyn_exp_disable = 0;
-      pi.z_order = po.z_order;
-      // Preserve kUpdating flag bit (0x1) if layer is updating, matching dumpsys parity
-      pi.flags = (i < hw->hw_layers.size() && hw->hw_layers[i].flags.updating) ? 1u : po.flags;
-      pi.valid = (po.valid != 0);
-      pi.is_virtual = false;
-      pi.cac_mode = sdm::kModeDisabled;
-      pi.cac_color = sdm::kCacNone;
-      pi.tonemap = sdm::kSrcTonemapNone;
-      pi.is_solid_fill = false;
-      pi.dgm_csc_info = {};
-      pi.inverse_pma_info = {};
-      pi.ucsc_config = {};
-      if (!pi.lut_info.empty()) pi.lut_info.clear();
-      if (!pi.ucsc_write_op.empty()) pi.ucsc_write_op.clear();
-      if (i < hw->hw_layers.size()) {
-        pi.transform = hw->hw_layers[i].transform;
-        pi.format = hw->hw_layers[i].input_buffer.format;
+      auto fill_pipe = [&](sdm::HWPipeInfo &pi, uint32_t pid, int32_t pidx, uint8_t sb,
+                           const YasRect &sroi, const YasRect &droi, uint8_t sc_valid,
+                           const YasScaleOut &sc) {
+        pi.pair = nullptr;
+        pi.rect = 255;
+        pi.pipe_id = pid;
+        pi.pipe_idx = pidx;
+        pi.sub_block_type = static_cast<sdm::HWSubBlockType>(sb);
+        pi.src_roi = {sroi.left, sroi.top, sroi.right, sroi.bottom};
+        pi.dst_roi = {droi.left, droi.top, droi.right, droi.bottom};
+        pi.ext_src_roi = {};
+        pi.ext_dst_roi = {};
+        pi.img_roi = {};
+        pi.excl_rect = {};
+        pi.horizontal_decimation = 0;
+        pi.vertical_decimation = 0;
+        if (sc_valid != 0) {
+          ApplyScaleOut(sc, &pi.scale_data);
+        } else {
+          pi.scale_data.enable.scale = 0;
+          pi.scale_data.enable.direction_detection = 0;
+          pi.scale_data.enable.detail_enhance = 0;
+          pi.scale_data.enable.dyn_exp_disable = 0;
+        }
+        pi.z_order = po.z_order;
+        pi.flags = (i < hw->hw_layers.size() && hw->hw_layers[i].flags.updating) ? 1u : po.flags;
+        pi.valid = (po.valid != 0);
+        pi.is_virtual = false;
+        pi.cac_mode = sdm::kModeDisabled;
+        pi.cac_color = sdm::kCacNone;
+        pi.tonemap = sdm::kSrcTonemapNone;
+        pi.is_solid_fill = false;
+        pi.dgm_csc_info = {};
+        pi.inverse_pma_info = {};
+        pi.ucsc_config = {};
+        if (!pi.lut_info.empty()) pi.lut_info.clear();
+        if (!pi.ucsc_write_op.empty()) pi.ucsc_write_op.clear();
+        if (i < hw->hw_layers.size()) {
+          pi.transform = hw->hw_layers[i].transform;
+          pi.format = hw->hw_layers[i].input_buffer.format;
+        }
+      };
+      fill_pipe(cfg.hw_pipes[0], po.pipe_id, po.pipe_idx, po.sub_block_type, po.src_roi,
+                po.dst_roi, po.scale_valid, po.scale);
+      if (pipe_cnt == 2u) {
+        fill_pipe(cfg.hw_pipes[1], po.right_pipe_id, po.right_pipe_idx, po.right_sub_block_type,
+                  po.right_src_roi, po.right_dst_roi, po.right_scale_valid, po.right_scale);
       }
     }
   }
@@ -704,30 +760,34 @@ sdm::DisplayError YasResourceProxy::RegisterDisplay(sdm::DisplayId display_id,
                                                     sdm::DisplayDeviceContext &device_ctx,
                                                     sdm::DisplayClientContext &client_ctx,
                                                     sdm::Handle *display_ctx) {
-  if (!orig_res_) return sdm::kErrorNotSupported;
-  sdm::DisplayError err =
-      orig_res_->RegisterDisplay(display_id, type, device_ctx, client_ctx, display_ctx);
-  if (err == sdm::kErrorNone && display_ctx && *display_ctx) {
-    DispEntry *slot = FindDisplay(*display_ctx);
-    if (!slot) {
-      for (auto &d : displays_) {
-        if (!d.active) {
-          slot = &d;
-          break;
-        }
+  if (!display_ctx) return sdm::kErrorParameters;
+  sdm::DisplayError err = sdm::kErrorNone;
+  if (orig_res_) {
+    err = orig_res_->RegisterDisplay(display_id, type, device_ctx, client_ctx, display_ctx);
+    if (err != sdm::kErrorNone || !*display_ctx) return err;
+  }
+  DispEntry *slot = orig_res_ ? FindDisplay(*display_ctx) : nullptr;
+  if (!slot) {
+    for (auto &d : displays_) {
+      if (!d.active) {
+        slot = &d;
+        break;
       }
     }
-    if (slot) {
-      *slot = {};
-      slot->handle = *display_ctx;
-      slot->display_id = display_id.GetDisplayId();
-      slot->active = true;
-      slot->orig_sync_needed = true;
-      slot->needs_validate = true;
-      UpdateDispEntry(slot, display_id, type, device_ctx, client_ctx);
-      FetchDefaultQos(slot);
-    }
   }
+  if (!slot) return sdm::kErrorResources;
+  *slot = {};
+  if (!orig_res_) {
+    *display_ctx = static_cast<sdm::Handle>(slot);
+  }
+  slot->handle = *display_ctx;
+  slot->display_id = display_id.GetDisplayId();
+  slot->active = true;
+  slot->needs_validate = true;
+  UpdateDispEntry(slot, display_id, type, device_ctx, client_ctx);
+  FetchDefaultQos(slot);
+  // Rust default QoS + pipe allocator ready immediately; skip orig sync when standalone or QoS valid
+  slot->orig_sync_needed = (orig_res_ != nullptr && !slot->default_qos.valid);
   return err;
 }
 
@@ -743,7 +803,7 @@ sdm::DisplayError YasResourceProxy::ReconfigureDisplay(sdm::Handle display_ctx,
                                                        sdm::DisplayClientContext &client_ctx) {
   sdm::DisplayError err =
       orig_res_ ? orig_res_->ReconfigureDisplay(display_ctx, device_ctx, client_ctx)
-                : sdm::kErrorNotSupported;
+                : sdm::kErrorNone;
   if (err == sdm::kErrorNone) {
     if (DispEntry *e = FindDisplay(display_ctx)) {
       e->caps.mixer_w = client_ctx.mixer_attributes.width;
@@ -766,9 +826,9 @@ sdm::DisplayError YasResourceProxy::ReconfigureDisplay(sdm::Handle display_ctx,
       e->v_total = client_ctx.display_attributes.v_total;
       e->h_total = client_ctx.display_attributes.h_total;
       e->lm_split = (client_ctx.hw_panel_info.split_info.right_split > 0);
-      e->orig_sync_needed = true;
       e->needs_validate = true;
       FetchDefaultQos(e);
+      e->orig_sync_needed = (orig_res_ != nullptr && !e->default_qos.valid);
     }
   }
   return err;
@@ -1363,7 +1423,13 @@ sdm::DisplayError YasResourceProxy::UpdateSyncHandle(sdm::Handle display_ctx,
   return orig_res_ ? orig_res_->UpdateSyncHandle(display_ctx, sync_points) : sdm::kErrorNone;
 }
 bool YasResourceProxy::IsRotatorSupportedFormat(sdm::LayerBufferFormat format) {
-  return orig_res_ ? orig_res_->IsRotatorSupportedFormat(format) : false;
+  const uint32_t fmt = static_cast<uint32_t>(format);
+  for (size_t i = 0; i < core_count_; i++) {
+    if (yas_sdm_is_rotator_format(&cores_[i], fmt) != 0) {
+      return true;
+    }
+  }
+  return false;
 }
 sdm::DisplayError YasResourceProxy::FreeDemuraFetchResources(const int32_t &display_id) {
   return orig_res_ ? orig_res_->FreeDemuraFetchResources(display_id) : sdm::kErrorNone;
@@ -1442,6 +1508,10 @@ void YasResourceProxy::HandleSkipValidate(sdm::Handle display_ctx) {
 }
 sdm::DisplayError YasResourceProxy::ValidateQoS(sdm::Handle display_ctx,
                                                 sdm::DispLayerStack *disp_layer_stack) {
+  const DispEntry *disp = FindDisplay(display_ctx);
+  if (disp && CanUseM2c(disp) && !disp->orig_needs_commit_sync) {
+    return sdm::kErrorNone;
+  }
   return orig_res_ ? orig_res_->ValidateQoS(display_ctx, disp_layer_stack) : sdm::kErrorNone;
 }
 std::string YasResourceProxy::Dump(sdm::Handle display_ctx) {

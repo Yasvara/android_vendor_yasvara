@@ -1,5 +1,6 @@
 #include "abi_check.hpp"
 #include "orig_loader.h"
+#include "yas_capabilities.h"
 #include "yas_dpps.h"
 #include "yas_partial_update.h"
 #include "yas_resource.h"
@@ -97,11 +98,10 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
     if (orig_ext_) {
       sdm::DisplayError err =
           orig_ext_->CreateResourceExtn(hw_resource_info, buffer_allocator, &orig_res);
-      if (err != sdm::kErrorNone || !orig_res) {
-        return err != sdm::kErrorNone ? err : sdm::kErrorNotSupported;
+      if (err != sdm::kErrorNone) {
+        ALOGW("orig CreateResourceExtn returned %d — continuing in standalone Rust mode", err);
+        orig_res = nullptr;
       }
-    } else {
-      return sdm::kErrorNotSupported;
     }
     *interface = new YasResourceProxy(hw_resource_info, orig_ext_, orig_res);
     return sdm::kErrorNone;
@@ -127,15 +127,18 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
     return sdm::kErrorNone;
   }
 
+  // Open-source YasCapabilities (100% replaces Qualcomm CapabilitiesImpl; O(1) Rust lookup)
   sdm::DisplayError CreateCapabilitiesExtn(const sdm::HWResourceInfo &hw_res_info,
                                            sdm::CapabilitiesInterface **interface) override {
-    if (!orig_ext_) return sdm::kErrorNotSupported;
-    return orig_ext_->CreateCapabilitiesExtn(hw_res_info, interface);
+    if (!interface) return sdm::kErrorParameters;
+    *interface = new YasCapabilities(hw_res_info);
+    return sdm::kErrorNone;
   }
 
   sdm::DisplayError DestroyCapabilitiesExtn(sdm::CapabilitiesInterface *interface) override {
-    if (!orig_ext_) return sdm::kErrorNone;
-    return orig_ext_->DestroyCapabilitiesExtn(interface);
+    if (!interface) return sdm::kErrorNone;
+    delete static_cast<YasCapabilities *>(interface);
+    return sdm::kErrorNone;
   }
 
   sdm::DisplayError CreateCwbManagerExtn(sdm::CwbCallback *callback,

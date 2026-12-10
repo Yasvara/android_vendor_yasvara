@@ -49,6 +49,12 @@ void RefreshPropsIfNeeded() {
 }  // namespace
 
 void *GetOrigHandle() {
+#if defined(YAS_DISABLE_ORIG_FALLBACK) && YAS_DISABLE_ORIG_FALLBACK
+  return nullptr;
+#else
+  if ((GetRustMask() & 0x100u) != 0) {
+    return nullptr;  // Runtime standalone zero-blob mode (rust_mask bit 8)
+  }
   std::call_once(g_orig_once, []() {
     g_orig_handle = dlopen(kOrigLibPath, RTLD_NOW | RTLD_LOCAL);
     if (!g_orig_handle) {
@@ -59,6 +65,7 @@ void *GetOrigHandle() {
     }
   });
   return g_orig_handle;
+#endif
 }
 
 void *ResolveOrigSym(const char *name) {

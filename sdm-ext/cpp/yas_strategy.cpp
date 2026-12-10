@@ -189,36 +189,28 @@ inline bool IsBlendSpaceHdr(const sdm::PrimariesTransfer &bs) {
 }
 
 inline bool LayerNeedsColorPipeline(const sdm::Layer &l, const sdm::PrimariesTransfer &bs) {
-  if (l.layer_brightness != 1.0f) return true;
-  if (l.flags.color_transform) return true;
-  if (l.request.flags.tone_map) return true;
   const sdm::LayerBuffer &buf = l.input_buffer;
-  if (buf.flags.hdr) return true;
-  if (IsHighBitDepthFormat(buf.format)) return true;
   const auto &ds = buf.dataspace;
-  if (ds.range == QtiRange_Extended) return true;
-  if (ds.colorPrimaries == QtiColorPrimaries_BT2020) return true;
-  if (ds.transfer == QtiTransfer_SMPTE_ST2084 ||
-      ds.transfer == QtiTransfer_HLG ||
-      ds.transfer == QtiTransfer_Linear) {
-    return true;
-  }
-  if (!l.flags.solid_fill) {
-    if (bs.primaries != 0 && bs.primaries != QtiColorPrimaries_Max &&
-        ds.colorPrimaries != 0 && ds.colorPrimaries != bs.primaries) {
-      return true;
-    }
-    if (bs.transfer != 0 && bs.transfer != QtiTransfer_Max &&
-        ds.transfer != 0 && ds.transfer != bs.transfer) {
-      return true;
-    }
-  }
-  if (buf.dynamicMetadata.dynamicMetaDataValid ||
-      buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
-      buf.contentLightLevel.lightLevelSEIEnabled) {
-    return true;
-  }
-  return false;
+  YasColorLayerIn ci = {};
+  ci.layer_id = l.layer_id;
+  ci.src_primaries = static_cast<uint32_t>(ds.colorPrimaries);
+  ci.src_transfer = static_cast<uint32_t>(ds.transfer);
+  ci.src_range = static_cast<uint32_t>(ds.range);
+  ci.blend_primaries = static_cast<uint32_t>(bs.primaries);
+  ci.blend_transfer = static_cast<uint32_t>(bs.transfer);
+  ci.layer_brightness = l.layer_brightness;
+  ci.is_yuv = (buf.flags.video || static_cast<uint32_t>(buf.format) >= 0x100u) ? 1u : 0u;
+  ci.is_high_bit_depth = IsHighBitDepthFormat(buf.format) ? 1u : 0u;
+  ci.is_hdr = buf.flags.hdr ? 1u : 0u;
+  ci.is_solid_fill = l.flags.solid_fill ? 1u : 0u;
+  ci.has_color_transform = l.flags.color_transform ? 1u : 0u;
+  ci.has_tonemap_req = l.request.flags.tone_map ? 1u : 0u;
+  ci.has_hdr_metadata = (buf.dynamicMetadata.dynamicMetaDataValid ||
+                         buf.masteringDisplayInfo.colorVolumeSEIEnabled ||
+                         buf.contentLightLevel.lightLevelSEIEnabled)
+                            ? 1u
+                            : 0u;
+  return yas_sdm_classify_color_pipeline(&ci) != 0;
 }
 
 }  // namespace

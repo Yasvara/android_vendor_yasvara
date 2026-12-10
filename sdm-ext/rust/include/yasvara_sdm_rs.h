@@ -353,19 +353,60 @@ typedef struct YasResPrepareIn {
   YasResLayerIn layers[YAS_SDM_MAX_HW_LAYERS];
 } YasResPrepareIn;
 
+#define YAS_QSEED3_MAX_PLANES 4
+
+typedef struct YasScalePlaneOut {
+  int32_t init_phase_x;
+  int32_t phase_step_x;
+  int32_t init_phase_y;
+  int32_t phase_step_y;
+  uint32_t preload_x;
+  uint32_t preload_y;
+  uint32_t src_width;
+  uint32_t src_height;
+  int32_t left_ext;
+  int32_t top_ext;
+  int32_t left_rpt;
+  int32_t top_rpt;
+  int32_t right_rpt;
+  int32_t btm_rpt;
+} YasScalePlaneOut;
+
+typedef struct YasScaleOut {
+  uint8_t enable_scale;
+  uint8_t enable_dir;
+  uint8_t y_rgb_filter;
+  uint8_t uv_filter;
+  uint8_t alpha_filter;
+  uint8_t blend_cfg;
+  uint8_t _pad[2];
+  uint32_t dst_width;
+  uint32_t dst_height;
+  YasScalePlaneOut planes[YAS_QSEED3_MAX_PLANES];
+} YasScaleOut;
+
 typedef struct YasResPipeOut {
   uint32_t pipe_id;
   int32_t pipe_idx;
   uint8_t sub_block_type;
   uint8_t use_solidfill;
   uint8_t valid;
-  uint8_t _pad;
+  uint8_t use_inline_rot;
   uint32_t z_order;
   uint32_t flags;
   YasRect src_roi;
   YasRect dst_roi;
   uint32_t solid_fill_color;
-  uint32_t _pad2;
+  uint8_t has_right_pipe;
+  uint8_t right_sub_block_type;
+  uint8_t scale_valid;
+  uint8_t right_scale_valid;
+  uint32_t right_pipe_id;
+  int32_t right_pipe_idx;
+  YasRect right_src_roi;
+  YasRect right_dst_roi;
+  YasScaleOut scale;
+  YasScaleOut right_scale;
 } YasResPipeOut;
 
 typedef struct YasResPrepareOut {
@@ -385,6 +426,60 @@ int32_t yas_sdm_validate_scaling(const YasHwCoreCaps *hw, float src_w, float src
 
 float yas_sdm_compression_ratio(uint32_t fmt, uint8_t is_solid_ubwc,
                                 uint8_t is_rotator_dst, uint8_t is_ubwc_v4);
+
+int32_t yas_sdm_compute_default_qos(uint32_t panel_w, uint32_t panel_h, uint32_t fps,
+                                    uint32_t v_total, uint32_t h_total, uint32_t max_sde_clk,
+                                    uint32_t ib_fudge_x100, YasQosData *out);
+
+uint8_t yas_sdm_is_rotator_format(const YasHwCoreCaps *hw, uint32_t fmt);
+
+// Capabilities C ABI (Phase 1)
+uint32_t yas_sdm_default_caps_from_hw(uint8_t has_hdr, uint8_t has_dv);
+int32_t yas_sdm_get_capability(uint32_t hw_cap_flags, int32_t capability, uint8_t *support_out);
+
+// QSEED3 & Color Pipeline C ABI (Phase 4)
+typedef struct YasColorLayerIn {
+  uint64_t layer_id;
+  uint32_t src_primaries;
+  uint32_t src_transfer;
+  uint32_t src_range;
+  uint32_t blend_primaries;
+  uint32_t blend_transfer;
+  float layer_brightness;
+  uint8_t is_yuv;
+  uint8_t is_high_bit_depth;
+  uint8_t is_hdr;
+  uint8_t is_solid_fill;
+  uint8_t has_color_transform;
+  uint8_t has_tonemap_req;
+  uint8_t has_hdr_metadata;
+  uint8_t _pad;
+} YasColorLayerIn;
+
+int32_t yas_sdm_compute_qseed3(float src_w, float src_h, float dst_w, float dst_h,
+                               uint8_t is_yuv420, YasScaleOut *out);
+uint8_t yas_sdm_classify_color_pipeline(const YasColorLayerIn *layer);
+
+// CWB Manager & WbAllocator C ABI (Phase 3)
+typedef struct YasCwbRequest {
+  uint64_t req_id;
+  uint32_t display_id;
+  uint8_t client;
+  uint8_t tap_point;
+  uint8_t dither_en;
+  uint8_t secure;
+  uint8_t pu_as_cwb_roi;
+  uint8_t _pad[3];
+  float roi_left;
+  float roi_top;
+  float roi_right;
+  float roi_bottom;
+} YasCwbRequest;
+
+int32_t yas_sdm_cwb_init(const int32_t *wb_ids, uint32_t count);
+int32_t yas_sdm_cwb_enqueue(const YasCwbRequest *req);
+uint8_t yas_sdm_cwb_has_pending(uint32_t display_id);
+uint8_t yas_sdm_cwb_teardown(uint32_t display_id);
 
 #ifdef __cplusplus
 }
