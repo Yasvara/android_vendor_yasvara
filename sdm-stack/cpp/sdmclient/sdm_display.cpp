@@ -990,6 +990,25 @@ void SDMDisplay::BuildLayerStack() {
                sdm_layer->GetId(), id_, type_);
     }
 
+    // The SSPP cannot dim a layer: a dimmed SDR layer scanned out by hardware stays at full
+    // pixel value under the HDR backlight, which shows as a white flash on HDR transitions.
+    // Hand it to the GPU target so RenderEngine applies the brightness.
+    if (!hdr_layer && !layer->flags.solid_fill && layer->layer_brightness != 1.0f) {
+      static const bool force_client_sdr_dimming = []() {
+        int value = 1;
+        SDMDebugHandler::Get()->GetProperty("vendor.display.force_client_sdr_dimming", &value);
+        return value != 0;
+      }();
+      if (force_client_sdr_dimming) {
+        layer->flags.skip = true;
+        DLOGV_IF(kTagClient,
+                 "Layer [%" PRIu64
+                 "] marked as skip due to SDR dimming (brightness %f) "
+                 "for display [%" PRIu64 "]-[%" PRIu32 "]",
+                 sdm_layer->GetId(), layer->layer_brightness, id_, type_);
+      }
+    }
+
     if (layer->flags.skip) {
       layer_stack_.flags.skip_present = true;
     }
