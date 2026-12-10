@@ -5,6 +5,37 @@
 
 const DRM_MODE_FB_MODIFIERS: u32 = 1 << 1;
 
+// Multi-planar DRM fourccs used by SDM (all packed RGB/RGBA/BGR/FP16 formats are 1-plane).
+const DRM_FORMAT_NV12: u32 = u32::from_le_bytes(*b"NV12");
+const DRM_FORMAT_NV21: u32 = u32::from_le_bytes(*b"NV21");
+const DRM_FORMAT_NV16: u32 = u32::from_le_bytes(*b"NV16");
+const DRM_FORMAT_NV61: u32 = u32::from_le_bytes(*b"NV61");
+const DRM_FORMAT_P010: u32 = u32::from_le_bytes(*b"P010");
+const DRM_FORMAT_YUV420: u32 = u32::from_le_bytes(*b"YU12");
+const DRM_FORMAT_YVU420: u32 = u32::from_le_bytes(*b"YV12");
+const DRM_FORMAT_YUV422: u32 = u32::from_le_bytes(*b"YU16");
+const DRM_FORMAT_YVU422: u32 = u32::from_le_bytes(*b"YV16");
+const DRM_FORMAT_YUV444: u32 = u32::from_le_bytes(*b"YU24");
+const DRM_FORMAT_YVU444: u32 = u32::from_le_bytes(*b"YV24");
+
+#[inline]
+fn drm_fourcc_max_planes(drm_format: u32) -> usize {
+    match drm_format {
+        DRM_FORMAT_NV12
+        | DRM_FORMAT_NV21
+        | DRM_FORMAT_NV16
+        | DRM_FORMAT_NV61
+        | DRM_FORMAT_P010 => 2,
+        DRM_FORMAT_YUV420
+        | DRM_FORMAT_YVU420
+        | DRM_FORMAT_YUV422
+        | DRM_FORMAT_YVU422
+        | DRM_FORMAT_YUV444
+        | DRM_FORMAT_YVU444 => 3,
+        _ => 1,
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct YasDrmFbCmd2 {
@@ -34,7 +65,7 @@ pub unsafe extern "C" fn yas_drm_pack_fb_cmd2(
     if out_cmd.is_null() || stride.is_null() || offset.is_null() {
         return;
     }
-    let planes = (num_planes as usize).min(4);
+    let planes = (num_planes as usize).min(drm_fourcc_max_planes(drm_format));
     let mut cmd = YasDrmFbCmd2 {
         fb_id: 0,
         width,
@@ -48,10 +79,10 @@ pub unsafe extern "C" fn yas_drm_pack_fb_cmd2(
     };
     let s = core::slice::from_raw_parts(stride, 4);
     let o = core::slice::from_raw_parts(offset, 4);
-    cmd.pitches.copy_from_slice(s);
-    cmd.offsets.copy_from_slice(o);
     for i in 0..planes {
         cmd.handles[i] = gem_handle;
+        cmd.pitches[i] = s[i];
+        cmd.offsets[i] = o[i];
         cmd.modifier[i] = drm_format_modifier;
     }
     *out_cmd = cmd;
@@ -74,5 +105,20 @@ mod tests {
         assert_eq!(cmd.modifier[0], 0x0500000000000001);
         assert_eq!(cmd.modifier[1], 0);
         assert_eq!(cmd.pitches[0], 5120);
+    }
+
+    #[test]
+    fn test_pack_fb_cmd2_clamps_ubwc_rgb_meta_plane() {
+        let mut cmd = YasDrmFbCmd2::default();
+        let stride = [6144, 128, 0, 0];
+        let offset = [0, 90112, 0, 0];
+        unsafe {
+            yas_drm_pack_fb_cmd2(1536, 2816, 0x34324241, 0x0500000000000001, 2, 9, stride.as_ptr(), offset.as_ptr(), &mut cmd);
+        }
+        assert_eq!(cmd.flags, 2);
+        assert_eq!(cmd.handles, [9, 0, 0, 0]);
+        assert_eq!(cmd.pitches, [6144, 0, 0, 0]);
+        assert_eq!(cmd.offsets, [0, 0, 0, 0]);
+        assert_eq!(cmd.modifier, [0x0500000000000001, 0, 0, 0]);
     }
 }

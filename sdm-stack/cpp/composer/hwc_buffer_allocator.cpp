@@ -878,11 +878,19 @@ int HWCBufferAllocator::GetBufferLayout(const AllocatedBufferInfo &buf_info, uin
               plane_layout_info[i].size_in_bytes);
       }
       // We are only returning buffer layout for progressive or single field formats.
-      *num_planes = (plane_count > 3) ? 2 : plane_count;
+      // UBWC RGB has 1 DRM plane (metadata + data share the same GEM BO); SnapAlloc
+      // may report 2 planes (color + meta) when GRALLOC_USAGE_PRIVATE_ALLOC_UBWC is set.
+      bool is_rgb_ubwc = (flags & qtigralloc::PRIV_FLAGS_UBWC_ALIGNED) &&
+                         !gralloc::IsYuvFormat(format);
+      *num_planes = (is_rgb_ubwc && plane_count > 1) ? 1 : ((plane_count > 3) ? 2 : plane_count);
 
       for (int i = 0; i < *num_planes; i++) {
         offset[i] = static_cast<uint32_t>(plane_layout_info[i].offset_in_bytes);
         stride[i] = static_cast<uint32_t>(plane_layout_info[i].horizontal_stride_in_bytes);
+      }
+      for (int i = *num_planes; i < 4; i++) {
+        offset[i] = 0;
+        stride[i] = 0;
       }
     } else {
       return -EINVAL;
@@ -910,11 +918,17 @@ int HWCBufferAllocator::GetBufferLayout(const AllocatedBufferInfo &buf_info, uin
       return -EINVAL;
     }
     // We are only returning buffer layout for progressive or single field formats.
-    *num_planes = (plane_count > 3) ? 2 : plane_count;
+    bool is_rgb_ubwc = (flags & qtigralloc::PRIV_FLAGS_UBWC_ALIGNED) &&
+                       !gralloc::IsYuvFormat(custom_format);
+    *num_planes = (is_rgb_ubwc && plane_count > 1) ? 1 : ((plane_count > 3) ? 2 : plane_count);
 
     for (int i = 0; i < *num_planes; i++) {
       offset[i] = static_cast<uint32_t>(plane_layout_info[i].offset);
       stride[i] = static_cast<uint32_t>(plane_layout_info[i].stride_bytes);
+    }
+    for (int i = *num_planes; i < 4; i++) {
+      offset[i] = 0;
+      stride[i] = 0;
     }
     DLOGV("%s: Number of plane - %d, custom_format - %d", __FUNCTION__, plane_count, custom_format);
   }
