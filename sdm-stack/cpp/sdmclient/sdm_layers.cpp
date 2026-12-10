@@ -162,21 +162,24 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
 
   LayerBuffer *layer_buffer = &layer_->input_buffer;
   const uintptr_t handle_ptr = reinterpret_cast<uintptr_t>(handle);
-  const bool same_active_handle =
-      (static_cast<uint64_t>(handle_ptr) == layer_buffer->buffer_id) && (buffer_fd_ >= 0);
-
-  YasSnapMetaLookup lookup =
-      yas_snap_meta_cache_lookup_ptr(&snap_meta_cache_, handle_ptr);
-  bool need_fd_refresh = !same_active_handle;
   bool has_bid = false;
   uint64_t bid = 0;
-  if (lookup.status == YAS_SNAP_META_MISS) {
-    if (GetMetadata(handle, MetadataType::BUFFER_ID, &bid, snapmapper_) == Error::NONE &&
-        bid != 0) {
-      has_bid = true;
-      lookup = yas_snap_meta_cache_lookup_id(&snap_meta_cache_, bid, handle_ptr);
-    }
-    need_fd_refresh = true;
+  if (GetMetadata(handle, MetadataType::BUFFER_ID, &bid, snapmapper_) == Error::NONE &&
+      bid != 0) {
+    has_bid = true;
+  }
+
+  // A SnapHandle pointer is only unique while its buffer lives: the allocator
+  // recycles the same address for a resized buffer. Key the metadata cache by
+  // the immutable buffer id, never by the raw pointer alone.
+  const bool same_active_handle =
+      has_bid && (bid == layer_buffer->handle_id) && (buffer_fd_ >= 0);
+
+  YasSnapMetaLookup lookup = {};
+  lookup.status = YAS_SNAP_META_MISS;
+  bool need_fd_refresh = !same_active_handle;
+  if (has_bid) {
+    lookup = yas_snap_meta_cache_lookup_id(&snap_meta_cache_, bid, handle_ptr);
   }
 
   bool use_fast_path =

@@ -274,6 +274,29 @@ mod tests {
     }
 
     #[test]
+    fn test_reused_handle_ptr_is_not_a_buffer_identity() {
+        let mut c = YasSnapMetaCache {
+            slots: [YasSnapMetaSlot::default(); YAS_SNAP_META_CACHE_CAP],
+            next_slot: 0,
+        };
+        unsafe {
+            yas_snap_meta_cache_init(&mut c);
+            let s = make_slot(0x1000, 42, 0, 1280);
+            yas_snap_meta_cache_put(&mut c, &s);
+
+            // The allocator hands the same address to a different buffer: the pointer still
+            // "hits" the old entry...
+            let stale = yas_snap_meta_cache_lookup_ptr(&c, 0x1000);
+            assert_eq!(stale.status, YAS_SNAP_META_HIT);
+            assert_eq!((*stale.slot).buffer_id, 42);
+
+            // ...so callers must key by the immutable buffer id, which misses.
+            let safe = yas_snap_meta_cache_lookup_id(&mut c, 99, 0x1000);
+            assert_eq!(safe.status, YAS_SNAP_META_MISS);
+        }
+    }
+
+    #[test]
     fn test_snap_meta_dynamic_md_returns_dynamic_without_hit() {
         let mut c = YasSnapMetaCache {
             slots: [YasSnapMetaSlot::default(); YAS_SNAP_META_CACHE_CAP],

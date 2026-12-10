@@ -596,7 +596,8 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
   if (is_cac_buffer) {
     fb_id.resize(4);
   }
-  if (CreateFbId(buffer, &fb_id, &loopback_cac_info) >= 0) {
+  const int ret = CreateFbId(buffer, &fb_id, &loopback_cac_info);
+  if (ret >= 0) {
     // Create and cache the fb_id in map
     std::vector<std::shared_ptr<LayerBufferObject>> fb_id_vec;
     for (int i = 0; i < fb_id.size(); i++) {
@@ -619,6 +620,9 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
                        fb_id[0]);
     }
     *fb_modified = true;
+  } else {
+    // Never commit a pipe with fb_id 0: the layer would vanish for that frame.
+    return ret;
   }
   return 0;
 }
