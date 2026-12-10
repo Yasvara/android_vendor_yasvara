@@ -196,6 +196,7 @@ inline bool LayerNeedsColorPipeline(const sdm::Layer &l, const sdm::PrimariesTra
 
 inline void ApplyScaleOut(const YasScaleOut &src, sdm::HWScaleData *dst) {
   if (!dst) return;
+  *dst = {};  // zero stale lut_flag/lut_idx/dir_weight/cac_cfg from previous frames
   dst->enable.scale = src.enable_scale;
   dst->enable.direction_detection = src.enable_dir;
   dst->enable.detail_enhance = 0;
@@ -616,8 +617,9 @@ void YasResourceProxy::PackPrepareInput(const DispEntry *disp, const sdm::HWLaye
   }
 }
 
-void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPrepareOut &pout,
+void YasResourceProxy::ApplyPrepareOutput(DispEntry *disp, const YasResPrepareOut &pout,
                                           sdm::HWLayersInfo *hw) const {
+  uint64_t inflight_reset = 0;
   if (!hw->dest_scale_info_map.empty()) {
     hw->dest_scale_info_map.clear();
   }
@@ -679,10 +681,7 @@ void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPre
         if (sc_valid != 0) {
           ApplyScaleOut(sc, &pi.scale_data);
         } else {
-          pi.scale_data.enable.scale = 0;
-          pi.scale_data.enable.direction_detection = 0;
-          pi.scale_data.enable.detail_enhance = 0;
-          pi.scale_data.enable.dyn_exp_disable = 0;
+          pi.scale_data = {};
         }
         pi.z_order = po.z_order;
         pi.flags = (i < hw->hw_layers.size() && hw->hw_layers[i].flags.updating) ? 1u : po.flags;
@@ -692,11 +691,31 @@ void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPre
         pi.cac_color = sdm::kCacNone;
         pi.tonemap = sdm::kSrcTonemapNone;
         pi.is_solid_fill = false;
-        pi.dgm_csc_info = {};
-        pi.inverse_pma_info = {};
-        pi.ucsc_config = {};
         if (!pi.lut_info.empty()) pi.lut_info.clear();
-        if (!pi.ucsc_write_op.empty()) pi.ucsc_write_op.clear();
+        // One-shot reset of color blocks left sticky by orig_res_/MiClstc during HDR:
+        // kernel plane props are sticky across commits, so an explicit kReset is the
+        // only way to clear them once the Rust path takes over (zero churn afterwards).
+        const uint64_t pbit =
+            (pidx >= 0 && pidx < 64) ? (1ull << static_cast<uint32_t>(pidx)) : 0ull;
+        if (disp != nullptr && pbit != 0 && (disp->sspp_color_reset_mask & pbit) != 0) {
+          pi.dgm_csc_info = {};
+          pi.dgm_csc_info.op = sdm::kReset;
+          pi.inverse_pma_info = {};
+          pi.inverse_pma_info.inverse_pma = false;
+          pi.inverse_pma_info.op = sdm::kReset;
+          pi.ucsc_config = {};
+          pi.ucsc_write_op[sdm::kUcscUnmult] = sdm::kReset;
+          pi.ucsc_write_op[sdm::kUcscIgc] = sdm::kReset;
+          pi.ucsc_write_op[sdm::kUcscCsc] = sdm::kReset;
+          pi.ucsc_write_op[sdm::kUcscGc] = sdm::kReset;
+          pi.ucsc_write_op[sdm::kUcscAlphaDither] = sdm::kReset;
+          inflight_reset |= pbit;
+        } else {
+          pi.dgm_csc_info = {};
+          pi.inverse_pma_info = {};
+          pi.ucsc_config = {};
+          if (!pi.ucsc_write_op.empty()) pi.ucsc_write_op.clear();
+        }
         if (i < hw->hw_layers.size()) {
           pi.transform = hw->hw_layers[i].transform;
           pi.format = hw->hw_layers[i].input_buffer.format;
@@ -727,6 +746,9 @@ void YasResourceProxy::ApplyPrepareOutput(const DispEntry *disp, const YasResPre
   hw->qos_data.dram_ab_bps = pout.qos.dram_ab_bps;
   hw->qos_data.dram_ib_bps = pout.qos.dram_ib_bps;
   hw->qos_data.rot_prefill_bw_bps = pout.qos.rot_prefill_bw_bps;
+  if (disp != nullptr) {
+    disp->sspp_color_reset_inflight = inflight_reset;
+  }
 }
 
 bool YasResourceProxy::CanUseRustPrecheck(const DispEntry *disp,
@@ -1159,6 +1181,7 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
     if (StackNeedsColorPipeline(disp, disp_layer_stack)) {
       disp->hdr_seen = true;
       disp->color_cooldown = 2u;
+      disp->sspp_color_reset_mask = ~0ull;
       SetColorCooldownForDisplay(disp->display_id, 2u);
     }
     if (disp_layer_stack->stack_info.iwe_target_index >= 0) {
@@ -1212,7 +1235,12 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
           }
           disp->orig_started_this_frame = true;
         }
-        if (disp) disp->orig_needs_commit_sync = true;
+        if (disp) {
+          disp->orig_needs_commit_sync = true;
+          if (disp->hdr_seen || disp->color_cooldown > 0) {
+            disp->sspp_color_reset_mask = ~0ull;
+          }
+        }
         sdm::DisplayError oerr = orig_res_->Prepare(display_ctx, disp_layer_stack, feedback);
         if (prepare_shadow_logs_ < 8) {
           prepare_shadow_logs_++;
@@ -1265,7 +1293,12 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
       }
       disp->orig_started_this_frame = true;
     }
-    if (disp) disp->orig_needs_commit_sync = true;
+    if (disp) {
+      disp->orig_needs_commit_sync = true;
+      if (disp->hdr_seen || disp->color_cooldown > 0) {
+        disp->sspp_color_reset_mask = ~0ull;
+      }
+    }
     return orig_res_->Prepare(display_ctx, disp_layer_stack, feedback);
   }
   return sdm::kErrorNotSupported;
@@ -1315,6 +1348,10 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
   if (disp && CanUseM2c(disp) && !disp->orig_needs_commit_sync && !cwb_now &&
       disp->cwb_cooldown == 0 && disp_layer_stack && stack_fits) {
     SpecFencePostCommit(disp, disp_layer_stack);
+    if (disp->sspp_color_reset_inflight != 0) {
+      disp->sspp_color_reset_mask &= ~disp->sspp_color_reset_inflight;
+      disp->sspp_color_reset_inflight = 0;
+    }
     disp->needs_validate = false;
     disp->orig_started_this_frame = false;
     m2c_postcommit_calls_++;
@@ -1340,12 +1377,17 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
     if (color_now) {
       disp->hdr_seen = true;
       disp->color_cooldown = 2u;
+      disp->sspp_color_reset_mask = ~0ull;
       SetColorCooldownForDisplay(disp->display_id, 2u);
     } else if (disp->color_cooldown > 0) {
       disp->color_cooldown--;
       SetColorCooldownForDisplay(disp->display_id, disp->color_cooldown);
     }
     if (err == sdm::kErrorNone) {
+      if (disp->sspp_color_reset_inflight != 0) {
+        disp->sspp_color_reset_mask &= ~disp->sspp_color_reset_inflight;
+        disp->sspp_color_reset_inflight = 0;
+      }
       if (disp->cwb_cooldown == 0 && disp->color_cooldown == 0) {
         disp->orig_sync_needed = false;
         disp->needs_validate = false;
@@ -1361,6 +1403,8 @@ void YasResourceProxy::Purge(sdm::Handle display_ctx) {
   if (DispEntry *disp = FindDisplay(display_ctx)) {
     SpecFenceClear(disp);
     disp->orig_sync_needed = true;
+    disp->sspp_color_reset_mask = ~0ull;
+    disp->sspp_color_reset_inflight = 0;
     disp->needs_validate = true;
     disp->orig_started_this_frame = false;
     disp->orig_needs_commit_sync = false;
@@ -1465,6 +1509,9 @@ sdm::DisplayError YasResourceProxy::ForceToneMapConfigure(sdm::Handle display_ct
                                                           sdm::DispLayerStack *disp_layer_stack) {
   if (DispEntry *e = FindDisplay(display_ctx)) {
     e->hdr_seen = true;
+    e->color_cooldown = 4u;
+    e->sspp_color_reset_mask = ~0ull;
+    SetColorCooldownForDisplay(e->display_id, 4u);
   }
   return orig_res_ ? orig_res_->ForceToneMapConfigure(display_ctx, disp_layer_stack)
                    : sdm::kErrorNone;
@@ -1527,6 +1574,7 @@ sdm::DisplayError YasResourceProxy::SetBlendSpace(sdm::Handle display_ctx,
     if (IsBlendSpaceHdr(blend_space)) {
       disp->hdr_seen = true;
       disp->color_cooldown = 2u;
+      disp->sspp_color_reset_mask = ~0ull;
       SetColorCooldownForDisplay(disp->display_id, 2u);
     }
   }

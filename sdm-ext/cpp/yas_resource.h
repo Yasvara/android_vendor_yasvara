@@ -116,6 +116,8 @@ class YasResourceProxy final : public sdm::ResourceInterface {
     bool was_m2c_last_start = false;
     uint32_t cwb_cooldown = 0;
     uint32_t color_cooldown = 0;
+    uint64_t sspp_color_reset_mask = 0;      // bit pipe_idx perlu 1x kReset DGM/InvPMA/UCSC
+    uint64_t sspp_color_reset_inflight = 0;  // bit yang dikirim pada Prepare terakhir
     sdm::PrimariesTransfer blend_space = {};
     sdm::DisplayDrawMethod draw_method = sdm::kDrawDefault;
     uint32_t panel_w = 0;
@@ -154,7 +156,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
   bool StackNeedsColorPipeline(const DispEntry *disp, const sdm::DispLayerStack *dls) const;
   void PackPrepareInput(const DispEntry *disp, const sdm::HWLayersInfo &hw,
                         YasResPrepareIn *out) const;
-  void ApplyPrepareOutput(const DispEntry *disp, const YasResPrepareOut &pout,
+  void ApplyPrepareOutput(DispEntry *disp, const YasResPrepareOut &pout,
                           sdm::HWLayersInfo *hw) const;
 
   sdm::ExtensionInterface *orig_ext_ = nullptr;
