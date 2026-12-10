@@ -2022,6 +2022,10 @@ void DisplayBase::CacheFrameBuffer() {
     for (auto &hw_layer : disp_layer_stack_->info.at(it.first).hw_layers) {
       if (hw_layer.composition == kCompositionGPUTarget) {
         it.second = hw_layer.input_buffer;
+        // Cached for a later scanout: these fences belong to the frame it came from, and
+        // replaying them would tie the next commit to that one.
+        it.second.acquire_fence = nullptr;
+        it.second.release_fence = nullptr;
         break;
       }
     }

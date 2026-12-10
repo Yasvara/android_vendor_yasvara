@@ -391,6 +391,8 @@ void YasStrategy::PackFrameInput(YasStrategyFrameIn *out) const {
               (static_cast<uint64_t>(fbt->input_buffer.dataspace.colorPrimaries) << 24) ^
               (static_cast<uint64_t>(fbt->input_buffer.dataspace.transfer) << 8) ^
               static_cast<uint64_t>(fbt->input_buffer.dataspace.range);
+        // A different buffer slot with the same geometry is still a different framebuffer.
+        sig = (sig * 1315423911ULL) ^ static_cast<uint64_t>(fbt->input_buffer.handle_id);
         out->fbt_sig = sig ? sig : 1ULL;
       }
     }
@@ -714,9 +716,15 @@ sdm::DisplayError YasStrategy::Stop() {
   const bool validate_only = cur_stack_ && cur_stack_->stack && cur_stack_->stack->validate_only;
   const bool geom_changed =
       cur_stack_ && cur_stack_->stack && cur_stack_->stack->flags.geometry_changed;
-  const bool cached_fbt = ((cached_fbt_bits & 1u) != 0) && cached_fb_ready_ &&
+  const bool cached_fbt = (draw_method_ == sdm::kDrawUnifiedWithGPUTarget) &&
+                          ((cached_fbt_bits & 1u) != 0) && cached_fb_ready_ &&
                           committed_since_last_stop && !validate_only && !geom_changed;
   const uint8_t cfbt_reason = static_cast<uint8_t>(cached_fbt_bits >> 1);
+  if (cached_fbt) {
+    ALOGI("cfbt_hit: reason=%u dm=%d ready=%d comm=%d sf=0x%x", cfbt_reason,
+          static_cast<int>(draw_method_), cached_fb_ready_, committed_since_last_stop,
+          fin.stack_flags);
+  }
   if (!validate_only) {
     last_stop_commit_seq_ = cur_commit_seq;
     has_committed_stop_ = true;
