@@ -55,6 +55,7 @@
 #include "concurrency_mgr.h"
 #include "sdm_debugger.h"
 #include "sdm_display.h"
+#include "yasvara_sdm_stack_rs.h"
 #include "utils/hwc_function_timer.h"
 #include "sdm_display_resolution_extn.h"
 #include "sdm_factory.h"
@@ -3648,23 +3649,36 @@ DisplayError SDMDisplay::TryDrawMethod(DisplayDrawMethod client_drawMethod) {
   DisplayConfigFixedInfo fixed_config;
   display_intf_->GetConfig(&fixed_config);
   bool supports_unified_draw = fixed_config.supports_unified_draw;
-  if (!supports_unified_draw) {
-    // Check if driver support is present.
-    // If driver doesn't support return unsupported and set default method.
+  static_assert(sizeof(YasDrawPolicyIn) == 12, "YasDrawPolicyIn ABI mismatch");
+  static_assert(sizeof(YasDrawPolicyOut) == 4, "YasDrawPolicyOut ABI mismatch");
+  YasDrawPolicyIn dp_in = {};
+  int prop_val = 0;
+  dp_in.prop_override =
+      (SDMDebugHandler::Get()->GetProperty("vendor.display.enable_unified_draw", &prop_val) ==
+       kErrorNone)
+          ? prop_val
+          : YAS_PROP_UNSET;
+  dp_in.is_video_mode = supports_unified_draw ? 1u : 0u;
+  dp_in.display_type = (type_ == kBuiltIn)
+                           ? YAS_DISP_TYPE_BUILTIN
+                           : ((type_ == kVirtual) ? YAS_DISP_TYPE_VIRTUAL
+                                                  : YAS_DISP_TYPE_PLUGGABLE);
+  dp_in.client_req_method = static_cast<uint8_t>(client_drawMethod);
+  YasDrawPolicyOut dp_out = {};
+  if (!supports_unified_draw || !yas_draw_policy_eval(&dp_in, &dp_out) ||
+      dp_out.draw_method == YAS_DRAW_DEFAULT) {
     draw_method_ = kDrawDefault;
     status = kErrorNotSupported;
     DLOGI("Enabling default draw method");
-  } else if (client_drawMethod != DisplayDrawMethod::kDrawUnified) {
-    // Driver supports unified draw.
-    // If client doesnt support unified draw, limit to kDrawUnified.
+  } else if (dp_out.draw_method == YAS_DRAW_UNIFIED) {
     draw_method_ = kDrawUnified;
-    status = kErrorNotSupported;
-    DLOGI("Enabling unified draw");
+    status = (client_drawMethod == DisplayDrawMethod::kDrawUnified) ? kErrorNone
+                                                                    : kErrorNotSupported;
+    DLOGI("Enabling unified draw (method=1)");
   } else {
-    // Driver and client supports unified draw.
     draw_method_ = kDrawUnifiedWithGPUTarget;
     status = kErrorNone;
-    DLOGI("Enabling unified draw with GPU target");
+    DLOGI("Enabling unified draw with GPU target (method=2)");
   }
 
   display_intf_->SetDrawMethod(draw_method_);

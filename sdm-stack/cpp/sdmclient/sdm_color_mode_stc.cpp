@@ -45,6 +45,7 @@
 #include <iomanip>
 
 #include "concurrency_mgr.h"
+#include <time.h>
 #include "sdm_color_mode_stc.h"
 
 #define __CLASS__ "SDMColorModeStc"
@@ -306,8 +307,22 @@ SDMColorModeStc::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
   if (display_intf_ && display_intf_->GetDisplayType(&disp_type) == kErrorNone &&
       disp_type == kBuiltIn && hdr_type_changed_) {
     if (display_feature_intf_ != nullptr) {
-      int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
-      display_feature_intf_->handleDisplayRequest(disp_idx, 10, hdr_present ? hdr_type_ : 0);
+      static_assert(sizeof(YasDppsGate) == 40, "YasDppsGate ABI mismatch");
+      struct timespec ts = {};
+      clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+      YasDppsGateInput df_in = {};
+      df_in.now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+                     static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+      df_in.color_mode = static_cast<uint32_t>(current_color_mode_);
+      df_in.render_intent = static_cast<uint32_t>(current_render_intent_);
+      df_in.hdr_type = hdr_present ? hdr_type_ : 0;
+      df_in.hdr_present = hdr_present ? 1 : 0;
+      df_in.want_dpps_enable = hdr_present ? 0 : 1;
+      YasDppsGateDecision df_out = {};
+      if (yas_dpps_gate_eval(&df_hdr_gate_, &df_in, &df_out) && df_out.emit_df_hdr) {
+        int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
+        display_feature_intf_->handleDisplayRequest(disp_idx, 10, hdr_present ? hdr_type_ : 0);
+      }
     }
     hdr_type_changed_ = false;
   }
@@ -321,6 +336,25 @@ SDMColorModeStc::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
     DLOGW("Cannot find mode for current_color_mode_ %d, current_render_intent_ "
           "%d, hdr_present %d",
           current_color_mode_, current_render_intent_, hdr_present);
+    return kErrorNone;
+  }
+
+  static_assert(sizeof(YasColorModeDebounce) == 32, "YasColorModeDebounce ABI mismatch");
+  static_assert(sizeof(YasColorModeDebounceIn) == 24, "YasColorModeDebounceIn ABI mismatch");
+  static_assert(sizeof(YasColorModeDebounceOut) == 4, "YasColorModeDebounceOut ABI mismatch");
+  struct timespec deb_ts = {};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &deb_ts);
+  YasColorModeDebounceIn deb_in = {};
+  deb_in.now_ms = static_cast<uint64_t>(deb_ts.tv_sec) * 1000ULL +
+                  static_cast<uint64_t>(deb_ts.tv_nsec) / 1000000ULL;
+  deb_in.target_mode = static_cast<int32_t>(current_color_mode_);
+  deb_in.target_intent = static_cast<int32_t>(current_render_intent_);
+  deb_in.hdr_present = hdr_present ? 1u : 0u;
+  YasColorModeDebounceOut deb_out = {};
+  if (yas_color_mode_debounce_eval(&mode_debounce_, &deb_in, &deb_out) && !deb_out.apply) {
+    if (deb_out.clear_apply_mode) {
+      apply_mode_ = false;
+    }
     return kErrorNone;
   }
 

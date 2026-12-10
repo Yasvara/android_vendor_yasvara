@@ -47,6 +47,7 @@
 #include <utility>
 
 #include "display_base.h"
+#include "yasvara_sdm_stack_rs.h"
 #include "turbo_sched_stub.h"
 
 #define __CLASS__ "DisplayBase"
@@ -367,15 +368,29 @@ DisplayError DisplayBase::Init() {
   SetupPanelFeatureFactory();
 
   InitBorderLayers();
-  // Default to synchronous DrawMethod=0 (kDrawDefault); DrawMethod=2 exhibits rare
-  // 1-frame partial block glitches during video-mode AOD/composition transitions.
-  // Allow opt-in via vendor.display.enable_unified_draw=1 for future root-cause work.
-  unified_draw_supported_ = false;
-  prop = 0;
-  if (Debug::Get()->GetProperty("vendor.display.enable_unified_draw", &prop) == kErrorNone &&
-      prop == 1) {
-    unified_draw_supported_ = true;
-    DLOGI("Unified draw enabled via vendor.display.enable_unified_draw=1");
+  {
+    // Scoped so the gotos above (CleanupOnError) never jump over these initializations.
+    static_assert(sizeof(YasDrawPolicyIn) == 12, "YasDrawPolicyIn ABI mismatch");
+    static_assert(sizeof(YasDrawPolicyOut) == 4, "YasDrawPolicyOut ABI mismatch");
+    YasDrawPolicyIn dp_in = {};
+    dp_in.prop_override = YAS_PROP_UNSET;
+    prop = 0;
+    if (Debug::Get()->GetProperty("vendor.display.enable_unified_draw", &prop) == kErrorNone) {
+      dp_in.prop_override = prop;
+    }
+    dp_in.is_video_mode = (client_ctx_.hw_panel_info.mode == kModeVideo) ? 1u : 0u;
+    dp_in.display_type = (display_type_ == kBuiltIn)
+                             ? YAS_DISP_TYPE_BUILTIN
+                             : ((display_type_ == kVirtual) ? YAS_DISP_TYPE_VIRTUAL
+                                                            : YAS_DISP_TYPE_PLUGGABLE);
+    dp_in.client_req_method = YAS_DRAW_UNIFIED;
+    YasDrawPolicyOut dp_out = {};
+    if (yas_draw_policy_eval(&dp_in, &dp_out)) {
+      unified_draw_supported_ = (dp_out.unified_draw_supported != 0);
+    }
+    DLOGI("Draw policy: unified_draw_supported=%d method=%u offset=%u (video=%u prop=%d)",
+          unified_draw_supported_, dp_out.draw_method, dp_out.retire_fence_offset,
+          dp_in.is_video_mode, dp_in.prop_override);
   }
 
   return kErrorNone;

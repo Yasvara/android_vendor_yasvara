@@ -50,6 +50,7 @@
 #define COLOR_TRANSFORM_IDENTITY {1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}
 
 #include "dpu_core_mux.h"
+#include "yasvara_sdm_stack_rs.h"
 
 #define BIT(x) (1 << x)
 
@@ -236,7 +237,7 @@ class ColorManagerProxy : public ColorManagerIntf {
   bool NeedAssetsUpdate();
   DisplayError UpdateModeHwassets(int32_t mode_id, snapdragoncolor::ColorMode color_mode,
                                   bool valid_meta_data, const ColorMetaData &meta_data);
-  DisplayError ConvertToPPFeatures(const HwConfigOutputParams &params, PPFeaturesConfig *out_data);
+  DisplayError ConvertToPPFeatures(const HwConfigOutputParams &params, PPFeaturesConfig *out_data, uint32_t skip_asset_mask = 0u);
   void DumpColorMetaData(const ColorMetaData &color_metadata);
   bool HasNativeModeSupport();
   DisplayError ApplySwAssets();
@@ -261,6 +262,7 @@ class ColorManagerProxy : public ColorManagerIntf {
   bool prev_idle_fallback_hint_ = false;
   ColorMode prev_idle_fallback_mode_ = {};
   struct snapdragoncolor::ColorTransform curr_color_xform_ = {};
+  YasStcLutGuard stc_lut_guard_ = {};
 };
 
 class ColorFeatureCheckingImpl : public FeatureInterface {

@@ -1555,7 +1555,7 @@ DisplayError DisplayBuiltIn::PostCommit() {
     deferred_config_.Clear();
   }
 
-  clock_gettime(CLOCK_MONOTONIC, &idle_timer_start_);
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &idle_timer_start_);
   int idle_time_ms = disp_layer_stack_->stack_info.common_info.set_idle_time_ms;
   if (idle_time_ms >= 0) {
     dpu_core_mux_->SetIdleTimeoutMs(UINT32(idle_time_ms));
@@ -1928,7 +1928,7 @@ bool DisplayBuiltIn::CanLowerFps(bool idle_screen) {
   }
 
   struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
   uint64_t elapsed_time_ms = GetTimeInMs(now) - GetTimeInMs(idle_timer_start_);
   bool can_lower = elapsed_time_ms >= UINT32(idle_time_ms_);
   DLOGV_IF(kTagDisplay, "lower fps: %d", can_lower);
@@ -2359,7 +2359,24 @@ DisplayError DisplayBuiltIn::SetStcColorMode(const snapdragoncolor::ColorMode &c
       (color_mode.gamut == ColorPrimaries_BT2020 && color_mode.gamma == Transfer_HLG)) {
     dynamic_range = kHdrType;
   }
-  comp_manager_->ControlDpps(dynamic_range != kHdrType);
+  static_assert(sizeof(YasDppsGateInput) == 24, "YasDppsGateInput ABI mismatch");
+  static_assert(offsetof(YasDppsGateInput, hdr_present) == 20, "YasDppsGateInput offset mismatch");
+  static_assert(sizeof(YasDppsGateDecision) == 4, "YasDppsGateDecision ABI mismatch");
+  struct timespec ts = {};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+  YasDppsGateInput gate_in = {};
+  gate_in.now_ms = GetTimeInMs(ts);
+  gate_in.color_mode = (color_mode.gamut == ColorPrimaries_DCIP3)
+                           ? YAS_COLOR_MODE_DISPLAY_P3
+                           : ((color_mode.gamut == ColorPrimaries_BT709_5) ? YAS_COLOR_MODE_SRGB
+                                                                           : static_cast<uint32_t>(color_mode.gamut));
+  gate_in.render_intent = static_cast<uint32_t>(color_mode.intent);
+  gate_in.hdr_present = (dynamic_range == kHdrType) ? 1 : 0;
+  gate_in.want_dpps_enable = (dynamic_range != kHdrType) ? 1 : 0;
+  YasDppsGateDecision gate_out = {};
+  if (yas_dpps_gate_eval(&dpps_gate_, &gate_in, &gate_out) && gate_out.emit_dpps_ctrl) {
+    comp_manager_->ControlDpps(gate_out.dpps_enable != 0);
+  }
 
   return ret;
 }
@@ -3884,7 +3901,7 @@ bool DisplayBuiltIn::IdleFallbackLowerFps(bool idle_screen) {
   }
 
   struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
   uint64_t elapsed_time_ms = GetTimeInMs(now) - GetTimeInMs(idle_timer_start_);
   bool can_lower = elapsed_time_ms >= UINT32(idle_time_ms_);
   DLOGV_IF(kTagDisplay, "display %d-%d , lower fps: %d", display_id_, display_type_, can_lower);

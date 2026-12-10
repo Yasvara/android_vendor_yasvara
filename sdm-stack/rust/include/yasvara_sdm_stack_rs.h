@@ -178,6 +178,166 @@ bool yas_mi_brightness_to_float(int32_t level, float *out_f);
 int32_t yas_mi_float_to_brightness(float val);
 uint32_t yas_mi_qsync_to_sdm(int32_t mi_qsync_mode);
 
+
+// ---------------------------------------------------------------------------
+// 5. libsdmcore / libsdmclient — DPPS & DisplayFeature debounce gate +
+//    STC 3D-LUT / PCC coherence guard (white-flash mitigation)
+// ---------------------------------------------------------------------------
+
+#define YAS_DPPS_DEFAULT_DEBOUNCE_MS 750u
+#define YAS_COLOR_MODE_SRGB 7u
+#define YAS_COLOR_MODE_DISPLAY_P3 9u
+
+typedef struct YasDppsGate {
+  uint64_t last_transition_ms;
+  uint64_t debounce_ms;
+  uint32_t last_color_mode;
+  uint32_t last_render_intent;
+  int32_t last_hdr_type;
+  uint32_t suppressed_dpps_count;
+  uint32_t suppressed_df_count;
+  uint8_t last_hdr_present;
+  uint8_t last_dpps_enabled;
+  uint8_t initialized;
+  uint8_t _pad;
+} YasDppsGate;
+
+typedef struct YasDppsGateInput {
+  uint64_t now_ms;
+  uint32_t color_mode;
+  uint32_t render_intent;
+  int32_t hdr_type;
+  uint8_t hdr_present;
+  uint8_t want_dpps_enable;
+  uint8_t force_flush;
+  uint8_t _pad;
+} YasDppsGateInput;
+
+typedef struct YasDppsGateDecision {
+  uint8_t emit_dpps_ctrl;
+  uint8_t dpps_enable;
+  uint8_t emit_df_hdr;
+  uint8_t suppressed_bounce;
+} YasDppsGateDecision;
+
+void yas_dpps_gate_init(YasDppsGate *gate, uint64_t debounce_ms);
+bool yas_dpps_gate_eval(YasDppsGate *gate,
+                        const YasDppsGateInput *inp,
+                        YasDppsGateDecision *out);
+
+#define YAS_STC_ACTION_COMMIT 0u
+#define YAS_STC_ACTION_HOLD_LAST_GOOD_LUT 1u
+#define YAS_STC_ACTION_REJECT_PCC 2u
+#define YAS_STC_ACTION_HOLD_BOTH 3u
+#define YAS_STC_MAX_HOLD_FRAMES 4u
+
+typedef struct YasStcLutGuard {
+  uint64_t last_good_lut_hash;
+  uint64_t last_good_mode_key;
+  uint32_t held_lut_count;
+  uint32_t rejected_pcc_count;
+  uint32_t consecutive_missing;
+  uint8_t has_valid_lut;
+  uint8_t in_calibration_mode;
+  uint8_t _pad[2];
+} YasStcLutGuard;
+
+typedef struct YasStcFrameObs {
+  uint64_t mode_key;
+  uint64_t lut_hash;
+  float pcc_r;
+  float pcc_g;
+  float pcc_b;
+  uint8_t gamut_present;
+  uint8_t gamut_enabled;
+  uint8_t pcc_present;
+  uint8_t is_native_mode;
+} YasStcFrameObs;
+
+void yas_stc_guard_init(YasStcLutGuard *guard);
+void yas_stc_guard_set_calibration(YasStcLutGuard *guard, bool in_calibration);
+uint64_t yas_stc_hash_lut(const uint8_t *data, size_t len);
+uint8_t yas_stc_guard_eval(YasStcLutGuard *guard, const YasStcFrameObs *obs);
+
+
+// ============================================================================
+// Draw-Method & Fence-Offset Policy (cold-path only, 0 ns/frame)
+// ============================================================================
+#define YAS_DISP_TYPE_BUILTIN 0u
+#define YAS_DISP_TYPE_PLUGGABLE 1u
+#define YAS_DISP_TYPE_VIRTUAL 2u
+
+#define YAS_DRAW_DEFAULT 0u
+#define YAS_DRAW_UNIFIED 1u
+#define YAS_DRAW_UNIFIED_GPU_TARGET 2u
+
+#define YAS_PROP_UNSET (-1)
+
+typedef struct YasDrawPolicyIn {
+  int32_t prop_override;
+  uint8_t is_video_mode;
+  uint8_t display_type;
+  uint8_t client_req_method;
+  uint8_t power_transition;
+  uint8_t _pad[4];
+} YasDrawPolicyIn;
+
+typedef struct YasDrawPolicyOut {
+  uint8_t unified_draw_supported;
+  uint8_t draw_method;
+  uint8_t retire_fence_offset;
+  uint8_t force_sync_commit;
+} YasDrawPolicyOut;
+
+int32_t yas_draw_policy_eval(const YasDrawPolicyIn *inp, YasDrawPolicyOut *out);
+
+// ============================================================================
+// Upstream Color-Mode Ping-Pong Debouncer + Post-Blend Asset Classifier
+// ============================================================================
+#define YAS_DEFAULT_DOWNGRADE_DWELL_MS 1500ULL
+
+#define YAS_PP_BIT_GAMUT (1u << 0)
+#define YAS_PP_BIT_IGC (1u << 1)
+#define YAS_PP_BIT_GC (1u << 2)
+#define YAS_PP_BIT_PCC (1u << 3)
+#define YAS_PP_BIT_PA_6ZONE (1u << 4)
+#define YAS_PP_MASK_ALL_LUT \
+  (YAS_PP_BIT_GAMUT | YAS_PP_BIT_IGC | YAS_PP_BIT_GC | YAS_PP_BIT_PCC | YAS_PP_BIT_PA_6ZONE)
+
+typedef struct YasColorModeDebounce {
+  uint64_t pending_since_ms;
+  uint64_t dwell_ms;
+  int32_t active_mode;
+  int32_t active_intent;
+  uint32_t suppressed_count;
+  uint8_t active_hdr;
+  uint8_t initialized;
+  uint8_t pending_downgrade;
+  uint8_t _pad;
+} YasColorModeDebounce;
+
+typedef struct YasColorModeDebounceIn {
+  uint64_t now_ms;
+  int32_t target_mode;
+  int32_t target_intent;
+  uint8_t hdr_present;
+  uint8_t force_apply;
+  uint8_t _pad[6];
+} YasColorModeDebounceIn;
+
+typedef struct YasColorModeDebounceOut {
+  uint8_t apply;
+  uint8_t clear_apply_mode;
+  uint8_t suppressed;
+  uint8_t _pad;
+} YasColorModeDebounceOut;
+
+void yas_color_mode_debounce_init(YasColorModeDebounce *state, uint64_t dwell_ms);
+int32_t yas_color_mode_debounce_eval(YasColorModeDebounce *state,
+                                     const YasColorModeDebounceIn *inp,
+                                     YasColorModeDebounceOut *out);
+uint32_t yas_stc_classify_asset(const uint8_t *ptr, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

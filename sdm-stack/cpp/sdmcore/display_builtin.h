@@ -54,6 +54,7 @@
 #include <vector>
 
 #include "display_base.h"
+#include "yasvara_sdm_stack_rs.h"
 #include "drm_interface.h"
 
 namespace sdm {
@@ -401,6 +402,7 @@ class DisplayBuiltIn : public DisplayBase,
   DeferFpsConfig deferred_config_ = {};
   snapdragoncolor::ColorMode current_color_mode_ = {};
   snapdragoncolor::ColorModeList stc_color_modes_ = {};
+  YasDppsGate dpps_gate_ = {};
 
   std::shared_ptr<SPRIntf> spr_ = nullptr;
   bool needs_validate_on_pu_enable_ = false;

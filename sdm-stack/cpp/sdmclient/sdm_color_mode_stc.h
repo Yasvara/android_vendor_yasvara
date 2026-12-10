@@ -42,6 +42,7 @@
 
 #include "mi_vendor_intf.h"
 #include "sdm_display.h"
+#include "yasvara_sdm_stack_rs.h"
 
 namespace sdm {
 
@@ -69,6 +70,8 @@ private:
   android::sp<DisplayFeatureIntf> display_feature_intf_;
   int hdr_type_ = 0;
   bool hdr_type_changed_ = false;
+  YasDppsGate df_hdr_gate_ = {};
+  YasColorModeDebounce mode_debounce_ = {};
   snapdragoncolor::ColorModeList stc_mode_list_;
   typedef std::map<DynamicRangeType, snapdragoncolor::ColorMode>
       DynamicRangeMap;

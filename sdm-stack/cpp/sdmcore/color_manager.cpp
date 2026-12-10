@@ -689,6 +689,7 @@ DisplayError ColorManagerProxy::ApplySwAssets() {
 }
 
 DisplayError ColorManagerProxy::NotifyDisplayCalibrationMode(bool in_calibration) {
+  yas_stc_guard_set_calibration(&stc_lut_guard_, in_calibration);
   if (!stc_intf_) {
     return kErrorUndefined;
   }
@@ -717,7 +718,8 @@ bool ColorManagerProxy::GameEnhanceSupported() {
 }
 
 DisplayError ColorManagerProxy::ConvertToPPFeatures(const HwConfigOutputParams &params,
-                                                    PPFeaturesConfig *out_data) {
+                                                    PPFeaturesConfig *out_data,
+                                                    uint32_t skip_asset_mask) {
   if (!out_data) {
     DLOGE("Invalid input parameters");
     return kErrorParameters;
@@ -729,6 +731,12 @@ DisplayError ColorManagerProxy::ConvertToPPFeatures(const HwConfigOutputParams &
 
   DisplayError error = kErrorNone;
   for (auto it = params.payload.begin(); it != params.payload.end(); it++) {
+    if (skip_asset_mask != 0u &&
+        (yas_stc_classify_asset(reinterpret_cast<const uint8_t *>(it->hw_asset.data()),
+                                it->hw_asset.size()) &
+         skip_asset_mask) != 0u) {
+      continue;
+    }
     error = color_intf_->ColorIntfConvertFeature(UINT32(display_id_), *it, out_data);
     if (error != kErrorNone) {
       if (error == kErrorNotSupported)
@@ -771,7 +779,31 @@ DisplayError ColorManagerProxy::UpdateModeHwassets(int32_t mode_id,
     return kErrorUndefined;
   }
 
-  error = ConvertToPPFeatures(hw_params, &pp_features_);
+  static_assert(sizeof(YasStcLutGuard) == 32, "YasStcLutGuard ABI mismatch");
+  static_assert(sizeof(YasStcFrameObs) == 32, "YasStcFrameObs ABI mismatch");
+  static_assert(offsetof(YasStcFrameObs, gamut_present) == 28, "YasStcFrameObs offset mismatch");
+  YasStcFrameObs obs = {};
+  obs.mode_key = (static_cast<uint64_t>(color_mode.gamut) << 32) |
+                 static_cast<uint64_t>(color_mode.intent);
+  obs.is_native_mode = (color_mode.intent == snapdragoncolor::RenderIntent::kNative) ? 1 : 0;
+  for (const auto &item : hw_params.payload) {
+    if (item.hw_asset == kPbGamut && item.hw_payload && item.hw_payload_len >= sizeof(GamutConfig)) {
+      const auto *gcfg = reinterpret_cast<const GamutConfig *>(item.hw_payload.get());
+      obs.gamut_present = 1;
+      obs.gamut_enabled = gcfg->enabled ? 1 : 0;
+      obs.lut_hash = yas_stc_hash_lut(reinterpret_cast<const uint8_t *>(item.hw_payload.get()),
+                                      item.hw_payload_len);
+    }
+  }
+  uint8_t guard_action = yas_stc_guard_eval(&stc_lut_guard_, &obs);
+  bool hold_gamut = (guard_action == YAS_STC_ACTION_HOLD_LAST_GOOD_LUT ||
+                     guard_action == YAS_STC_ACTION_HOLD_BOTH);
+  if (hold_gamut) {
+    DLOGW("YasStcLutGuard: held last-good 3D-LUT (transient MiStcImpl 0x388==0 race, count=%u)",
+          stc_lut_guard_.held_lut_count);
+  }
+
+  error = ConvertToPPFeatures(hw_params, &pp_features_, hold_gamut ? YAS_PP_MASK_ALL_LUT : 0u);
   if (error != kErrorNone) {
     if (error == kErrorNotSupported)
       DLOGW("Failed to convert hw assets to PP features, error = %d", error);
