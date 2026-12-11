@@ -24,6 +24,21 @@ inline void InsertFmt(YasFmtMask *m, sdm::LayerBufferFormat fmt) {
   }
 }
 
+uint8_t MapQseed3Version(sdm::HWQseedStepVersion ver) {
+  switch (ver) {
+    case sdm::kQseed3v2: return YAS_QSEED3_VER_V2;
+    case sdm::kQseed3v3: return YAS_QSEED3_VER_V3;
+    case sdm::kQseed3v4: return YAS_QSEED3_VER_V4;
+    case sdm::kQseed3litev4: return YAS_QSEED3_VER_V3LITE_V4;
+    case sdm::kQseed3litev5: return YAS_QSEED3_VER_V3LITE_V5;
+    case sdm::kQseed3litev7: return YAS_QSEED3_VER_V3LITE_V7;
+    case sdm::kQseed3litev8: return YAS_QSEED3_VER_V3LITE_V8;
+    case sdm::kQseed3litev9: return YAS_QSEED3_VER_V3LITE_V9;
+    case sdm::kQseed3litev10: return YAS_QSEED3_VER_V3LITE_V10;
+    default: return YAS_QSEED3_VER_AUTO;
+  }
+}
+
 YasHwCoreCaps PackHwCoreCaps(const sdm::HWResourceInfo &hw) {
   YasHwCoreCaps c = {};
   c.core_id = hw.core_id;
@@ -45,6 +60,7 @@ YasHwCoreCaps PackHwCoreCaps(const sdm::HWResourceInfo &hw) {
   c.has_rotator = (hw.hw_rot_info.num_rotator > 0) ? 1 : 0;
   c.has_multirect = (hw.smart_dma_rev != sdm::SmartDMARevision::V1) ? 1 : 0;
   c.has_hdr = hw.has_hdr ? 1 : 0;
+  c.qseed3_version = MapQseed3Version(hw.pipe_qseed3_version);
 
   auto fill_block = [&](sdm::HWSubBlockType blk, YasFmtMask *dst) {
     auto it = hw.supported_formats_map.find(blk);
@@ -225,10 +241,10 @@ inline void ApplyScaleOut(const YasScaleOut &src, sdm::HWScaleData *dst) {
     dp.top.repeat = sp.top_rpt;
     dp.right.repeat = sp.right_rpt;
     dp.bottom.repeat = sp.btm_rpt;
-    dp.left.overfetch = 0;
-    dp.top.overfetch = 0;
-    dp.right.overfetch = 0;
-    dp.bottom.overfetch = 0;
+    dp.left.overfetch = sp.left_ftch;
+    dp.top.overfetch = sp.top_ftch;
+    dp.right.overfetch = sp.right_ftch;
+    dp.bottom.overfetch = sp.btm_ftch;
   }
 }
 
@@ -599,6 +615,10 @@ void YasResourceProxy::PackPrepareInput(const DispEntry *disp, const sdm::HWLaye
     dst.bpp_x2 = FormatBppX2(l.input_buffer.format);
     dst.is_ubwc = IsUbwcFormat(l.input_buffer.format) ? 1 : 0;
     dst.is_fbt = (l.composition == sdm::kCompositionGPUTarget) ? 1 : 0;
+    dst.buf_w = (l.input_buffer.unaligned_width > 0) ? l.input_buffer.unaligned_width
+                                                     : l.input_buffer.width;
+    dst.buf_h = (l.input_buffer.unaligned_height > 0) ? l.input_buffer.unaligned_height
+                                                      : l.input_buffer.height;
 
     uint16_t tb = 0;
     if (l.transform.flip_horizontal) tb |= 1u;
@@ -863,7 +883,9 @@ sdm::DisplayError YasResourceProxy::Precheck(sdm::Handle display_ctx,
 
   const uint32_t mask = GetRustMask();
   const DispEntry *disp = FindDisplay(display_ctx);
-  if ((mask & 0x4u) == 0 || !CanUseRustPrecheck(disp, disp_layer_stack)) {
+  const bool standalone_rust =
+      (!orig_res_ && disp != nullptr && disp_layer_stack->stack != nullptr);
+  if (!standalone_rust && ((mask & 0x4u) == 0 || !CanUseRustPrecheck(disp, disp_layer_stack))) {
     return orig_res_ ? orig_res_->Precheck(display_ctx, disp_layer_stack, feedback)
                      : sdm::kErrorNone;
   }
@@ -927,8 +949,23 @@ sdm::DisplayError YasResourceProxy::Precheck(sdm::Handle display_ctx,
   if (feedback->unsupported_list_.size() < n) {
     feedback->unsupported_list_.resize(n, false);
   }
+  const sdm::PrimariesTransfer &bs =
+      (disp->blend_space.primaries != 0 || disp->blend_space.transfer != 0) ? disp->blend_space
+                                                                            : stack->blend_cs;
   for (uint32_t i = 0; i < n; i++) {
-    feedback->unsupported_list_[i] = ((pout.unsupported_mask & (1u << i)) != 0);
+    bool unsup = ((pout.unsupported_mask & (1u << i)) != 0);
+    if (standalone_rust && !unsup) {
+      const sdm::Layer *l = stack->layers[i];
+      if (l) {
+        const bool is_secure = l->input_buffer.flags.secure ||
+                               l->input_buffer.flags.secure_display ||
+                               l->input_buffer.flags.secure_camera;
+        if (!is_secure && (l->flags.is_noise || LayerNeedsColorPipeline(*l, bs))) {
+          unsup = true;
+        }
+      }
+    }
+    feedback->unsupported_list_[i] = unsup;
   }
   feedback->contention_list_.clear();
   if (pout.contention_len > 0) {
@@ -992,7 +1029,6 @@ sdm::DisplayError YasResourceProxy::SetMaxMixerStages(sdm::Handle display_ctx,
 }
 
 sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
-  if (!orig_res_) return sdm::kErrorNotSupported;
   va_list args;
   va_start(args, cmd);
   sdm::DisplayError err = sdm::kErrorNotSupported;
@@ -1001,17 +1037,17 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
     case kCmdDisableRotatorOneFrame:
     case kCmdDedicatePipes: {
       void *a0 = va_arg(args, void *);
-      err = orig_res_->Perform(cmd, a0);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0) : sdm::kErrorNone;
       break;
     }
     case kCmdSetCacMode: {
       void *a0 = va_arg(args, void *);
       bool *enable_cac = va_arg(args, bool *);
-      if (!cac_supported_ && enable_cac) {
+      if ((!cac_supported_ || !orig_res_) && enable_cac) {
         *enable_cac = false;
         err = sdm::kErrorNone;
       } else {
-        err = orig_res_->Perform(cmd, a0, enable_cac);
+        err = orig_res_ ? orig_res_->Perform(cmd, a0, enable_cac) : sdm::kErrorNone;
       }
       break;
     }
@@ -1019,11 +1055,11 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
       void *a0 = va_arg(args, void *);
       auto *qos = va_arg(args, sdm::HWQosData *);
       const DispEntry *disp = FindDisplay(a0);
-      if (qos && CanUseM2c(disp) && disp->default_qos.valid) {
+      if (qos && disp && disp->default_qos.valid && (CanUseM2c(disp) || !orig_res_)) {
         FillQosFromYas(disp->default_qos, qos);
         err = sdm::kErrorNone;
       } else {
-        err = orig_res_->Perform(cmd, a0, qos);
+        err = orig_res_ ? orig_res_->Perform(cmd, a0, qos) : sdm::kErrorNotSupported;
       }
       break;
     }
@@ -1042,18 +1078,18 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
           }
         }
       }
-      err = orig_res_->Perform(cmd, a0, sp);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0, sp) : sdm::kErrorNone;
       break;
     }
     case kCmdGetRetireFence: {
       void *a0 = va_arg(args, void *);
       auto *rf = va_arg(args, std::shared_ptr<sdm::Fence> *);
       const DispEntry *disp = FindDisplay(a0);
-      if (rf && CanUseM2c(disp)) {
+      if (rf && disp && (CanUseM2c(disp) || !orig_res_)) {
         *rf = disp->cached_retire_fence;
         err = sdm::kErrorNone;
       } else {
-        err = orig_res_->Perform(cmd, a0, rf);
+        err = orig_res_ ? orig_res_->Perform(cmd, a0, rf) : sdm::kErrorNotSupported;
       }
       break;
     }
@@ -1065,6 +1101,9 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
           !disp->orig_needs_commit_sync) {
         *nv = false;
         err = sdm::kErrorNone;
+      } else if (!orig_res_) {
+        if (nv) *nv = (!disp || disp->needs_validate);
+        err = sdm::kErrorNone;
       } else {
         err = orig_res_->Perform(cmd, a0, nv);
       }
@@ -1074,17 +1113,17 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
       void *a0 = va_arg(args, void *);
       int a1 = va_arg(args, int);
       if (DispEntry *disp = FindDisplay(a0)) {
-        disp->orig_sync_needed = true;
+        disp->orig_sync_needed = (orig_res_ != nullptr);
         disp->needs_validate = true;
       }
-      err = orig_res_->Perform(cmd, a0, a1);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0, a1) : sdm::kErrorNone;
       break;
     }
     case kCmdCheckEnforceSplit:
     case kCmdSetBacklightLevel: {
       void *a0 = va_arg(args, void *);
       uint32_t a1 = va_arg(args, uint32_t);
-      err = orig_res_->Perform(cmd, a0, a1);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0, a1) : sdm::kErrorNone;
       break;
     }
     case kCmdGetResourceStatus: {
@@ -1092,19 +1131,24 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
       void *a1 = va_arg(args, void *);
       void *a2 = va_arg(args, void *);
       void *a3 = va_arg(args, void *);
-      err = orig_res_->Perform(cmd, a0, a1, a2, a3);
+      if (orig_res_) {
+        err = orig_res_->Perform(cmd, a0, a1, a2, a3);
+      } else {
+        if (a3) *static_cast<bool *>(a3) = false;
+        err = sdm::kErrorNone;
+      }
       break;
     }
     case kCmdSetCwbBoost: {
       void *a0 = va_arg(args, void *);
-      err = orig_res_->Perform(cmd, a0);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0) : sdm::kErrorNone;
       break;
     }
     case kCmdGetMirrorSource: {
       int32_t a0 = va_arg(args, int32_t);
       void *a1 = va_arg(args, void *);
       void *a2 = va_arg(args, void *);
-      err = orig_res_->Perform(cmd, a0, a1, a2);
+      err = orig_res_ ? orig_res_->Perform(cmd, a0, a1, a2) : sdm::kErrorNotSupported;
       break;
     }
     default: {
@@ -1124,7 +1168,7 @@ sdm::DisplayError YasResourceProxy::Start(sdm::Handle display_ctx, sdm::LayerSta
   if (disp && layer_stack && stack_fits) {
     SpecFenceStart(disp, layer_stack);
   }
-  if (CanUseM2c(disp) && stack_fits) {
+  if ((CanUseM2c(disp) || (!orig_res_ && disp != nullptr)) && stack_fits) {
     disp->orig_started_this_frame = false;
     disp->orig_needs_commit_sync = false;
     disp->was_m2c_last_start = true;
@@ -1193,18 +1237,34 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
   const bool live_rust = (mask & 0x40u) != 0;
   const bool shadow_diff = (mask & 0x20u) != 0;
 
-  if ((live_rust || shadow_diff) && CanUseRustPrepare(disp, disp_layer_stack)) {
+  const bool standalone_rust = (!orig_res_ && disp != nullptr);
+  if ((live_rust || shadow_diff || standalone_rust) &&
+      (CanUseRustPrepare(disp, disp_layer_stack) || standalone_rust)) {
     const YasHwCoreCaps *hw_caps = FindCore(disp->core_id);
     const YasPipeTable *pt = FindPipeTable(disp->core_id);
     auto it = disp_layer_stack->info.find(disp->core_id);
-    if (hw_caps && pt && it != disp_layer_stack->info.end()) {
+    if (hw_caps && pt && it != disp_layer_stack->info.end() &&
+        !it->second.hw_layers.empty() && it->second.hw_layers.size() <= YAS_SDM_MAX_HW_LAYERS) {
       sdm::HWLayersInfo &hw_info = it->second;
+      if (standalone_rust) {
+        for (const sdm::Layer &l : hw_info.hw_layers) {
+          if (l.composition == sdm::kCompositionGPUTarget) continue;
+          const bool is_secure = l.input_buffer.flags.secure ||
+                                 l.input_buffer.flags.secure_display ||
+                                 l.input_buffer.flags.secure_camera;
+          if (!is_secure &&
+              (LayerNeedsColorPipeline(l, hw_info.blend_cs) ||
+               (l.flags.solid_fill && l.solid_fill_info.bit_depth != 0))) {
+            return sdm::kErrorNotSupported;
+          }
+        }
+      }
       YasResPrepareIn pin;
       PackPrepareInput(disp, hw_info, &pin);
       YasResPrepareOut pout = {};
       int32_t rerr = yas_sdm_resource_prepare(hw_caps, pt, &pin, &pout);
 
-      if (live_rust && rerr == sdm::kErrorNone) {
+      if ((live_rust || standalone_rust) && rerr == sdm::kErrorNone) {
         ApplyPrepareOutput(disp, pout, &hw_info);
         if (hw_info.left_frame_roi.size() == 1 && hw_info.left_frame_roi[0].right == 0.0f) {
           hw_info.left_frame_roi[0] = {0.0f, 0.0f, static_cast<float>(disp->caps.mixer_w),
@@ -1225,6 +1285,9 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
                 static_cast<unsigned long long>(m2c_postcommit_calls_));
         }
         return sdm::kErrorNone;
+      }
+      if (standalone_rust) {
+        return static_cast<sdm::DisplayError>(rerr);
       }
 
       if (shadow_diff && orig_res_) {
@@ -1363,10 +1426,14 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
       orig_res_ ? orig_res_->PostCommit(display_ctx, disp_layer_stack) : sdm::kErrorNone;
   if (disp) {
     if (disp_layer_stack && stack_fits) {
-      // Keep inline SpecFenceMgr mirrored so subsequent M2c frames have fresh fences
-      SpecFenceCacheReleaseFences(disp, disp_layer_stack->info);
-      if (disp->draw_method == sdm::kDrawDefault || disp->type != sdm::kVirtual) {
-        disp->cached_retire_fence = disp_layer_stack->stack_info.common_info.retire_fence;
+      // Keep inline SpecFenceMgr mirrored (and propagate kDrawDefault fences in zero-blob mode)
+      if (!orig_res_) {
+        SpecFencePostCommit(disp, disp_layer_stack);
+      } else {
+        SpecFenceCacheReleaseFences(disp, disp_layer_stack->info);
+        if (disp->draw_method == sdm::kDrawDefault || disp->type != sdm::kVirtual) {
+          disp->cached_retire_fence = disp_layer_stack->stack_info.common_info.retire_fence;
+        }
       }
     }
     if (!cwb_now && disp->cwb_cooldown > 0) {
@@ -1402,7 +1469,7 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
 void YasResourceProxy::Purge(sdm::Handle display_ctx) {
   if (DispEntry *disp = FindDisplay(display_ctx)) {
     SpecFenceClear(disp);
-    disp->orig_sync_needed = true;
+    disp->orig_sync_needed = (orig_res_ != nullptr);
     disp->sspp_color_reset_mask = ~0ull;
     disp->sspp_color_reset_inflight = 0;
     disp->needs_validate = true;
@@ -1446,7 +1513,24 @@ sdm::DisplayError YasResourceProxy::SetMaxBandwidthMode(sdm::HWBwModes mode) {
   return orig_res_ ? orig_res_->SetMaxBandwidthMode(mode) : sdm::kErrorNone;
 }
 sdm::DisplayError YasResourceProxy::GetScaleLutConfig(sdm::HWScaleLutInfo *lut_info) {
-  return orig_res_ ? orig_res_->GetScaleLutConfig(lut_info) : sdm::kErrorNotSupported;
+  if (orig_res_) {
+    return orig_res_->GetScaleLutConfig(lut_info);
+  }
+  if (!lut_info) {
+    return sdm::kErrorParameters;
+  }
+  const uint8_t qver = (core_count_ > 0) ? cores_[0].qseed3_version : YAS_QSEED3_VER_AUTO;
+  YasScaleLutOut out = {};
+  if (yas_sdm_qseed3_get_lut_config(qver, &out) != 0) {
+    return sdm::kErrorNotSupported;
+  }
+  lut_info->dir_lut = out.dir_lut;
+  lut_info->cir_lut = out.cir_lut;
+  lut_info->sep_lut = out.sep_lut;
+  lut_info->dir_lut_size = out.dir_lut_size;
+  lut_info->cir_lut_size = out.cir_lut_size;
+  lut_info->sep_lut_size = out.sep_lut_size;
+  return sdm::kErrorNone;
 }
 sdm::DisplayError YasResourceProxy::SetDetailEnhancerData(
     sdm::Handle display_ctx, const sdm::DisplayDetailEnhancerData &de_data) {
@@ -1592,7 +1676,7 @@ bool YasResourceProxy::IsDisplayHWAvailable() {
 sdm::DisplayError YasResourceProxy::GetDefaultQoSData(
     sdm::Handle display_ctx, std::map<uint32_t, sdm::HWQosData> *default_qos_data) {
   const DispEntry *disp = FindDisplay(display_ctx);
-  if (default_qos_data && CanUseM2c(disp) && disp->default_qos.valid) {
+  if (default_qos_data && disp && disp->default_qos.valid && (CanUseM2c(disp) || !orig_res_)) {
     sdm::HWQosData q = {};
     FillQosFromYas(disp->default_qos, &q);
     (*default_qos_data)[disp->core_id] = q;

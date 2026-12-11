@@ -8,6 +8,7 @@
 pub mod abi;
 pub mod partial_update;
 pub mod precheck;
+pub mod prop_utils;
 pub mod rect;
 pub mod resource;
 pub mod capabilities;
@@ -468,6 +469,225 @@ pub unsafe extern "C" fn yas_sdm_cwb_teardown(display_id: u32) -> u8 {
         return 0;
     }
     if (*CWB_SLOT.engine.get()).teardown(display_id) { 1 } else { 0 }
+}
+
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_compute_qseed3_ex(
+    src_w: f32,
+    src_h: f32,
+    dst_w: f32,
+    dst_h: f32,
+    is_yuv420: u8,
+    use_4tap_separable: u8,
+    out: *mut qseed3::YasScaleOut,
+) -> i32 {
+    if out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    qseed3::compute_qseed3_ex(
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        is_yuv420 != 0,
+        use_4tap_separable != 0,
+        &mut *out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_compute_qseed3_spec0(
+    cfg: *const qseed3::YasQseed3ConfigIn,
+    out: *mut qseed3::YasScaleOut,
+) -> i32 {
+    if cfg.is_null() || out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    qseed3::compute_qseed3_spec0(&*cfg, &mut *out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_compute_qseed3_dual_pipe(
+    cfg: *const qseed3::YasQseed3ConfigIn,
+    split_dst_w: u32,
+    left_out: *mut qseed3::YasScaleOut,
+    right_out: *mut qseed3::YasScaleOut,
+    left_roi_w_out: *mut u32,
+    right_roi_x_out: *mut u32,
+    right_roi_w_out: *mut u32,
+) -> i32 {
+    if cfg.is_null()
+        || left_out.is_null()
+        || right_out.is_null()
+        || left_roi_w_out.is_null()
+        || right_roi_x_out.is_null()
+        || right_roi_w_out.is_null()
+    {
+        return abi::DisplayError_kErrorParameters;
+    }
+    qseed3::compute_qseed3_dual_pipe(
+        &*cfg,
+        split_dst_w,
+        &mut *left_out,
+        &mut *right_out,
+        &mut *left_roi_w_out,
+        &mut *right_roi_x_out,
+        &mut *right_roi_w_out,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_qseed3_ratio_separation(
+    src_dim: u32,
+    dst_dim: u32,
+    max_scaler_downscale: u32,
+    post_dec_out: *mut u32,
+) -> u8 {
+    let (dec, post) = qseed3::ratio_separation_qseed3(src_dim, dst_dim, max_scaler_downscale);
+    if !post_dec_out.is_null() {
+        *post_dec_out = post;
+    }
+    dec
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_qseed3_get_lut_config(
+    qseed3_ver: u8,
+    out: *mut qseed3::YasScaleLutOut,
+) -> i32 {
+    if out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    qseed3::get_scale_lut_config(qseed3_ver, &mut *out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_qseed3_separable_lut_4tap(out_lut: *mut i16, cap: u32) -> u32 {
+    if out_lut.is_null() || (cap as usize) < qseed3::QSEED3_SEP_LUT_LEN {
+        return 0;
+    }
+    core::ptr::copy_nonoverlapping(
+        qseed3::QSEED3_CATMULL_ROM_4TAP_LUT.as_ptr(),
+        out_lut,
+        qseed3::QSEED3_SEP_LUT_LEN,
+    );
+    qseed3::QSEED3_SEP_LUT_LEN as u32
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_build_hdr10_static_tonemap(
+    target_gamut: u8,
+    max_cll_nits: u32,
+    panel_peak_nits: u32,
+    out: *mut tonemap::YasHdr10TonemapOut,
+) -> i32 {
+    if out.is_null() {
+        return abi::DisplayError_kErrorParameters;
+    }
+    tonemap::build_hdr10_static_tonemap(target_gamut, max_cll_nits, panel_peak_nits, &mut *out);
+    abi::DisplayError_kErrorNone
+}
+
+// ============================= SdmPropUtils C ABI =======================
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_prop_utils_init(cfg: *const prop_utils::YasPropUtilsConfig) {
+    if !cfg.is_null() {
+        prop_utils::init_prop_utils(&*cfg);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn yas_sdm_prop_utils_needs_scaling(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rot90: u8,
+    is_yuv: u8,
+) -> u8 {
+    if prop_utils::needs_scaling(src_w, src_h, dst_w, dst_h, rot90 != 0, is_yuv != 0) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn yas_sdm_prop_utils_validate_dimensions(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    rot90: u8,
+    is_rotator: u8,
+) -> u8 {
+    if prop_utils::validate_dimensions(src_w, src_h, dst_w, dst_h, rot90 != 0, is_rotator != 0) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn yas_sdm_prop_utils_is_rotation_needed(rot_deg: u32) -> u8 {
+    if prop_utils::is_rotation_needed(rot_deg) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn yas_sdm_prop_utils_is_decimation_disabled() -> u8 {
+    if prop_utils::is_decimation_disabled() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_register_display(display_id: u32, display_type: u8) -> i32 {
+    if !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return abi::DisplayError_kErrorNotSupported;
+    }
+    (*CWB_SLOT.engine.get()).register_display(display_id, display_type)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_unregister_display(display_id: u32) -> i32 {
+    if !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return abi::DisplayError_kErrorNone;
+    }
+    (*CWB_SLOT.engine.get()).unregister_display(display_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_set_secure_camera(display_id: u32, enabled: u8) {
+    if CWB_SLOT.in_use.load(Ordering::Acquire) {
+        (*CWB_SLOT.engine.get()).set_secure_camera(display_id, enabled != 0);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_dequeue(
+    display_id: u32,
+    out_req: *mut cwb::YasCwbRequest,
+    out_wb_id: *mut i32,
+) -> i32 {
+    if out_req.is_null() || out_wb_id.is_null() || !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return abi::DisplayError_kErrorParameters;
+    }
+    (*CWB_SLOT.engine.get()).dequeue_for_commit(display_id, &mut *out_req, &mut *out_wb_id)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_release_wb(wb_id: i32) {
+    if CWB_SLOT.in_use.load(Ordering::Acquire) {
+        (*CWB_SLOT.engine.get()).release_wb(wb_id);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_sdm_cwb_get_wb_attached(display_id: u32) -> i32 {
+    if !CWB_SLOT.in_use.load(Ordering::Acquire) {
+        return -1;
+    }
+    (*CWB_SLOT.engine.get()).attached_wb(display_id)
 }
 
 // =============================== Unit Tests ============================
@@ -1048,8 +1268,10 @@ mod tests {
         assert_eq!(wp.blend_cfg, 0);
         assert_eq!(wp.planes[0].left_ext, 1141);
         assert_eq!(wp.planes[0].top_ext, 2471);
-        assert_eq!(wp.planes[0].left_rpt, 1);
-        assert_eq!(wp.planes[0].top_rpt, 1);
+        assert_eq!(wp.planes[0].left_rpt, 0);
+        assert_eq!(wp.planes[0].top_rpt, 0);
+        assert_eq!(wp.planes[0].preload_x, 6);
+        assert_eq!(wp.planes[0].preload_y, 2);
     }
 
     #[test]
@@ -1189,5 +1411,81 @@ mod tests {
         assert_eq!(pout.pipes[1].use_inline_rot, 1);
         assert!(pout.qos.rot_prefill_bw_bps > 0);
         assert!(pout.qos.rot_clock_hz > 0);
+    }
+
+    #[test]
+    fn qseed3_4tap_separable_lut_unity_and_upscale() {
+        use crate::qseed3::*;
+        // Verify all 33 phases sum to exact 512 (Q1.9 unity DC gain)
+        for p in 0..QSEED3_SEP_PHASES {
+            let b = p * QSEED3_SEP_TAPS;
+            let sum: i32 = QSEED3_CATMULL_ROM_4TAP_LUT[b] as i32
+                + QSEED3_CATMULL_ROM_4TAP_LUT[b + 1] as i32
+                + QSEED3_CATMULL_ROM_4TAP_LUT[b + 2] as i32
+                + QSEED3_CATMULL_ROM_4TAP_LUT[b + 3] as i32;
+            assert_eq!(sum, 512, "phase {} DC gain mismatch", p);
+        }
+        // Upscaling 1080x1920 -> 1280x2772 with 4-tap enabled
+        let mut sc = YasScaleOut::default();
+        assert_eq!(compute_qseed3_ex(1080.0, 1920.0, 1280.0, 2772.0, true, true, &mut sc), 0);
+        assert_eq!(sc.enable_scale, 1);
+        assert_eq!(sc.y_rgb_filter, FILTER_SEPARABLE);
+        assert_eq!(sc.uv_filter, FILTER_BILINEAR);
+        assert_eq!(sc.blend_cfg, 1);
+        assert_eq!(sc.planes[0].preload_x, 6);
+        assert_eq!(sc.planes[0].left_ext, 1080);
+        assert_eq!(sc.planes[1].preload_x, 6);
+        // Downscaling must stay bilinear even if 4-tap requested
+        let mut dn = YasScaleOut::default();
+        assert_eq!(compute_qseed3_ex(2560.0, 1440.0, 1280.0, 720.0, false, true, &mut dn), 0);
+        assert_eq!(dn.y_rgb_filter, FILTER_BILINEAR);
+        assert_eq!(dn.blend_cfg, 0);
+    }
+
+    #[test]
+    fn hdr10_static_tonemap_matrix_and_monotone_curve() {
+        use crate::tonemap::*;
+        let mut p3 = YasHdr10TonemapOut::default();
+        build_hdr10_static_tonemap(HDR10_TARGET_P3, 4000, 1000, &mut p3);
+        assert_eq!(p3.valid, 1);
+        // Row sums of BT.2020 -> P3 matrix must preserve D65 white (4096)
+        for row in 0..3 {
+            let s = p3.csc_q3_12[row * 3] + p3.csc_q3_12[row * 3 + 1] + p3.csc_q3_12[row * 3 + 2];
+            assert_eq!(s, 4096);
+        }
+        assert_eq!(p3.tone_lut_u12[0], 0);
+        assert_eq!(p3.tone_lut_u12[HDR10_CURVE_SAMPLES - 1], 4095);
+        for i in 1..HDR10_CURVE_SAMPLES {
+            assert!(p3.tone_lut_u12[i] >= p3.tone_lut_u12[i - 1]);
+        }
+        // Check PQ mid-tone (0.5 ~= 92 nits -> ~0.092 linear -> ~0.33 sRGB -> ~1350 Q12)
+        assert!(p3.tone_lut_u12[32] > 900 && p3.tone_lut_u12[32] < 2200);
+
+        let mut srgb = YasHdr10TonemapOut::default();
+        build_hdr10_static_tonemap(HDR10_TARGET_SRGB, 1000, 800, &mut srgb);
+        for row in 0..3 {
+            let s = srgb.csc_q3_12[row * 3] + srgb.csc_q3_12[row * 3 + 1] + srgb.csc_q3_12[row * 3 + 2];
+            assert_eq!(s, 4096);
+        }
+    }
+
+    #[test]
+    fn prop_utils_dimension_and_scaling_checks() {
+        use crate::prop_utils::*;
+        let cfg = YasPropUtilsConfig {
+            max_upscale: 20,
+            max_downscale: 4,
+            disable_decimation: 1,
+            disable_rotator_downscale: 1,
+            ..Default::default()
+        };
+        init_prop_utils(&cfg);
+        assert!(is_decimation_disabled());
+        assert!(is_rotation_needed(90));
+        assert!(!is_rotation_needed(180));
+        assert!(!needs_scaling(1280, 170, 1280, 170, false, false));
+        assert!(needs_scaling(1280, 720, 1280, 720, false, true));
+        assert!(validate_dimensions(1280, 720, 2560, 1440, false, false));
+        assert!(!validate_dimensions(1280, 720, 640, 360, false, true)); // rotator downscale disabled
     }
 }

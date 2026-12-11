@@ -14,7 +14,7 @@ use crate::abi::{
     DisplayError_kErrorNone, DisplayError_kErrorNotSupported, DisplayError_kErrorResources,
 };
 use crate::precheck::YasHwCoreCaps;
-use crate::qseed3::{compute_qseed3, YasScaleOut};
+use crate::qseed3::{compute_qseed3_dual_pipe, compute_qseed3_spec0, YasQseed3ConfigIn, YasScaleOut};
 use crate::rect::YasRect;
 use crate::strategy::{
     LFLAG_COLOR_TRANSFORM, LFLAG_HDR, LFLAG_IS_NOISE, LFLAG_SOLID_FILL, LFLAG_YUV,
@@ -87,6 +87,8 @@ pub struct YasResLayerIn {
     pub is_ubwc: u8,
     pub is_fbt: u8,
     pub _pad: u8,
+    pub buf_w: u32,
+    pub buf_h: u32,
 }
 
 #[repr(C)]
@@ -175,9 +177,27 @@ fn f32_abs(x: f32) -> f32 {
 }
 
 #[inline]
+fn floor_nonneg_f32(v: f32) -> f32 {
+    if v <= 0.0 { 0.0 } else { (v as u32) as f32 }
+}
+
+#[inline]
+fn ceil_nonneg_f32(v: f32) -> f32 {
+    if v <= 0.0 {
+        0.0
+    } else {
+        let i = v as u32;
+        if (i as f32) < v { (i + 1) as f32 } else { i as f32 }
+    }
+}
+
+#[inline]
 fn align_even_f32(v: f32) -> f32 {
-    let i = (v as u32) & !1u32;
-    i as f32
+    if v <= 0.0 {
+        0.0
+    } else {
+        ((v as u32) & !1u32) as f32
+    }
 }
 
 /// Computes standalone SM8735/SM8750 default display QoS floor (replaces `QOSClient::GetDisplayDefaultQosData`).
@@ -437,45 +457,122 @@ pub fn resource_prepare(
             continue;
         }
 
+        let flip_h = (l.transform_bits & 1) != 0;
+        let flip_v = (l.transform_bits & 2) != 0;
         let rot90 = (l.transform_bits & 4) != 0;
+        // Snap clipped_dst to integer pixels matching HWDeviceDRM::SetRect (UINT32 truncation)
+        let clipped_dst = YasRect::new(
+            floor_nonneg_f32(clipped_dst.left),
+            floor_nonneg_f32(clipped_dst.top),
+            floor_nonneg_f32(clipped_dst.right),
+            floor_nonneg_f32(clipped_dst.bottom),
+        );
+        if !clipped_dst.is_valid() {
+            out.error = DisplayError_kErrorNotSupported;
+            return out.error;
+        }
         let orig_dw = l.dst_rect.width().max(1.0);
         let orig_dh = l.dst_rect.height().max(1.0);
         let eff_sw = if rot90 { l.src_rect.height() } else { l.src_rect.width() };
         let eff_sh = if rot90 { l.src_rect.width() } else { l.src_rect.height() };
 
-        // Proportionally clip src_roi if dst_rect extended outside mixer bounds
+        // Proportionally clip src_roi if dst_rect extended outside mixer bounds (transform-aware)
         let rx = eff_sw / orig_dw;
         let ry = eff_sh / orig_dh;
-        let dl = (clipped_dst.left - l.dst_rect.left) * rx;
-        let dt = (clipped_dst.top - l.dst_rect.top) * ry;
-        let dr = (l.dst_rect.right - clipped_dst.right) * rx;
-        let db = (l.dst_rect.bottom - clipped_dst.bottom) * ry;
-        let clipped_src = if rot90 {
-            YasRect::new(
-                l.src_rect.left + dt,
-                l.src_rect.top + dl,
-                l.src_rect.right - db,
-                l.src_rect.bottom - dr,
-            )
+        let mut dl = (clipped_dst.left - l.dst_rect.left) * rx;
+        let mut dt = (clipped_dst.top - l.dst_rect.top) * ry;
+        let mut dr = (l.dst_rect.right - clipped_dst.right) * rx;
+        let mut db = (l.dst_rect.bottom - clipped_dst.bottom) * ry;
+        if rot90 {
+            let tmp = dl;
+            dl = dt;
+            dt = dr;
+            dr = db;
+            db = tmp;
+        }
+        if flip_h {
+            let tmp = dl;
+            dl = dr;
+            dr = tmp;
+        }
+        if flip_v {
+            let tmp = dt;
+            dt = db;
+            db = tmp;
+        }
+        let mut clipped_src = YasRect::new(
+            l.src_rect.left + dl,
+            l.src_rect.top + dt,
+            l.src_rect.right - dr,
+            l.src_rect.bottom - db,
+        );
+        let is_yuv = (l.flags & LFLAG_YUV) != 0 || l.format >= 0x100;
+        let mut sub_span_x = 0.0f32;
+        let mut sub_span_y = 0.0f32;
+        let mut sub_frac_l = 0.0f32;
+        let mut sub_frac_t = 0.0f32;
+        let mut has_subpixel = false;
+        if is_yuv {
+            // SDE SSPP hardware requires 2-pixel aligned (even) source origin & dimensions for YUV 4:2:0.
+            // UBWC YUV slivers narrower than 4px fall back to GPU to prevent SSPP tile-fetch underflow.
+            clipped_src.left = align_even_f32(clipped_src.left);
+            clipped_src.top = align_even_f32(clipped_src.top);
+            clipped_src.right = align_even_f32(clipped_src.right);
+            clipped_src.bottom = align_even_f32(clipped_src.bottom);
+            let min_yuv = if l.is_ubwc != 0 { 4.0 } else { 2.0 };
+            if clipped_src.width() < min_yuv
+                || clipped_src.height() < min_yuv
+                || clipped_dst.width() < min_yuv
+                || clipped_dst.height() < min_yuv
+            {
+                out.error = DisplayError_kErrorNotSupported;
+                return out.error;
+            }
+        } else if !rot90 && !flip_h && !flip_v {
+            // Preserve exact sub-pixel origin & span for unrotated RGB layers via Spec 0 QSEED3.
+            // QSEED3_PHASE_INIT_Y_H/V is unsigned [0, 0x1FFFFF]; negative raw phases wrap naturally
+            // and are absorbed via ext_left/ext_top + overfetch + preload without shifting ROI.
+            let exact_w = clipped_src.width();
+            let exact_h = clipped_src.height();
+            let fl = floor_nonneg_f32(clipped_src.left);
+            let ft = floor_nonneg_f32(clipped_src.top);
+            let cr = ceil_nonneg_f32(clipped_src.right);
+            let cb = ceil_nonneg_f32(clipped_src.bottom);
+            let frac_l = clipped_src.left - fl;
+            let frac_t = clipped_src.top - ft;
+            clipped_src = YasRect::new(fl, ft, cr, cb);
+            if exact_w > 0.0 && exact_h > 0.0 {
+                sub_span_x = exact_w;
+                sub_span_y = exact_h;
+                sub_frac_l = frac_l;
+                sub_frac_t = frac_t;
+                has_subpixel = f32_abs(frac_l) > 1e-4
+                    || f32_abs(frac_t) > 1e-4
+                    || f32_abs(exact_w - clipped_src.width()) > 1e-4
+                    || f32_abs(exact_h - clipped_src.height()) > 1e-4;
+            }
         } else {
-            YasRect::new(
-                l.src_rect.left + dl,
-                l.src_rect.top + dt,
-                l.src_rect.right - dr,
-                l.src_rect.bottom - db,
-            )
-        };
+            // Snap transformed RGB src_roi to exact integer pixels matching HWDeviceDRM::SetRect
+            clipped_src.left = floor_nonneg_f32(clipped_src.left);
+            clipped_src.top = floor_nonneg_f32(clipped_src.top);
+            clipped_src.right = floor_nonneg_f32(clipped_src.right);
+            clipped_src.bottom = floor_nonneg_f32(clipped_src.bottom);
+        }
         if !clipped_src.is_valid() {
             out.error = DisplayError_kErrorNotSupported;
             return out.error;
         }
-
-        let is_yuv = (l.flags & LFLAG_YUV) != 0 || l.format >= 0x100;
         let cur_sw = if rot90 { clipped_src.height() } else { clipped_src.width() };
         let cur_sh = if rot90 { clipped_src.width() } else { clipped_src.height() };
         let cur_dw = clipped_dst.width();
         let cur_dh = clipped_dst.height();
-        let is_scaled = f32_abs(cur_sw - cur_dw) > 0.001 || f32_abs(cur_sh - cur_dh) > 0.001;
+        if validate_scaling(hw, clipped_src.width(), clipped_src.height(), cur_dw, cur_dh, rot90, l.is_ubwc != 0, false)
+            != DisplayError_kErrorNone
+        {
+            out.error = DisplayError_kErrorNotSupported;
+            return out.error;
+        }
+        let is_scaled = f32_abs(cur_sw - cur_dw) > 0.001 || f32_abs(cur_sh - cur_dh) > 0.001 || has_subpixel;
         let max_single = if is_scaled { scaler_max_w } else { single_pipe_max_w };
         let needs_split = !rot90 && (cur_sw > max_single || cur_dw > max_single) && hw.is_src_split != 0;
         let needs_vig = is_yuv || is_scaled || rot90;
@@ -557,39 +654,81 @@ pub fn resource_prepare(
             pipe_out.right_dst_roi = right_dst;
 
             if is_scaled || is_yuv {
-                if compute_qseed3(
-                    left_src.width(),
-                    left_src.height(),
-                    left_dst.width(),
-                    left_dst.height(),
-                    is_yuv,
+                let full_cfg = YasQseed3ConfigIn {
+                    roi_x: clipped_src.left as u32,
+                    roi_y: clipped_src.top as u32,
+                    roi_w: clipped_src.width() as u32,
+                    roi_h: clipped_src.height() as u32,
+                    buf_w: l.buf_w,
+                    buf_h: l.buf_h,
+                    span_x: if has_subpixel { sub_span_x } else { clipped_src.width() },
+                    span_y: if has_subpixel { sub_span_y } else { clipped_src.height() },
+                    frac_left: if has_subpixel { sub_frac_l } else { 0.0 },
+                    frac_top: if has_subpixel { sub_frac_t } else { 0.0 },
+                    dst_w: clipped_dst.width() as u32,
+                    dst_h: clipped_dst.height() as u32,
+                    h_decimation: 1,
+                    v_decimation: 1,
+                    qseed3_version: hw.qseed3_version,
+                    is_yuv420: if is_yuv { 1 } else { 0 },
+                    use_4tap_separable: 0,
+                    _pad: [0; 3],
+                };
+                let (mut l_rw, mut r_rx, mut r_rw) = (0u32, 0u32, 0u32);
+                if compute_qseed3_dual_pipe(
+                    &full_cfg,
+                    split_dst_w as u32,
                     &mut pipe_out.scale,
-                ) == DisplayError_kErrorNone
-                {
-                    pipe_out.scale_valid = pipe_out.scale.enable_scale;
-                }
-                if compute_qseed3(
-                    right_src.width(),
-                    right_src.height(),
-                    right_dst.width(),
-                    right_dst.height(),
-                    is_yuv,
                     &mut pipe_out.right_scale,
+                    &mut l_rw,
+                    &mut r_rx,
+                    &mut r_rw,
                 ) == DisplayError_kErrorNone
                 {
+                    pipe_out.src_roi = YasRect::new(
+                        clipped_src.left,
+                        clipped_src.top,
+                        clipped_src.left + (l_rw as f32),
+                        clipped_src.bottom,
+                    );
+                    pipe_out.right_src_roi = YasRect::new(
+                        r_rx as f32,
+                        clipped_src.top,
+                        (r_rx + r_rw) as f32,
+                        clipped_src.bottom,
+                    );
+                    pipe_out.scale_valid = pipe_out.scale.enable_scale;
                     pipe_out.right_scale_valid = pipe_out.right_scale.enable_scale;
                 }
             }
         } else if is_scaled || is_yuv {
-            if compute_qseed3(
-                cur_sw,
-                cur_sh,
-                cur_dw,
-                cur_dh,
-                is_yuv,
-                &mut pipe_out.scale,
-            ) == DisplayError_kErrorNone
-            {
+            let (roi_x, roi_y, buf_w, buf_h) = if rot90 {
+                // Inline rotation outputs an exact cur_sw x cur_sh buffer to SSPP
+                (0u32, 0u32, cur_sw as u32, cur_sh as u32)
+            } else {
+                (clipped_src.left as u32, clipped_src.top as u32, l.buf_w, l.buf_h)
+            };
+            let cfg = YasQseed3ConfigIn {
+                roi_x,
+                roi_y,
+                roi_w: cur_sw as u32,
+                roi_h: cur_sh as u32,
+                buf_w,
+                buf_h,
+                span_x: if has_subpixel && !rot90 { sub_span_x } else { cur_sw },
+                span_y: if has_subpixel && !rot90 { sub_span_y } else { cur_sh },
+                frac_left: if has_subpixel && !rot90 { sub_frac_l } else { 0.0 },
+                frac_top: if has_subpixel && !rot90 { sub_frac_t } else { 0.0 },
+                dst_w: cur_dw as u32,
+                dst_h: cur_dh as u32,
+                h_decimation: 1,
+                v_decimation: 1,
+                qseed3_version: hw.qseed3_version,
+                is_yuv420: if is_yuv { 1 } else { 0 },
+                use_4tap_separable: 0,
+                _pad: [0; 3],
+            };
+            if compute_qseed3_spec0(&cfg, &mut pipe_out.scale) == DisplayError_kErrorNone {
                 pipe_out.scale_valid = pipe_out.scale.enable_scale;
             }
         }
@@ -766,5 +905,155 @@ pub fn compression_ratio(
         }
         0x20b => 1.22,
         _ => 1.0,
+    }
+}
+
+#[cfg(test)]
+mod yuv_align_tests {
+    use super::*;
+
+    #[test]
+    fn resource_prepare_aligns_odd_yuv_src_crop_even() {
+        let mut hw = YasHwCoreCaps::default();
+        hw.num_vig_pipe = 2;
+        hw.num_dma_pipe = 4;
+        hw.max_pipe_width = 2560;
+        hw.max_pipe_width_dma = 2560;
+        hw.max_mixer_width = 2560;
+        hw.max_scale_up = 20;
+        hw.max_scale_down = 4;
+
+        let mut pt = YasPipeTable::default();
+        pt.count = 1;
+        pt.pipes[0] = YasHwPipeCap {
+            pipe_id: 121,
+            pipe_idx: 1,
+            sub_block_type: SUBBLOCK_VIG,
+            pipe_type: PIPE_TYPE_VIG,
+            ..Default::default()
+        };
+
+        let mut pin = YasResPrepareIn::default();
+        pin.hw_layer_count = 1;
+        pin.mixer_w = 1280;
+        pin.mixer_h = 2772;
+        pin.fps = 120;
+        pin.max_sde_clk = 660_000_000;
+        pin.layers[0] = YasResLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 1080.0, 1920.0),
+            dst_rect: YasRect::new(-44.0, 248.0, 1236.0, 2523.0),
+            format: 0x101,
+            flags: LFLAG_YUV,
+            bpp_x2: 3,
+            ..Default::default()
+        };
+        let mut pout = YasResPrepareOut::default();
+        assert_eq!(resource_prepare(&hw, &pt, &pin, &mut pout), DisplayError_kErrorNone);
+        let sr = pout.pipes[0].src_roi;
+        assert_eq!((sr.left as u32) & 1, 0);
+        assert_eq!((sr.top as u32) & 1, 0);
+        assert_eq!((sr.width() as u32) & 1, 0);
+        assert_eq!((sr.height() as u32) & 1, 0);
+        let p0 = pout.pipes[0].scale.planes[0];
+        assert_eq!(p0.src_width as i32, (sr.width() as i32) + p0.left_ftch + p0.right_ftch);
+        assert_eq!(p0.left_ext, p0.src_width as i32);
+        assert_eq!(pout.pipes[0].scale.dst_width, pout.pipes[0].dst_roi.width() as u32);
+        assert_eq!(pout.pipes[0].scale.dst_height, pout.pipes[0].dst_roi.height() as u32);
+    }
+
+    #[test]
+    fn resource_prepare_rejects_tiny_ubwc_yuv_sliver_on_swipe() {
+        let mut hw = YasHwCoreCaps::default();
+        hw.num_vig_pipe = 2;
+        hw.num_dma_pipe = 4;
+        hw.max_pipe_width = 2560;
+        hw.max_pipe_width_dma = 2560;
+        hw.max_mixer_width = 2560;
+        hw.max_scale_up = 20;
+        hw.max_scale_down = 4;
+
+        let mut pt = YasPipeTable::default();
+        pt.count = 1;
+        pt.pipes[0] = YasHwPipeCap {
+            pipe_id: 121,
+            pipe_idx: 1,
+            sub_block_type: SUBBLOCK_VIG,
+            pipe_type: PIPE_TYPE_VIG,
+            ..Default::default()
+        };
+
+        let mut pin = YasResPrepareIn::default();
+        pin.hw_layer_count = 1;
+        pin.mixer_w = 1280;
+        pin.mixer_h = 2772;
+        pin.fps = 120;
+        pin.max_sde_clk = 660_000_000;
+        pin.layers[0] = YasResLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 1080.0, 1920.0),
+            dst_rect: YasRect::new(-1277.0, 248.0, 3.0, 2523.0),
+            format: 0x207,
+            flags: LFLAG_YUV,
+            is_ubwc: 1,
+            bpp_x2: 3,
+            ..Default::default()
+        };
+        let mut pout = YasResPrepareOut::default();
+        assert_eq!(resource_prepare(&hw, &pt, &pin, &mut pout), DisplayError_kErrorNotSupported);
+    }
+
+    #[test]
+    fn resource_prepare_wallpaper_bbq_spec0_qseed3_alignment() {
+        let mut hw = YasHwCoreCaps::default();
+        hw.num_vig_pipe = 2;
+        hw.num_dma_pipe = 4;
+        hw.max_pipe_width = 2560;
+        hw.max_pipe_width_dma = 2560;
+        hw.max_mixer_width = 2560;
+        hw.max_scale_up = 20;
+        hw.max_scale_down = 4;
+        hw.has_qseed3 = 1;
+        hw.qseed3_version = crate::qseed3::QSEED3_VER_V3LITE_V10;
+
+        let mut pt = YasPipeTable::default();
+        pt.count = 1;
+        pt.pipes[0] = YasHwPipeCap {
+            pipe_id: 121,
+            pipe_idx: 1,
+            sub_block_type: SUBBLOCK_VIG,
+            pipe_type: PIPE_TYPE_VIG,
+            ..Default::default()
+        };
+
+        let mut pin = YasResPrepareIn::default();
+        pin.hw_layer_count = 1;
+        pin.mixer_w = 1280;
+        pin.mixer_h = 2772;
+        pin.fps = 120;
+        pin.max_sde_clk = 660_000_000;
+        pin.layers[0] = YasResLayerIn {
+            src_rect: YasRect::new(175.646835, 123.902000, 1316.905518, 2594.811035),
+            dst_rect: YasRect::new(0.0, 0.0, 1280.0, 2772.0),
+            format: 0x02,
+            bpp_x2: 8,
+            is_ubwc: 1,
+            buf_w: 1536,
+            buf_h: 2720,
+            ..Default::default()
+        };
+        let mut pout = YasResPrepareOut::default();
+        assert_eq!(resource_prepare(&hw, &pt, &pin, &mut pout), DisplayError_kErrorNone);
+        let pipe = pout.pipes[0];
+        assert_eq!(pipe.src_roi, YasRect::new(175.0, 123.0, 1317.0, 2595.0));
+        let p0 = pipe.scale.planes[0];
+        assert_eq!(p0.init_phase_x, 1259239);
+        assert_eq!(p0.init_phase_y, 1794121);
+        assert_eq!(p0.left_ftch, 5);
+        assert_eq!(p0.right_ftch, 5);
+        assert_eq!(p0.top_ftch, 1);
+        assert_eq!(p0.btm_ftch, 1);
+        assert_eq!(p0.left_ext, 1152);
+        assert_eq!(p0.top_ext, 2474);
+        assert_eq!(p0.preload_x, 12);
+        assert_eq!(p0.preload_y, 4);
     }
 }

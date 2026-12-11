@@ -320,6 +320,13 @@ impl YasCwbEngine {
         DisplayError_kErrorNone
     }
 
+    pub fn attached_wb(&self, display_id: u32) -> i32 {
+        match self.find_disp(display_id) {
+            Some(i) => self.displays[i].attached_wb,
+            None => -1,
+        }
+    }
+
     pub fn teardown(&mut self, display_id: u32) -> bool {
         if let Some(idx) = self.find_disp(display_id) {
             let wb = self.displays[idx].attached_wb;

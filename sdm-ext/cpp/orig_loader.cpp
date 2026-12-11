@@ -1,4 +1,5 @@
 #include "orig_loader.h"
+#include "yas_utils_factory.h"
 
 #include <dlfcn.h>
 #include <log/log.h>
@@ -125,9 +126,10 @@ uint32_t GetIdlePolicy() {
 
 // 14 dead cold symbols (0 references in sdm-stack)
 YAS_DEAD_FACTORY(GetCpuHintInterface)
-// CoreImpl::InitializeSDMUtils() dereferences the result without a null check, so this
-// one must forward to the original instead of returning nullptr (SIGSEGV at boot).
-YAS_FORWARD_FACTORY(GetUtilsFactoryIntf)
+// 100% open-source Rust-backed SdmPropUtils factory (eliminates last boot-time orig_loader dep).
+extern "C" __attribute__((visibility("default"))) void *GetUtilsFactoryIntf() {
+  return static_cast<void *>(yasvara_sdm::GetYasUtilsFactoryIntf());
+}
 YAS_DEAD_FACTORY(GetPanelFeatureFactoryPrivIntf)
 YAS_DEAD_FACTORY(GetDemuraJournalFactoryIntf)
 YAS_DEAD_FACTORY(GetDemuraFileHandlerFactoryIntf)

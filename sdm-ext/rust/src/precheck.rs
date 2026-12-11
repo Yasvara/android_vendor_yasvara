@@ -77,7 +77,7 @@ pub struct YasHwCoreCaps {
     pub has_rotator: u8,
     pub has_multirect: u8,
     pub has_hdr: u8,
-    pub _pad: u8,
+    pub qseed3_version: u8,
     pub vig_fmts: YasFmtMask,
     pub dma_fmts: YasFmtMask,
     pub rgb_fmts: YasFmtMask,

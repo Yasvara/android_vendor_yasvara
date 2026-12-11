@@ -243,7 +243,7 @@ typedef struct YasHwCoreCaps {
   uint8_t has_rotator;
   uint8_t has_multirect;
   uint8_t has_hdr;
-  uint8_t _pad;
+  uint8_t qseed3_version;
   YasFmtMask vig_fmts;
   YasFmtMask dma_fmts;
   YasFmtMask rgb_fmts;
@@ -338,6 +338,8 @@ typedef struct YasResLayerIn {
   uint8_t is_ubwc;
   uint8_t is_fbt;
   uint8_t _pad;
+  uint32_t buf_w;
+  uint32_t buf_h;
 } YasResLayerIn;
 
 typedef struct YasResPrepareIn {
@@ -355,6 +357,38 @@ typedef struct YasResPrepareIn {
 
 #define YAS_QSEED3_MAX_PLANES 4
 
+#define YAS_QSEED3_VER_AUTO 0u
+#define YAS_QSEED3_VER_V2 1u
+#define YAS_QSEED3_VER_V3 2u
+#define YAS_QSEED3_VER_V4 3u
+#define YAS_QSEED3_VER_V3LITE_V4 4u
+#define YAS_QSEED3_VER_V3LITE_V5 5u
+#define YAS_QSEED3_VER_V3LITE_V7 6u
+#define YAS_QSEED3_VER_V3LITE_V8 7u
+#define YAS_QSEED3_VER_V3LITE_V9 8u
+#define YAS_QSEED3_VER_V3LITE_V10 9u
+
+typedef struct YasQseed3ConfigIn {
+  uint32_t roi_x;
+  uint32_t roi_y;
+  uint32_t roi_w;
+  uint32_t roi_h;
+  uint32_t buf_w;
+  uint32_t buf_h;
+  float span_x;
+  float span_y;
+  float frac_left;
+  float frac_top;
+  uint32_t dst_w;
+  uint32_t dst_h;
+  uint8_t h_decimation;
+  uint8_t v_decimation;
+  uint8_t qseed3_version;
+  uint8_t is_yuv420;
+  uint8_t use_4tap_separable;
+  uint8_t _pad[3];
+} YasQseed3ConfigIn;
+
 typedef struct YasScalePlaneOut {
   int32_t init_phase_x;
   int32_t phase_step_x;
@@ -366,6 +400,10 @@ typedef struct YasScalePlaneOut {
   uint32_t src_height;
   int32_t left_ext;
   int32_t top_ext;
+  int32_t left_ftch;
+  int32_t right_ftch;
+  int32_t top_ftch;
+  int32_t btm_ftch;
   int32_t left_rpt;
   int32_t top_rpt;
   int32_t right_rpt;
@@ -480,6 +518,78 @@ int32_t yas_sdm_cwb_init(const int32_t *wb_ids, uint32_t count);
 int32_t yas_sdm_cwb_enqueue(const YasCwbRequest *req);
 uint8_t yas_sdm_cwb_has_pending(uint32_t display_id);
 uint8_t yas_sdm_cwb_teardown(uint32_t display_id);
+
+
+#define YAS_QSEED3_SEP_LUT_LEN 132u
+#define YAS_HDR10_CURVE_SAMPLES 65u
+#define YAS_HDR10_TARGET_SRGB 0u
+#define YAS_HDR10_TARGET_P3 1u
+
+typedef struct YasHdr10TonemapOut {
+  uint8_t target_gamut;
+  uint8_t valid;
+  uint8_t _pad[2];
+  uint32_t max_cll_nits;
+  uint32_t panel_peak_nits;
+  int32_t csc_q3_12[9];
+  uint16_t tone_lut_u12[YAS_HDR10_CURVE_SAMPLES];
+  uint16_t _pad_tail;
+} YasHdr10TonemapOut;
+
+int32_t yas_sdm_compute_qseed3_ex(float src_w, float src_h, float dst_w, float dst_h,
+                                  uint8_t is_yuv420, uint8_t use_4tap_separable, YasScaleOut *out);
+int32_t yas_sdm_compute_qseed3_spec0(const YasQseed3ConfigIn *cfg, YasScaleOut *out);
+int32_t yas_sdm_compute_qseed3_dual_pipe(const YasQseed3ConfigIn *cfg, uint32_t split_dst_w,
+                                         YasScaleOut *left_out, YasScaleOut *right_out,
+                                         uint32_t *left_roi_w_out, uint32_t *right_roi_x_out,
+                                         uint32_t *right_roi_w_out);
+uint8_t yas_sdm_qseed3_ratio_separation(uint32_t src_dim, uint32_t dst_dim,
+                                        uint32_t max_scaler_downscale, uint32_t *post_dec_out);
+uint32_t yas_sdm_qseed3_separable_lut_4tap(int16_t *out_lut, uint32_t cap);
+
+typedef struct YasScaleLutOut {
+  uint64_t dir_lut;
+  uint64_t cir_lut;
+  uint64_t sep_lut;
+  uint32_t dir_lut_size;
+  uint32_t cir_lut_size;
+  uint32_t sep_lut_size;
+} YasScaleLutOut;
+
+int32_t yas_sdm_qseed3_get_lut_config(uint8_t qseed3_ver, YasScaleLutOut *out);
+int32_t yas_sdm_build_hdr10_static_tonemap(uint8_t target_gamut, uint32_t max_cll_nits,
+                                           uint32_t panel_peak_nits, YasHdr10TonemapOut *out);
+
+// SdmPropUtils C ABI (Zero-Blob Boot Utils)
+typedef struct YasPropUtilsConfig {
+  uint32_t max_upscale;
+  uint32_t max_downscale;
+  uint32_t max_pipe_width;
+  uint32_t max_pipe_width_dma;
+  uint32_t max_mixer_width;
+  uint8_t secondary_max_fetch_layers;
+  uint8_t disable_decimation;
+  uint8_t disable_rotator_downscale;
+  uint8_t allow_tonemap_native;
+  uint8_t has_inline_rotator;
+  uint8_t has_ubwc;
+  uint8_t _pad[2];
+} YasPropUtilsConfig;
+
+void yas_sdm_prop_utils_init(const YasPropUtilsConfig *cfg);
+uint8_t yas_sdm_prop_utils_needs_scaling(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                                         uint32_t dst_h, uint8_t rot90, uint8_t is_yuv);
+uint8_t yas_sdm_prop_utils_validate_dimensions(uint32_t src_w, uint32_t src_h, uint32_t dst_w,
+                                               uint32_t dst_h, uint8_t rot90, uint8_t is_rotator);
+uint8_t yas_sdm_prop_utils_is_rotation_needed(uint32_t rot_deg);
+uint8_t yas_sdm_prop_utils_is_decimation_disabled(void);
+
+int32_t yas_sdm_cwb_register_display(uint32_t display_id, uint8_t display_type);
+int32_t yas_sdm_cwb_unregister_display(uint32_t display_id);
+void yas_sdm_cwb_set_secure_camera(uint32_t display_id, uint8_t enabled);
+int32_t yas_sdm_cwb_dequeue(uint32_t display_id, YasCwbRequest *out_req, int32_t *out_wb_id);
+void yas_sdm_cwb_release_wb(int32_t wb_id);
+int32_t yas_sdm_cwb_get_wb_attached(uint32_t display_id);
 
 #ifdef __cplusplus
 }

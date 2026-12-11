@@ -76,6 +76,8 @@ cc_library_shared {
     srcs: [
         "cpp/orig_loader.cpp",
         "cpp/yas_capabilities.cpp",
+        "cpp/yas_cwb.cpp",
+        "cpp/yas_utils_factory.cpp",
         "cpp/yas_dpps.cpp",
         "cpp/yas_partial_update.cpp",
         "cpp/yas_resource.cpp",

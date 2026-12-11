@@ -1,6 +1,7 @@
 #include "abi_check.hpp"
 #include "orig_loader.h"
 #include "yas_capabilities.h"
+#include "yas_cwb.h"
 #include "yas_dpps.h"
 #include "yas_partial_update.h"
 #include "yas_resource.h"
@@ -141,21 +142,21 @@ class YasExtensionProxy final : public sdm::ExtensionInterface {
     return sdm::kErrorNone;
   }
 
+  // Open-source YasCwbManager (100% replaces Qualcomm CwbManagerImpl via Rust cwb.rs)
   sdm::DisplayError CreateCwbManagerExtn(sdm::CwbCallback *callback,
                                          const std::vector<sdm::HWResourceInfo> &hw_resource_info,
                                          sdm::CwbManagerInterface **interface) override {
-    if (!orig_ext_) return sdm::kErrorNotSupported;
-    sdm::DisplayError err = orig_ext_->CreateCwbManagerExtn(callback, hw_resource_info, interface);
-    if (err == sdm::kErrorNone && interface && *interface) {
-      SetActiveCwbManager(*interface);
-    }
-    return err;
+    if (!interface) return sdm::kErrorParameters;
+    *interface = new YasCwbManager(callback, hw_resource_info);
+    SetActiveCwbManager(*interface);
+    return sdm::kErrorNone;
   }
 
   sdm::DisplayError DestroyCwbManagerExtn(sdm::CwbManagerInterface *interface) override {
     SetActiveCwbManager(nullptr);
-    if (!orig_ext_) return sdm::kErrorNone;
-    return orig_ext_->DestroyCwbManagerExtn(interface);
+    if (!interface) return sdm::kErrorNone;
+    delete static_cast<YasCwbManager *>(interface);
+    return sdm::kErrorNone;
   }
 
  private:
