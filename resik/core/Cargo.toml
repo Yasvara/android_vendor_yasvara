@@ -1,0 +1,13 @@
+[package]
+name = "resik_core"
+version = "1.2.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency Rust storage intelligence and TOCTOU-safe maintenance engine for Yasvara OS"
+
+[lib]
+name = "resik_core"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]

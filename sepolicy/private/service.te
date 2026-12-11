@@ -47,6 +47,9 @@ type yasvara_padat_mgr_service, system_server_service, service_manager_type;
 # Pasang lazy native In-OS Live CoW OTA daemon, "yasvara.pasang".
 type yasvara_pasang_service, service_manager_type;
 
+# Resik lazy native storage intelligence & maintenance daemon, "yasvara.resik".
+type yasvara_resik_service, service_manager_type;
+
 # Samar location override, "yasvara_samar". Settings calls need yasvara.permission.MANAGE_SAMAR
 # (Laras); the phone process asks whether cell identity is withheld from an app.
 type yasvara_samar_service, system_server_service, service_manager_type;

@@ -1,0 +1,82 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Resik lazy native storage intelligence & maintenance daemon (`resikd`).
+# Domain and exec types are declared in `system/sepolicy/private/resikd.te`.
+
+type resik_data_file, file_type, data_file_type, core_data_file_type;
+
+init_daemon_domain(resikd)
+
+# Allow inspecting and cleaning across multi-user app/storage MLS categories.
+typeattribute resikd mlstrustedsubject;
+
+# Lazy AIDL Binder service (`yasvara.resik`), called directly by Laras (`platform_app*`),
+# Settings (`system_app`), `system_server`, and root CLI (0 KB system_server overhead).
+binder_use(resikd)
+binder_service(resikd)
+add_service(resikd, yasvara_resik_service)
+binder_call(resikd, system_server)
+binder_call(system_server, resikd)
+binder_call(platform_app_all, resikd)
+binder_call(resikd, platform_app_all)
+binder_call(system_app, resikd)
+binder_call(resikd, system_app)
+allow resikd permission_service:service_manager find;
+allow system_server yasvara_resik_service:service_manager find;
+
+# Narrow capabilities for multi-user cache and orphaned data cleanup.
+allow resikd self:global_capability_class_set {
+    chown
+    dac_override
+    dac_read_search
+    fowner
+    fsetid
+    sys_nice
+};
+allow resikd self:process { getsched setsched };
+
+# Persistent policy, Recovery Bin, Activity Log, and authoritative package list.
+allow resikd system_data_root_file:dir r_dir_perms;
+# /data/data and /data/user_de/0 are system_data_file. getattr+search can stat
+# them but not readdir, so the scan never reaches app cache/code_cache.
+allow resikd system_data_file:dir r_dir_perms;
+# packages.xml is system_data_file; packages.list is packages_list_file.
+allow resikd system_data_file:file r_file_perms;
+allow resikd packages_list_file:file r_file_perms;
+allow resikd resik_data_file:dir create_dir_perms;
+allow resikd resik_data_file:file create_file_perms;
+
+# Shared storage (`/data/media`, `/mnt/user`, `/storage`) traversal and clutter/duplicate cleanup.
+allow resikd mnt_user_file:dir r_dir_perms;
+allow resikd storage_file:dir r_dir_perms;
+allow resikd media_userdir_file:dir r_dir_perms;
+allow resikd media_rw_data_file:dir create_dir_perms;
+allow resikd media_rw_data_file:file create_file_perms;
+allow resikd media_rw_data_file:lnk_file getattr;
+allow resikd sdcard_type:dir create_dir_perms;
+allow resikd sdcard_type:file create_file_perms;
+
+# Application cache & orphaned leftover directories (`/data/data`, `/data/user_de`).
+# Deliberately excludes `system_app_data_file` to preserve AOSP neverallow guarantees.
+allow resikd { app_data_file privapp_data_file }:dir create_dir_perms;
+allow resikd { app_data_file privapp_data_file }:file { getattr open read unlink rename };
+allow resikd { app_data_file privapp_data_file }:lnk_file getattr;
+
+# shell_data_file and perfetto_traces_data_file are platform types. The
+# neverallows live in system/sepolicy/private and exempt resikd.
+# vendor_camera_data_file is a vendor type, so it is granted from device
+# vendor policy via the resik_vendor_data attribute.
+typeattribute resikd resik_vendor_data;
+allow resikd {
+    anr_data_file
+    tombstone_data_file
+    shell_data_file
+    perfetto_traces_data_file
+}:dir { r_dir_perms remove_name rmdir write };
+allow resikd {
+    anr_data_file
+    tombstone_data_file
+    shell_data_file
+    perfetto_traces_data_file
+}:file { r_file_perms unlink };

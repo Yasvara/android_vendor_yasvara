@@ -18,6 +18,9 @@ allow { platform_app_all priv_app_all system_app } yasvara_padat_mgr_service:ser
 # Pasang: Laras (platform_app*) and Settings (system_app) talk directly to lazy `pasangd`.
 allow { platform_app_all system_app } yasvara_pasang_service:service_manager find;
 
+# Resik: Laras (platform_app*) and Settings (system_app) talk directly to lazy `resikd`.
+allow { platform_app_all system_app } yasvara_resik_service:service_manager find;
+
 # Hentak: audioserver posts game haptic events to system_server, and streams the envelope to the
 # vibrator HAL's "hentak" instance.
 allow audioserver yasvara_hentak_service:service_manager find;

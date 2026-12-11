@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public attribute for vendor-labelled data. The resikd domain stays in
+# system/sepolicy/private so platform neverallows can exempt it. system_ext
+# policy cannot name vendor types such as vendor_camera_data_file.
+
+attribute resik_vendor_data;

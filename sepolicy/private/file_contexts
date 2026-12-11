@@ -48,3 +48,7 @@
 /metadata/pasang(/.*)?                            u:object_r:pasang_metadata_file:s0
 /metadata/yasvara(/.*)?                           u:object_r:pasang_metadata_file:s0
 /metadata/yasvara_boot(/.*)?                      u:object_r:yasvara_boot_metadata_file:s0
+
+# Resik lazy native storage intelligence & maintenance daemon.
+/(system_ext|system/system_ext)/bin/resikd        u:object_r:resikd_exec:s0
+/data/system/resik(/.*)?                          u:object_r:resik_data_file:s0

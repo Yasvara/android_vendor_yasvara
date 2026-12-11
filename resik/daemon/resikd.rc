@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+on post-fs-data
+    mkdir /data/system/resik 0770 root system
+    mkdir /data/system/resik/recovery_bin 0770 root system
+
+# Lazy native storage intelligence & maintenance daemon (`yasvara.resik`).
+# Started on demand by servicemanager when Laras or CLI connects; exits to 0 KB RAM when idle.
+service resikd /system_ext/bin/resikd
+    interface aidl yasvara.resik
+    class main
+    user root
+    group root system cache media_rw ext_data_rw ext_obb_rw
+    disabled
+    oneshot
