@@ -203,6 +203,70 @@ fn serve_one(conn: RawFd, data_dir: &Path, unprivileged_test: bool) -> (i32, Str
                 Err(e) => (1, e.to_string()),
             }
         }
+        // The one typed KeyMint operation Laras may request: it runs the short-lived
+        // `rkp_ta` helper in the same shell context as EXEC. Arguments are strictly
+        // validated hex, so nothing else can be appended to the command.
+        "RKP_TA" => {
+            let args: Vec<&str> = head.split_whitespace().skip(1).collect();
+            if args.len() != 3 {
+                return (2, "invalid RKP TA arguments".into());
+            }
+            let valid = |value: &str, min: usize, max: usize| {
+                value.len() % 2 == 0
+                    && value.len() / 2 >= min
+                    && value.len() / 2 <= max
+                    && value.bytes().all(|b| b.is_ascii_hexdigit())
+            };
+            if !valid(args[0], 1, 64) || !valid(args[1], 32, 32) || !valid(args[2], 32, 32) {
+                return (2, "invalid RKP TA arguments".into());
+            }
+            let sh = if Path::new("/system/bin/sh").exists() { "/system/bin/sh" } else { "/bin/sh" };
+            let command = format!(
+                "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/odm/lib64:/vendor/lib64/hw:/odm/lib64/hw \
+                 /vendor/bin/rkp_ta --challenge {} --x {} --y {}",
+                args[0], args[1], args[2]
+            );
+            let mut cmd = std::process::Command::new(sh);
+            cmd.arg("-c").arg(command);
+            for (k, v) in compat_ns::compat_env(data_dir, unprivileged_test) {
+                cmd.env(k, v);
+            }
+            // The helper needs the root shell domain for /dev/smcinvoke and the vendor
+            // KeymasterUtils library; spawn it exactly like module scripts do.
+            if !unprivileged_test {
+                use std::os::unix::process::CommandExt;
+                unsafe {
+                    cmd.pre_exec(|| {
+                        let path = std::ffi::CString::new("/proc/self/attr/current").unwrap();
+                        let fd = libc::open(path.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                        if fd >= 0 {
+                            let context = b"u:r:su:s0\0";
+                            let _ = libc::write(
+                                fd,
+                                context.as_ptr() as *const libc::c_void,
+                                context.len(),
+                            );
+                            libc::close(fd);
+                        }
+                        Ok(())
+                    });
+                }
+            }
+            match cmd.output() {
+                Ok(out) => {
+                    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let err = String::from_utf8_lossy(&out.stderr);
+                    if !err.is_empty() {
+                        if !text.is_empty() && !text.ends_with('\n') {
+                            text.push('\n');
+                        }
+                        text.push_str(&err);
+                    }
+                    (out.status.code().unwrap_or(1), text)
+                }
+                Err(e) => (1, e.to_string()),
+            }
+        }
         other => (2, format!("unknown command: {other}")),
     }
 }

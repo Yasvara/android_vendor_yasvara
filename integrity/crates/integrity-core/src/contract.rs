@@ -246,3 +246,11 @@ pub const KEYBOX_ERR_CHAIN_TOO_SHORT: i32 = 5;
 pub const KEYBOX_ERR_INVALID_KEYBOX: i32 = 6;
 pub const KEYBOX_ERR_NO_PRIVATE_KEY: i32 = 7;
 pub const KEYBOX_ERR_TOO_LARGE: i32 = 8;
+
+/// Automatic RKP keybox renewal starts this many days before the leaf certificate expires.
+/// RKP leaf chains are short-lived (weeks), so a stale keybox silently loses hardware
+/// attestation; the margin leaves room for retries across network and TA failures.
+pub const KEYBOX_RENEW_MARGIN_DAYS: i32 = 3;
+/// Minimum spacing between provisioning attempts, successful or not, so a broken TA or
+/// server cannot be hammered by a periodic job.
+pub const KEYBOX_MIN_PROVISION_INTERVAL_HOURS: i32 = 6;

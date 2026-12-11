@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "rkp-ta"
+version = "0.1.0"
+
+[[package]]
 name = "yasvara-integrity-bionic"
 version = "0.1.0"
 dependencies = [

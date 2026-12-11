@@ -21,6 +21,7 @@ pub mod cbor;
 pub mod contract;
 pub mod der;
 pub mod digest;
+pub mod keybox_policy;
 pub mod prop_policy;
 pub mod version;
 

@@ -260,7 +260,12 @@ $(call inherit-product, vendor/yasvara/kait/yasvara_kait.mk)
 $(call inherit-product, vendor/yasvara/pantau/yasvara_pantau.mk)
 $(call inherit-product, vendor/yasvara/padat/yasvara_padat.mk)
 $(call inherit-product, vendor/yasvara/pasang/yasvara_pasang.mk)
+$(call inherit-product, vendor/yasvara/resik/yasvara_resik.mk)
 $(call inherit-product, vendor/yasvara/root/yasvara_root.mk)
+
+# Root-side KeyMint TA exchange used by Laras' RKP keybox renewal.
+PRODUCT_PACKAGES += \
+    rkp_ta
 
 -include vendor/lineage-priv/keys/keys.mk
 -include vendor/yasvara-priv/keys/keys.mk

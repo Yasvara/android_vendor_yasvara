@@ -9,6 +9,7 @@ members = [
     "crates/integrity-core",
     "crates/integrity-bionic",
     "crates/integrity-codegen",
+    "crates/rkp-ta",
 ]
 
 [profile.release]

@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+[package]
+name = "rkp-ta"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "rkp_ta"
+path = "src/main.rs"

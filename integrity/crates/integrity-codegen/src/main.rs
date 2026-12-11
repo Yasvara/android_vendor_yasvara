@@ -109,6 +109,8 @@ fn emit_java() -> String {
         ("KEYBOX_ERR_INVALID_KEYBOX", KEYBOX_ERR_INVALID_KEYBOX),
         ("KEYBOX_ERR_NO_PRIVATE_KEY", KEYBOX_ERR_NO_PRIVATE_KEY),
         ("KEYBOX_ERR_TOO_LARGE", KEYBOX_ERR_TOO_LARGE),
+        ("KEYBOX_RENEW_MARGIN_DAYS", KEYBOX_RENEW_MARGIN_DAYS),
+        ("KEYBOX_MIN_PROVISION_INTERVAL_HOURS", KEYBOX_MIN_PROVISION_INTERVAL_HOURS),
     ];
     for &(name, val) in int_consts {
         let _ = writeln!(s, "    public static final int {name} = {val};");

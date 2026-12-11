@@ -16,6 +16,7 @@ android_robolectric_test {
         "src/**/*.kt",
         ":Laras-theme-srcs",
         ":Laras-depth-srcs",
+        ":Laras-rkp-srcs",
     ],
     static_libs: [
         "androidx.annotation_annotation",

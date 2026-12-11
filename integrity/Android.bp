@@ -188,3 +188,15 @@ genrule {
     out: ["yasvara_integrity_bionic.h"],
     cmd: "$(location yasvara_integrity_codegen) --c-header > $(out)",
 }
+
+// =========================================================================
+// 6. Root-side KeyMint TA exchange for RKP CSR v2 (no network, no keys)
+// =========================================================================
+
+rust_binary {
+    name: "rkp_ta",
+    crate_name: "rkp_ta",
+    srcs: ["crates/rkp-ta/src/main.rs"],
+    edition: "2021",
+    vendor: true,
+}
