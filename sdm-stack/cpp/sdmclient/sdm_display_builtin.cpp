@@ -1606,10 +1606,6 @@ DisplayError SDMDisplayBuiltIn::CommitOrPrepare(
     bool needs_hint = NeedsLargeCompPerfHint();
     HandleLargeCompositionHint(!needs_hint);
   }
-  if (current_power_mode_ == SDMPowerMode::POWER_MODE_ON && need_rgb_notifier_ &&
-      rgb_notifier_ != nullptr) {
-    rgb_notifier_->SendFrameUpdateSingnal(is_primary_);
-  }
 
   prepare_phase_ = false;
 

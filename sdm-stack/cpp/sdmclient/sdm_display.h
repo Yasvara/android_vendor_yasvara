@@ -713,8 +713,6 @@ public:
   bool prepare_phase_ = false;
   uint64_t scheduled_dynamic_dsi_clk_ = 0;
   MiSDMDisplay *mi_sdm_display_ = nullptr;
-  android::sp<clientRGBNotifier> rgb_notifier_;
-  bool need_rgb_notifier_ = false;
   int adaptive_hdr2_120nit_threshold_ = 0;
   bool prev_hdr_updating_ = false;
   int hdr_start_bl_ = -1;

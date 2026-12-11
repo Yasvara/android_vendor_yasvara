@@ -591,12 +591,6 @@ DisplayError SDMDisplay::Init() {
   mi_sdm_display_ = new MiSDMDisplay(this, type_, id_);
   SDMDebugHandler::Get()->GetProperty("vendor.display.adaptive_hdr2_120nit_threshold",
                                       &adaptive_hdr2_120nit_threshold_);
-  int notify_sensor = 0;
-  SDMDebugHandler::Get()->GetProperty("vendor.display.enable_cwb_notify_sensor", &notify_sensor);
-  need_rgb_notifier_ = (notify_sensor == 1);
-  if (rgb_notifier_ == nullptr && type_ == kBuiltIn) {
-    rgb_notifier_ = new clientRGBNotifier();
-  }
 
   error = display_intf_->GetNumVariableInfoConfigs(&num_configs_);
   if (error != kErrorNone) {

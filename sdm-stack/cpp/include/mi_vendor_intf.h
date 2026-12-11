@@ -109,12 +109,3 @@ static_assert(sizeof(FrameMasterCallbackHandler) == 0x60,
 
 }  // namespace android
 
-class clientRGBNotifier : public android::RefBase {
- public:
-  clientRGBNotifier();
-  ~clientRGBNotifier() override;
-  void SendFrameUpdateSingnal(bool active);
-};
-
-// Binary verified: operator_new(0x10) in libsdmclient.so SDMDisplay::Init.
-static_assert(sizeof(clientRGBNotifier) == 0x10, "clientRGBNotifier sizeof mismatch");
