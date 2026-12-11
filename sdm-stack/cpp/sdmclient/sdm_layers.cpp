@@ -695,15 +695,19 @@ DisplayError SDMLayer::SetLayerPlaneAlpha(float alpha) {
 }
 
 DisplayError SDMLayer::SetLayerSourceCrop(SDMRect crop) {
-  LayerRect src_rect = {};
-  SetRect(crop, &src_rect);
+  return SetLayerSourceCropFloat(FLOAT(crop.left), FLOAT(crop.top),
+                                 FLOAT(crop.right), FLOAT(crop.bottom));
+}
+
+DisplayError SDMLayer::SetLayerSourceCropFloat(float left, float top,
+                                               float right, float bottom) {
+  LayerRect src_rect = {left, top, right, bottom};
   non_integral_source_crop_ =
-      ((crop.left != roundf(crop.left)) || (crop.top != roundf(crop.top)) ||
-       (crop.right != roundf(crop.right)) ||
-       (crop.bottom != roundf(crop.bottom)));
+      ((left != roundf(left)) || (top != roundf(top)) ||
+       (right != roundf(right)) || (bottom != roundf(bottom)));
   if (non_integral_source_crop_) {
-    DLOGV_IF(kTagClient, "Crop: LTRB %d %d %d %d", crop.left, crop.top,
-             crop.right, crop.bottom);
+    DLOGV_IF(kTagClient, "Crop: LTRB %.4f %.4f %.4f %.4f", left, top, right,
+             bottom);
   }
   if (layer_->src_rect != src_rect) {
     geometry_changes_ |= kSourceCrop;

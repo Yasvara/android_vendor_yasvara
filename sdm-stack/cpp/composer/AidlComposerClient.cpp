@@ -1550,13 +1550,9 @@ void AidlComposerClient::CommandEngine::executeSetLayerSidebandStream(
 
 void AidlComposerClient::CommandEngine::executeSetLayerSourceCrop(int64_t display, int64_t layer,
                                                                   const FRect &sourceCrop) {
-  sdm::SDMRect rect{};
-  rect.left = sourceCrop.left;
-  rect.right = sourceCrop.right;
-  rect.top = sourceCrop.top;
-  rect.bottom = sourceCrop.bottom;
-
-  auto err = mClient.layer_builder_->SetLayerSourceCrop(display, layer, rect);
+  auto err = sdm::SetLayerSourceCropFloat(mClient.layer_builder_.get(), display, layer,
+                                          sourceCrop.left, sourceCrop.top, sourceCrop.right,
+                                          sourceCrop.bottom);
   if (err != sdm::kErrorNone) {
     writeError(__FUNCTION__, Error::BadConfig);
   }

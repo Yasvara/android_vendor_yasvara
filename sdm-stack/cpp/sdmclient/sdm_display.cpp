@@ -961,12 +961,21 @@ void SDMDisplay::BuildLayerStack() {
     if (sdm_layer->IsNonIntegralSourceCrop() && !is_secure && !hdr_layer &&
         !layer->flags.single_buffer && !layer->flags.solid_fill && !is_video &&
         !layer->flags.is_game) {
-      layer->flags.skip = true;
-      DLOGV_IF(kTagClient,
-               "Layer [%" PRIu64
-               "] marked as skip due to non-integral source crop "
-               "for display [%" PRIu64 "]-[%" PRIu32 "]",
-               sdm_layer->GetId(), id_, type_);
+      // Unrotated, unflipped RGB layers are rendered with exact Q11.21 sub-pixel phase
+      // alignment by Yasvara QSEED3 in DEVICE composition, eliminating DEVICE<->CLIENT snaps.
+      const bool can_subpixel_device =
+          IS_RGB_FORMAT(layer->input_buffer.format) &&
+          !sdm_layer->IsRotationPresent() &&
+          !layer->transform.flip_horizontal &&
+          !layer->transform.flip_vertical;
+      if (!can_subpixel_device) {
+        layer->flags.skip = true;
+        DLOGV_IF(kTagClient,
+                 "Layer [%" PRIu64
+                 "] marked as skip due to non-integral source crop "
+                 "for display [%" PRIu64 "]-[%" PRIu32 "]",
+                 sdm_layer->GetId(), id_, type_);
+      }
     }
 
     if (!layer->flags.skip && (requested_composition == SDMCompositionType::COMP_CURSOR)) {

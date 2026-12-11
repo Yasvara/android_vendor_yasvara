@@ -51,6 +51,11 @@ public:
 
 SDMInterfaceFactory *GetSDMInterfaceFactory();
 
+DisplayError SetLayerSourceCropFloat(SDMDisplayLayerBuilderIntf *builder,
+                                     uint64_t display_id, int64_t layer_id,
+                                     float left, float top, float right,
+                                     float bottom);
+
 } // namespace sdm
 
 #endif // __SDM_DISPLAY_INTERFACE_FACTORY_H__

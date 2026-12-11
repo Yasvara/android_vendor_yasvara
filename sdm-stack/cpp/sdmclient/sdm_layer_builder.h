@@ -38,6 +38,8 @@ public:
  DisplayError SetLayerDisplayFrame(uint64_t display_id, int64_t layer_id, SDMRect frame) override;
  DisplayError SetLayerPlaneAlpha(uint64_t display_id, int64_t layer_id, float alpha) override;
  DisplayError SetLayerSourceCrop(uint64_t display_id, int64_t layer_id, SDMRect crop) override;
+ DisplayError SetLayerSourceCropFloat(uint64_t display_id, int64_t layer_id, float left,
+                                      float top, float right, float bottom);
  DisplayError SetLayerTransform(uint64_t display_id, int64_t layer_id,
                                 SDMTransform transform) override;
  DisplayError SetLayerZOrder(uint64_t display_id, int64_t layer_id, uint32_t z) override;

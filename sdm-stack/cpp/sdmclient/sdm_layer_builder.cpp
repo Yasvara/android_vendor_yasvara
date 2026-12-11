@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: BSD-3-Clause-Clear
  */
 #include "sdm_layer_builder.h"
+#include "sdm_interface_factory.h"
 #include <utils/debug.h>
 
 #define __CLASS__ "SDMLayerBuilder"
@@ -250,6 +251,25 @@ DisplayError SDMLayerBuilder::SetLayerPlaneAlpha(uint64_t display,
 DisplayError SDMLayerBuilder::SetLayerSourceCrop(uint64_t display,
                                                  int64_t layer, SDMRect crop) {
   return CallLayerFunction(display, layer, &SDMLayer::SetLayerSourceCrop, crop);
+}
+
+DisplayError SDMLayerBuilder::SetLayerSourceCropFloat(uint64_t display,
+                                                      int64_t layer, float left,
+                                                      float top, float right,
+                                                      float bottom) {
+  return CallLayerFunction(display, layer, &SDMLayer::SetLayerSourceCropFloat,
+                           left, top, right, bottom);
+}
+
+DisplayError SetLayerSourceCropFloat(SDMDisplayLayerBuilderIntf *builder,
+                                     uint64_t display_id, int64_t layer_id,
+                                     float left, float top, float right,
+                                     float bottom) {
+  if (!builder) {
+    return kErrorParameters;
+  }
+  return static_cast<SDMLayerBuilder *>(builder)->SetLayerSourceCropFloat(
+      display_id, layer_id, left, top, right, bottom);
 }
 
 DisplayError SDMLayerBuilder::SetLayerTransform(uint64_t display, int64_t layer,

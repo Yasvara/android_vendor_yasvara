@@ -129,6 +129,8 @@ public:
   DisplayError SetCursorPosition(int32_t x, int32_t y);
   DisplayError SetLayerPlaneAlpha(float alpha);
   DisplayError SetLayerSourceCrop(SDMRect crop);
+  DisplayError SetLayerSourceCropFloat(float left, float top, float right,
+                                       float bottom);
   DisplayError SetLayerSurfaceDamage(SDMRegion damage);
   DisplayError SetLayerTransform(SDMTransform transform);
   DisplayError SetLayerVisibleRegion(SDMRegion visible);
