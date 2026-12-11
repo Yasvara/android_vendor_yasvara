@@ -225,3 +225,12 @@ allow yasvara_rootd sysfs_yasvara_hide:dir search;
 allow yasvara_rootd sysfs_yasvara_hide:file rw_file_perms;
 allow system_server sysfs_yasvara_hide:dir search;
 allow system_server sysfs_yasvara_hide:file rw_file_perms;
+
+# One-shot RKP v2 TA helper: kernel auto-transitions /vendor/bin/rkp_ta into `yasvara_rkp_ta`
+# (eliminates `u:r:su:s0` and works on enforcing `user` builds).
+typeattribute yasvara_rootd system_executes_vendor_violators;
+domain_auto_trans(yasvara_rootd, yasvara_rkp_ta_exec, yasvara_rkp_ta)
+allow yasvara_rootd yasvara_rkp_ta:process { sigchld signal sigkill };
+allow yasvara_rkp_ta yasvara_rootd:fd use;
+allow yasvara_rkp_ta yasvara_rootd:fifo_file { write getattr };
+allow yasvara_rkp_ta yasvara_rootd:process sigchld;

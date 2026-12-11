@@ -1,0 +1,6 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Public declaration so both system_ext (`yasvara_rootd`) and vendor policy can reference it.
+type yasvara_rkp_ta, domain;
+type yasvara_rkp_ta_exec, exec_type, vendor_file_type, file_type;

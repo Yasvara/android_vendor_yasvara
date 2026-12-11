@@ -2,35 +2,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! `rkp_ta` - thin Qualcomm KeyMint TA exchange for RKP CSR v2.
-//!
-//! This is a deliberately small port of the V2 path documented in Duck-ToolBox's
-//! `duck-rkp-device` (MIT, (c) the Duck-ToolBox authors): build `{4: challenge,
-//! 57: bstr([COSE_Key])}`, prefix the little-endian command id `0x3122`, hand it to
-//! `keymasterutils::KeymasterUtils::send_cmd` in the TEE, and unwrap the signed
-//! `AuthenticatedRequest` from the reply. No network, no key material, no files: the
-//! caller owns the private key and talks to Google RKP itself.
-//!
-//! It must run as root in a context that can reach `/dev/smcinvoke`; callers set
-//! `LD_LIBRARY_PATH` so the vendor KeymasterUtils library and its dependencies resolve
-//! in the default linker namespace.
 
 use std::process::ExitCode;
 
 mod cbor;
+mod protocol;
+mod ta;
 
-/// RKP CSR v2 command id, little-endian on the wire.
-const CSR_COMMAND: u32 = 0x3122;
-/// The TA writes its response into one fixed shared buffer.
-const BUFFER_SIZE: usize = 0xa000;
-/// A request that cannot fit that buffer is refused before anything reaches vendor code.
-const MAX_REQUEST_SIZE: usize = 0x9000;
 const DEFAULT_LIBRARY: &str = "/vendor/lib64/libkeymasterdeviceutils.so";
-#[cfg(target_os = "android")]
-const CONSTRUCTOR: &[u8] = b"_ZN14keymasterutils14KeymasterUtilsC1E26keymaster_security_level_t\0";
-#[cfg(target_os = "android")]
-const DESTRUCTOR: &[u8] = b"_ZN14keymasterutils14KeymasterUtilsD1Ev\0";
-#[cfg(target_os = "android")]
-const SEND_COMMAND: &[u8] = b"_ZN14keymasterutils14KeymasterUtils8send_cmdEPvjS1_j\0";
+const ALLOWED_LIB_PREFIX: &str = "/vendor/lib64/";
+const USAGE: &str = "usage: rkp_ta --challenge HEX --x HEX --y HEX [--library /vendor/lib64/...]";
 
 fn main() -> ExitCode {
     match run() {
@@ -53,7 +34,7 @@ struct Options {
 }
 
 #[derive(Debug)]
-enum Failure {
+pub enum Failure {
     Usage(String),
     Transport(String),
     Rejected(i32),
@@ -99,9 +80,9 @@ impl Failure {
 
 fn run() -> Result<String, Failure> {
     let options = parse_args(std::env::args().skip(1))?;
-    let request = build_request(&options.challenge, &options.x, &options.y)?;
-    let payload = exchange(&options.library, &request)?;
-    let unwrapped = unwrap_payload(&payload)?;
+    let mut request = protocol::build_request(&options.challenge, &options.x, &options.y)?;
+    let payload = ta::exchange(&options.library, &mut request)?;
+    let unwrapped = protocol::unwrap_payload(&payload)?;
     Ok(format!(
         "{{\"ok\":true,\"payload_hex\":\"{}\"}}",
         hex_encode(&unwrapped)
@@ -123,7 +104,15 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
             "--challenge" => challenge = Some(hex_decode(&value("--challenge")?)?),
             "--x" => x = Some(hex_decode(&value("--x")?)?),
             "--y" => y = Some(hex_decode(&value("--y")?)?),
-            "--library" => library = value("--library")?,
+            "--library" => {
+                let candidate = value("--library")?;
+                if !candidate.starts_with(ALLOWED_LIB_PREFIX) || candidate.contains("..") {
+                    return Err(Failure::Usage(
+                        "--library must reside under /vendor/lib64/".into(),
+                    ));
+                }
+                library = candidate;
+            }
             "--help" | "-h" => return Err(Failure::Usage(USAGE.to_string())),
             other => return Err(Failure::Usage(format!("unknown argument: {other}"))),
         }
@@ -143,106 +132,6 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
         y,
         library,
     })
-}
-
-const USAGE: &str = "usage: rkp_ta --challenge HEX --x HEX --y HEX [--library PATH]";
-
-/// `{4: challenge, 57: bstr([COSE_Key])}` prefixed with the little-endian command id.
-fn build_request(challenge: &[u8], x: &[u8], y: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut cose_key = Vec::new();
-    cbor::map_header(5, &mut cose_key);
-    cbor::key(1, &mut cose_key);
-    cbor::unsigned(2, &mut cose_key); // kty: EC2
-    cbor::key(3, &mut cose_key);
-    cbor::key(-7, &mut cose_key); // alg: ES256
-    cbor::key(-1, &mut cose_key);
-    cbor::unsigned(1, &mut cose_key); // crv: P-256
-    cbor::key(-2, &mut cose_key);
-    cbor::bytes(x, &mut cose_key);
-    cbor::key(-3, &mut cose_key);
-    cbor::bytes(y, &mut cose_key);
-
-    let mut keys = Vec::new();
-    cbor::array_header(1, &mut keys);
-    keys.extend_from_slice(&cose_key);
-
-    let mut payload = Vec::new();
-    cbor::map_header(2, &mut payload);
-    cbor::key(4, &mut payload);
-    cbor::bytes(challenge, &mut payload);
-    cbor::key(57, &mut payload);
-    cbor::bytes(&keys, &mut payload);
-
-    if payload.len() > MAX_REQUEST_SIZE {
-        return Err(Failure::Usage("CSR request is too large".into()));
-    }
-    let mut request = CSR_COMMAND.to_le_bytes().to_vec();
-    request.extend_from_slice(&payload);
-    Ok(request)
-}
-
-#[cfg(target_os = "android")]
-fn exchange(library: &str, request: &[u8]) -> Result<Vec<u8>, Failure> {
-    native::exchange(library, request)
-}
-
-#[cfg(not(target_os = "android"))]
-fn exchange(_library: &str, _request: &[u8]) -> Result<Vec<u8>, Failure> {
-    Err(Failure::Transport("Android arm64 required".into()))
-}
-
-/// The TA reply is `[i32 status][u32 length][payload]`, little-endian.
-fn response_payload(response: &[u8]) -> Result<Vec<u8>, Failure> {
-    if response.len() < 8 {
-        return Err(Failure::InvalidResponse("truncated header".into()));
-    }
-    let status = i32::from_le_bytes(response[..4].try_into().unwrap());
-    if status != 0 {
-        return Err(Failure::Rejected(status));
-    }
-    let length = u32::from_le_bytes(response[4..8].try_into().unwrap()) as usize;
-    if length == 0 || length > BUFFER_SIZE - 8 || length > response.len() - 8 {
-        return Err(Failure::InvalidResponse("invalid payload length".into()));
-    }
-    Ok(response[8..8 + length].to_vec())
-}
-
-/// Accepts a bare `AuthenticatedRequest` array or firmware wrapping it in field 61.
-fn unwrap_payload(payload: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut reader = cbor::Reader::new(payload);
-    match reader.peek_major() {
-        Some(4) => Ok(payload.to_vec()),
-        Some(5) => {
-            let entries = reader
-                .map_header()
-                .map_err(|e| Failure::InvalidResponse(e.to_string()))?;
-            for _ in 0..entries {
-                let key = reader
-                    .int_key()
-                    .map_err(|e| Failure::InvalidResponse(e.to_string()))?;
-                if key == 61 {
-                    let bytes = reader
-                        .byte_string()
-                        .map_err(|e| Failure::InvalidResponse(e.to_string()))?;
-                    if bytes.is_empty() {
-                        return Err(Failure::InvalidResponse(
-                            "empty AuthenticatedRequest".into(),
-                        ));
-                    }
-                    return Ok(bytes.to_vec());
-                }
-                reader
-                    .skip(0)
-                    .map_err(|e| Failure::InvalidResponse(e.to_string()))?;
-            }
-            Err(Failure::InvalidResponse(
-                "KeyMint response missing field 61".into(),
-            ))
-        }
-        _ => Err(Failure::InvalidResponse(
-            "unexpected KeyMint response".into(),
-        )),
-    }
 }
 
 fn json_escape(input: &str) -> String {
@@ -268,11 +157,8 @@ fn hex_decode(input: &str) -> Result<Vec<u8>, Failure> {
         return Err(Failure::Usage("hex value has an odd length".into()));
     }
     let mut out = Vec::with_capacity(input.len() / 2);
-    let bytes = input.as_bytes();
-    for pair in bytes.chunks(2) {
-        let hi = hex_nibble(pair[0])?;
-        let lo = hex_nibble(pair[1])?;
-        out.push(hi << 4 | lo);
+    for pair in input.as_bytes().chunks(2) {
+        out.push(hex_nibble(pair[0])? << 4 | hex_nibble(pair[1])?);
     }
     Ok(out)
 }
@@ -296,118 +182,10 @@ fn hex_encode(input: &[u8]) -> String {
     out
 }
 
-/// Vendor ABI adapter. The object layout and symbols were observed in the arm64 client and
-/// vary with firmware; only this file touches them, and failures stay contained in this
-/// short-lived process.
-#[cfg(target_os = "android")]
-mod native {
-    use std::{
-        ffi::{c_char, c_int, c_void, CString},
-        mem::MaybeUninit,
-    };
-
-    use crate::{response_payload, Failure, BUFFER_SIZE, CONSTRUCTOR, DESTRUCTOR, SEND_COMMAND};
-
-    const RTLD_NOW: c_int = 2;
-    const RTLD_LOCAL: c_int = 0;
-
-    extern "C" {
-        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> c_int;
-    }
-
-    type Constructor = unsafe extern "C" fn(*mut c_void, i32);
-    type Destructor = unsafe extern "C" fn(*mut c_void);
-    type SendCommand = unsafe extern "C" fn(*mut c_void, *mut c_void, u32, *mut c_void, u32) -> i32;
-
-    // The reference client allocates 0x40 bytes for this vendor class. Never inspect it.
-    #[repr(C, align(16))]
-    struct VendorObject([MaybeUninit<u8>; 0x40]);
-
-    struct Library(*mut c_void);
-
-    impl Drop for Library {
-        fn drop(&mut self) {
-            unsafe { dlclose(self.0) };
-        }
-    }
-
-    struct Session {
-        object: Box<VendorObject>,
-        destructor: Destructor,
-        send: SendCommand,
-        _library: Library,
-    }
-
-    impl Drop for Session {
-        fn drop(&mut self) {
-            unsafe { (self.destructor)(self.object.as_mut() as *mut VendorObject as *mut c_void) };
-        }
-    }
-
-    fn symbol(handle: *mut c_void, name: &[u8]) -> Result<*mut c_void, Failure> {
-        let pointer = unsafe { dlsym(handle, name.as_ptr().cast()) };
-        if pointer.is_null() {
-            return Err(Failure::Transport(format!(
-                "missing vendor symbol {}",
-                String::from_utf8_lossy(&name[..name.len().saturating_sub(1)])
-            )));
-        }
-        Ok(pointer)
-    }
-
-    pub(super) fn exchange(library_path: &str, request: &[u8]) -> Result<Vec<u8>, Failure> {
-        let path = CString::new(library_path)
-            .map_err(|_| Failure::Transport("library path contains NUL".into()))?;
-        // SAFETY: the path is a live NUL-terminated string and the handle is owned by `Library`.
-        let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
-        if handle.is_null() {
-            return Err(Failure::Transport(format!(
-                "cannot load {library_path}; check LD_LIBRARY_PATH and the vendor ABI"
-            )));
-        }
-        let library = Library(handle);
-        let constructor: Constructor = unsafe { std::mem::transmute(symbol(handle, CONSTRUCTOR)?) };
-        let destructor: Destructor = unsafe { std::mem::transmute(symbol(handle, DESTRUCTOR)?) };
-        let send: SendCommand = unsafe { std::mem::transmute(symbol(handle, SEND_COMMAND)?) };
-
-        let mut object = Box::new(VendorObject([MaybeUninit::new(0); 0x40]));
-        // SAFETY: aligned writable storage stays at a stable address until Drop; security
-        // level 1 is TRUSTED_ENVIRONMENT in the observed vendor interface.
-        unsafe { constructor(object.as_mut() as *mut VendorObject as *mut c_void, 1) };
-        let mut session = Session {
-            object,
-            destructor,
-            send,
-            _library: library,
-        };
-
-        let mut request = request.to_vec();
-        let mut response = vec![0u8; BUFFER_SIZE];
-        // A nonzero sentinel keeps untouched response storage from looking valid.
-        response[..4].copy_from_slice(&i32::MIN.to_le_bytes());
-        // SAFETY: the live class instance and disjoint writable buffers remain valid for the
-        // synchronous call; both sizes fit u32 and match their allocations.
-        let status = unsafe {
-            (session.send)(
-                session.object.as_mut() as *mut VendorObject as *mut c_void,
-                request.as_mut_ptr().cast(),
-                request.len() as u32,
-                response.as_mut_ptr().cast(),
-                response.len() as u32,
-            )
-        };
-        if status != 0 {
-            return Err(Failure::Transport(format!("send_cmd returned {status}")));
-        }
-        response_payload(&response)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{build_request, response_payload, unwrap_payload, CSR_COMMAND};
 
     #[test]
     fn request_is_a_two_field_map_with_the_command_header() {
@@ -456,11 +234,9 @@ mod tests {
         let bare = [0x84, 0x01, 0xa0, 0x40, 0x40];
         assert_eq!(unwrap_payload(&bare).unwrap(), bare);
 
-        // {61: h'0102'}
         let wrapped = [0xa1, 0x18, 0x3d, 0x42, 0x01, 0x02];
         assert_eq!(unwrap_payload(&wrapped).unwrap(), [0x01, 0x02]);
 
-        // {61: h''} is rejected.
         let empty = [0xa1, 0x18, 0x3d, 0x40];
         assert!(matches!(
             unwrap_payload(&empty),

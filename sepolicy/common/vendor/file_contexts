@@ -44,3 +44,6 @@
 
 # Yasvara Offline Charger Theme selector
 /metadata/yasvara_charger(/.*)?                                                  u:object_r:vendor_yasvara_charger_file:s0
+
+# Yasvara RKP v2 TA helper
+/(vendor|system/vendor)/bin/rkp_ta                                   u:object_r:yasvara_rkp_ta_exec:s0

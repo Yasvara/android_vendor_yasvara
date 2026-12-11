@@ -1,0 +1,20 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Least-privilege one-shot domain for `/vendor/bin/rkp_ta`.
+# Talks only to Qualcomm TEE (`/dev/smcinvoke`, `/dev/tee*`) via
+# `/vendor/lib64/libkeymasterdeviceutils.so`. No network, no /data writes, no arbitrary exec.
+
+# TEE / SMCInvoke transport
+allow yasvara_rkp_ta tee_device:chr_file rw_file_perms;
+allow yasvara_rkp_ta vendor_smcinvoke_device:chr_file rw_file_perms;
+allow yasvara_rkp_ta ion_device:chr_file r_file_perms;
+allow yasvara_rkp_ta dmabuf_system_heap_device:chr_file r_file_perms;
+
+# Vendor shared libraries (`libkeymasterdeviceutils.so` and transitive vendor deps)
+allow yasvara_rkp_ta vendor_file:file rx_file_perms;
+allow yasvara_rkp_ta vendor_file:dir r_dir_perms;
+
+# QTI KeyMint / MinkIPC properties read by libkeymasterdeviceutils
+get_prop(yasvara_rkp_ta, vendor_keymint_retry_timer_prop)
+get_prop(yasvara_rkp_ta, vendor_tee_listener_prop)

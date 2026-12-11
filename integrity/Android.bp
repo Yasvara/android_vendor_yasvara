@@ -199,4 +199,19 @@ rust_binary {
     srcs: ["crates/rkp-ta/src/main.rs"],
     edition: "2021",
     vendor: true,
+    lto: {
+        thin: true,
+    },
+    flags: [
+        "-C", "opt-level=z",
+        "-C", "codegen-units=1",
+    ],
+}
+
+rust_test_host {
+    name: "rkp_ta_test",
+    crate_name: "rkp_ta",
+    srcs: ["crates/rkp-ta/src/main.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
 }
