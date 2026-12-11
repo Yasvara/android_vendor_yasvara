@@ -31,6 +31,7 @@
 #define __DRM_ATOMIC_REQ_H__
 
 #include "drm_interface.h"
+#include "yasvara_drm_rs.h"
 #include <drm_utils.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
@@ -48,12 +49,16 @@ class DRMAtomicReq : public DRMAtomicReqInterface {
   virtual int Commit(bool synchronous, bool retain_planes);
   virtual int Validate();
   int Init(const DRMDisplayToken &tok);
+  void StageProperty(uint32_t obj_id, uint32_t prop_id, uint64_t value, bool dedup_committed);
 
  private:
   static constexpr size_t kPropStatsOpCount =
       static_cast<size_t>(DRMOps::CONNECTOR_SET_EMV_INFO) + 1;
   void RecordPropStats(DRMOps opcode, int delta);
   void FlushPropStats(int commit_props);
+  void FlushStagedBatch();
+
+  YasAtomicBatch atomic_batch_ = {};
 
   drmModeAtomicReq *drm_atomic_req_ = {};
   DRMManager *drm_mgr_ = {};

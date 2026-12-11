@@ -103,6 +103,7 @@ int DRMAtomicReq::Init(const DRMDisplayToken &tok) {
     return -ENOMEM;
   }
 
+  yas_atomic_batch_init(&atomic_batch_);
   prop_stats_enabled_ = property_get_bool("vendor.display.yasvara_prop_stats", false);
   return 0;
 }
@@ -498,6 +499,7 @@ int DRMAtomicReq::Perform(DRMOps opcode, uint32_t obj_id, ...) {
       drm_mgr_->GetDppsMgrIntf()->CommitDppsFeatures(drm_atomic_req_, token_, validate_only);
     } break;
     case DRMOps::PLANES_RESET_CACHE: {
+      yas_atomic_batch_reset(&atomic_batch_);
       drm_mgr_->GetPlaneMgr()->ResetCache(drm_atomic_req_, obj_id);
     } break;
     case DRMOps::PLANES_RESET_LUT: {
@@ -522,6 +524,30 @@ int DRMAtomicReq::Perform(DRMOps opcode, uint32_t obj_id, ...) {
   return 0;
 }
 
+void DRMAtomicReq::StageProperty(uint32_t obj_id, uint32_t prop_id, uint64_t value,
+                                 bool dedup_committed) {
+  if (__builtin_expect(
+          yas_atomic_batch_stage(&atomic_batch_, obj_id, prop_id, value,
+                                 dedup_committed ? 1u : 0u) == 2u,
+          0)) {
+    drmModeAtomicAddProperty(drm_atomic_req_, obj_id, prop_id, value);
+  }
+}
+
+void DRMAtomicReq::FlushStagedBatch() {
+  if (__builtin_expect((atomic_batch_.dirty_mask[0] | atomic_batch_.dirty_mask[1] |
+                        atomic_batch_.dirty_mask[2] | atomic_batch_.dirty_mask[3]) == 0,
+                       1)) {
+    return;
+  }
+  YasAtomicEntry entries[YAS_ATOMIC_BATCH_CAP];
+  const uint32_t n = yas_atomic_batch_flush(&atomic_batch_, entries, YAS_ATOMIC_BATCH_CAP);
+  for (uint32_t i = 0; i < n; i++) {
+    drmModeAtomicAddProperty(drm_atomic_req_, entries[i].obj_id, entries[i].prop_id,
+                             entries[i].value);
+  }
+}
+
 int DRMAtomicReq::Validate() {
   const int unset_before =
       __builtin_expect(prop_stats_enabled_, 0) ? drmModeAtomicGetCursor(drm_atomic_req_) : 0;
@@ -538,6 +564,7 @@ int DRMAtomicReq::Validate() {
       prop_stats_validate_props_ += static_cast<uint32_t>(cursor_now);
     }
   }
+  FlushStagedBatch();
   int ret = drmModeAtomicCommit(fd_, drm_atomic_req_,
                                 DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY, nullptr);
   if (ret) {
@@ -546,6 +573,7 @@ int DRMAtomicReq::Validate() {
 
   drm_mgr_->GetPlaneMgr()->PostValidate(token_.crtc_id, !ret);
   drm_mgr_->GetCrtcMgr()->PostValidate(token_.crtc_id, !ret);
+  yas_atomic_batch_rollback(&atomic_batch_);
   drmModeAtomicSetCursor(drm_atomic_req_, 0);
 
   return ret;
@@ -579,6 +607,7 @@ int DRMAtomicReq::Commit(bool synchronous, bool retain_planes) {
     flags |= DRM_MODE_ATOMIC_NONBLOCK;
   }
 
+  FlushStagedBatch();
   int ret = drmModeAtomicCommit(fd_, drm_atomic_req_, flags, nullptr);
   if (ret) {
     DRM_LOGE("drmModeAtomicCommit failed with error %d (%s). crtc=%u", errno, strerror(errno), token_.crtc_id);
@@ -586,6 +615,11 @@ int DRMAtomicReq::Commit(bool synchronous, bool retain_planes) {
 
   drm_mgr_->GetPlaneMgr()->PostCommit(token_.crtc_id, !ret);
   drm_mgr_->GetCrtcMgr()->PostCommit(token_.crtc_id, !ret);
+  if (!ret) {
+    yas_atomic_batch_commit(&atomic_batch_);
+  } else {
+    yas_atomic_batch_rollback(&atomic_batch_);
+  }
   drmModeAtomicSetCursor(drm_atomic_req_, 0);
 
   return ret;

@@ -46,6 +46,34 @@ bool yas_parse_i32(const uint8_t *s, size_t len, int32_t *out);
 bool yas_parse_u64(const uint8_t *s, size_t len, uint64_t *out);
 bool yas_parse_f32(const uint8_t *s, size_t len, float *out);
 
+
+#define YAS_ATOMIC_BATCH_CAP 256
+
+struct YasAtomicEntry {
+  uint32_t obj_id;
+  uint32_t prop_id;
+  uint64_t value;
+};
+
+struct YasAtomicBatch {
+  uint32_t obj_ids[YAS_ATOMIC_BATCH_CAP];
+  uint32_t prop_ids[YAS_ATOMIC_BATCH_CAP];
+  uint64_t staging_vals[YAS_ATOMIC_BATCH_CAP];
+  uint64_t committed_vals[YAS_ATOMIC_BATCH_CAP];
+  uint64_t occupied_mask[4];
+  uint64_t committed_mask[4];
+  uint64_t dirty_mask[4];
+};
+
+void yas_atomic_batch_init(struct YasAtomicBatch *batch);
+uint8_t yas_atomic_batch_stage(struct YasAtomicBatch *batch, uint32_t obj_id, uint32_t prop_id,
+                               uint64_t value, uint8_t dedup_committed);
+uint32_t yas_atomic_batch_flush(const struct YasAtomicBatch *batch, struct YasAtomicEntry *out,
+                                uint32_t cap);
+void yas_atomic_batch_commit(struct YasAtomicBatch *batch);
+void yas_atomic_batch_rollback(struct YasAtomicBatch *batch);
+void yas_atomic_batch_reset(struct YasAtomicBatch *batch);
+
 #ifdef __cplusplus
 }
 #endif

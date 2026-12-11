@@ -9,6 +9,7 @@
 
 #![cfg_attr(feature = "standalone", no_std)]
 
+pub mod atomic_batch;
 pub mod format_parser;
 pub mod prop_cache;
 pub mod prop_name;
