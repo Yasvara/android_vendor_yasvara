@@ -2839,12 +2839,15 @@ DisplayError SDMDisplay::GetAllDisplayAttributes(
 }
 
 DisplayError SDMDisplay::GetDisplayAttributes(int32_t config, DisplayConfigVariableInfo *info) {
-  if (variable_config_map_.find(config) == variable_config_map_.end()) {
+  DisplayConfigVariableInfo variable_config = {};
+  auto it = variable_config_map_.find(config);
+  if (it != variable_config_map_.end()) {
+    variable_config = it->second;
+  } else if (config < 0 ||
+             GetDisplayAttributesForConfig(config, &variable_config) != kErrorNone) {
     DLOGE("Get variable config failed");
     return kErrorNotSupported;
   }
-
-  DisplayConfigVariableInfo variable_config = variable_config_map_.at(config);
 
   variable_config.x_pixels -= UINT32(window_rect_.right + window_rect_.left);
   variable_config.y_pixels -= UINT32(window_rect_.bottom + window_rect_.top);
