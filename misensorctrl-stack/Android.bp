@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 `libmiSensorCtrl.so` for SM8735 (Onyx).
+// Replaces `/odm/lib64/libmiSensorCtrl.so` (52 KB proprietary blob).
+// Built on a `#![no_std]` zero-alloc Rust refcount & sensor-type state machine
+// + thin C++ AIDL SensorManager shim.
+// Eliminates unused `libbinder.so` & `libbase.so` links and per-call string allocs.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_misensorctrl_rs",
+    device_specific: true,
+    edition: "2021",
+    crate_name: "yasvara_misensorctrl",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_misensorctrl_test",
+    crate_name: "yasvara_misensorctrl",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libmiSensorCtrl",
+    device_specific: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/miSensorCtrl.cpp",
+    ],
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    static_libs: [
+        "libyasvara_misensorctrl_rs",
+    ],
+    shared_libs: [
+        "android.frameworks.sensorservice-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}

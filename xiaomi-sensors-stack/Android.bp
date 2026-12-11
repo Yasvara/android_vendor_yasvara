@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 Xiaomi Gesture/UDFPS SubHAL V2.1 (`sensors.xiaomi.v2.so`).
+// Collapses stock's 3 threads + 3 pipes + std::ofstream + sscanf + std::map into
+// 1 lazy-started epoll thread, `#![no_std]` Rust sysfs parser, and zero dead links
+// (eliminates unused libfmq.so, libhardware.so, libpower.so).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_xiaomi_sensors_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_xiaomi_sensors",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_xiaomi_sensors_test",
+    crate_name: "yasvara_xiaomi_sensors",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "sensors.xiaomi.v2_yasvara",
+    stem: "sensors.xiaomi.v2",
+    overrides: ["sensors.xiaomi.v2"],
+    vendor: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/yasvara_xiaomi_sensors_subhal.cpp",
+    ],
+    static_libs: [
+        "libyasvara_xiaomi_sensors_rs",
+    ],
+    header_libs: [
+        "android.hardware.sensors@2.X-multihal.header",
+    ],
+    shared_libs: [
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.0-ScopedWakelock",
+        "android.hardware.sensors@2.1",
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}

@@ -1,0 +1,12 @@
+[package]
+name = "yasvara_xiaomi_sensors"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "yasvara_xiaomi_sensors"
+path = "src/lib.rs"
+
+[features]
+default = []
+standalone = []
