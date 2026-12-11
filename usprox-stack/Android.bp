@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 Ultrasound Proximity SubHAL for SM8735 (Onyx).
+// Replaces `/odm/lib64/sensors.ultrasoundproximity.so` (119 KB proprietary blob).
+// Built on a `#![no_std]` zero-alloc Rust packet parser + 1-thread epoll C++ SubHAL.
+// Eliminates unused QSH/FMQ/HIDL-transport links and stock's 3-thread polling loop.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_usprox_rs",
+    device_specific: true,
+    edition: "2021",
+    crate_name: "yasvara_usprox",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_usprox_test",
+    crate_name: "yasvara_usprox",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "sensors.ultrasoundproximity_yasvara",
+    stem: "sensors.ultrasoundproximity",
+    overrides: ["sensors.ultrasoundproximity"],
+    device_specific: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/yasvara_usprox_subhal.cpp",
+    ],
+    static_libs: [
+        "libyasvara_usprox_rs",
+    ],
+    header_libs: [
+        "android.hardware.sensors@2.X-multihal.header",
+    ],
+    shared_libs: [
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.0-ScopedWakelock",
+        "libcutils",
+        "libdl",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
