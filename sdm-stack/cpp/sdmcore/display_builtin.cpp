@@ -1720,6 +1720,7 @@ void DisplayBuiltIn::SetIdleTimeoutMs(uint32_t active_ms, uint32_t inactive_ms) 
   comp_manager_->SetIdleTimeoutMs(display_comp_ctx_, active_ms, inactive_ms);
   validated_ = false;
   handle_idle_timeout_ = false;
+  yas_rr_set_idle_timeout(&rr_state_, active_ms);
 }
 
 DisplayError DisplayBuiltIn::SetDisplayMode(uint32_t mode) {
@@ -1876,26 +1877,45 @@ DisplayError DisplayBuiltIn::SetRefreshRate(uint32_t refresh_rate, bool final_ra
                                             bool idle_screen) {
   ClientLock lock(disp_mutex_);
 
-  if (!active_ || !client_ctx_.hw_panel_info.dynamic_fps || qsync_mode_ != kQSyncModeNone ||
-      disable_dyn_fps_) {
-    return kErrorNotSupported;
+  // Keep Rust refresh-rate FSM bounds synced with current panel attributes (O(1) POD writes)
+  rr_state_.min_fps = client_ctx_.hw_panel_info.min_fps;
+  rr_state_.max_fps = client_ctx_.hw_panel_info.max_fps;
+  rr_state_.current_fps = current_refresh_rate_;
+  rr_state_.idle_timeout_ms = UINT32(idle_time_ms_);
+  rr_state_.enhance_idle_time = enhance_idle_time_ ? 1u : 0u;
+  rr_state_.handle_idle_timeout = handle_idle_timeout_ ? 1u : 0u;
+  rr_state_.idle_armed_since_ms = GetTimeInMs(idle_timer_start_);
+
+  struct timespec now = {};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+  const uint64_t now_ms = GetTimeInMs(now);
+
+  YasRefreshEvalIn rin = {};
+  rin.now_ms = now_ms;
+  rin.req_fps = refresh_rate;
+  rin.active = active_ ? 1u : 0u;
+  rin.dynamic_fps = client_ctx_.hw_panel_info.dynamic_fps ? 1u : 0u;
+  rin.qsync_active = (qsync_mode_ != kQSyncModeNone) ? 1u : 0u;
+  rin.disable_dyn_fps = disable_dyn_fps_ ? 1u : 0u;
+  rin.final_rate = final_rate ? 1u : 0u;
+  rin.idle_screen = idle_screen ? 1u : 0u;
+  rin.enable_qsync_idle = enable_qsync_idle_ ? 1u : 0u;
+
+  YasRefreshEvalOut rout = {};
+  yas_rr_eval_set_fps(&rr_state_, &rin, &rout);
+  if (rout.error != 0) {
+    if (rout.error == static_cast<int32_t>(kErrorParameters)) {
+      DLOGE("Invalid Fps = %d request", refresh_rate);
+    }
+    return static_cast<DisplayError>(rout.error);
   }
 
-  if (refresh_rate < client_ctx_.hw_panel_info.min_fps ||
-      refresh_rate > client_ctx_.hw_panel_info.max_fps) {
-    DLOGE("Invalid Fps = %d request", refresh_rate);
-    return kErrorParameters;
-  }
-
-  if (CanLowerFps(idle_screen) && !final_rate && !enable_qsync_idle_) {
-    refresh_rate = client_ctx_.hw_panel_info.min_fps;
-  }
-
-  if (current_refresh_rate_ != refresh_rate) {
+  refresh_rate = rout.target_fps;
+  if (rout.apply_hw != 0) {
     DisplayError error = dpu_core_mux_->SetRefreshRate(refresh_rate);
     if (error != kErrorNone) {
-      // Attempt to update refresh rate can fail if rf interfenence is detected.
-      // Just drop min fps settting for now.
+      // Attempt to update refresh rate can fail if rf interference is detected.
+      yas_rr_on_hw_fps_result(&rr_state_, refresh_rate, 0u, now_ms);
       handle_idle_timeout_ = false;
       return error;
     }
@@ -1906,13 +1926,11 @@ DisplayError DisplayBuiltIn::SetRefreshRate(uint32_t refresh_rate, bool final_ra
     }
   }
 
-  // Set safe mode upon success.
-  if (enhance_idle_time_ && handle_idle_timeout_ &&
-      (refresh_rate == client_ctx_.hw_panel_info.min_fps)) {
+  if (rout.process_idle_safe_mode != 0) {
     comp_manager_->ProcessIdleTimeout(display_comp_ctx_);
   }
 
-  // On success, set current refresh rate to new refresh rate
+  yas_rr_on_hw_fps_result(&rr_state_, refresh_rate, 1u, now_ms);
   current_refresh_rate_ = refresh_rate;
   deferred_config_.MarkDirty();
 
@@ -1920,20 +1938,14 @@ DisplayError DisplayBuiltIn::SetRefreshRate(uint32_t refresh_rate, bool final_ra
 }
 
 bool DisplayBuiltIn::CanLowerFps(bool idle_screen) {
-  if (!enhance_idle_time_) {
-    return handle_idle_timeout_;
-  }
-
-  if (!handle_idle_timeout_ || !idle_screen) {
-    return false;
-  }
-
-  struct timespec now;
+  rr_state_.enhance_idle_time = enhance_idle_time_ ? 1u : 0u;
+  rr_state_.handle_idle_timeout = handle_idle_timeout_ ? 1u : 0u;
+  rr_state_.idle_timeout_ms = UINT32(idle_time_ms_);
+  rr_state_.idle_armed_since_ms = GetTimeInMs(idle_timer_start_);
+  struct timespec now = {};
   clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
-  uint64_t elapsed_time_ms = GetTimeInMs(now) - GetTimeInMs(idle_timer_start_);
-  bool can_lower = elapsed_time_ms >= UINT32(idle_time_ms_);
+  const bool can_lower = yas_rr_can_lower_fps(&rr_state_, GetTimeInMs(now), idle_screen ? 1u : 0u) != 0;
   DLOGV_IF(kTagDisplay, "lower fps: %d", can_lower);
-
   return can_lower;
 }
 
@@ -1972,26 +1984,31 @@ void DisplayBuiltIn::SetVsyncStatus(bool enable) {
 
 bool DisplayBuiltIn::IdleTimeout() {
   DTRACE_SCOPED();
-  if (pending_cycles_for_poms_setup_ > 0) {
+  struct timespec now = {};
+  clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+  rr_state_.poms_pending_cycles = pending_cycles_for_poms_setup_;
+  rr_state_.enhance_idle_time = enhance_idle_time_ ? 1u : 0u;
+
+  YasIdleTimeoutOut iout = {};
+  yas_rr_on_idle_timeout(&rr_state_, GetTimeInMs(now), (state_ != kStateOff) ? 1u : 0u,
+                         avr_step_enabled_ ? 1u : 0u, pending_commit_ ? 1u : 0u, &iout);
+  if (iout.clear_poms != 0) {
     pending_cycles_for_poms_setup_ = 0;
     avoid_vsync_enable_ = false;
   }
-
-  if ((state_ == kStateOff) || avr_step_enabled_) {
-    return false;
-  }
-
-  if (pending_commit_) {
+  if (iout.accepted == 0) {
     return false;
   }
 
   handle_idle_timeout_ = true;
-  if (!enhance_idle_time_) {
+  if (iout.process_comp_idle != 0) {
     comp_manager_->ProcessIdleTimeout(display_comp_ctx_);
   }
 
   validated_ = false;
-  event_handler_->Refresh();
+  if (iout.request_refresh != 0) {
+    event_handler_->Refresh();
+  }
   return true;
 }
 
@@ -2637,7 +2654,10 @@ void DppsInfo::Init(DppsPropIntf *intf, const std::string &panel_name,
   int error = 0;
   int disable_dpps_features = 0;
 
-  if (!intf || !display_intf || !prop_intf) {
+  if (!prop_intf) {
+    return;
+  }
+  if (!intf || !display_intf) {
     DLOGE("Invalid intf %pK display_intf %pK prop_intf %pK", intf, display_intf, prop_intf);
     return;
   }

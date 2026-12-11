@@ -9,6 +9,7 @@ pub mod draw_policy;
 pub mod fb_cache;
 pub mod layer_scan;
 pub mod layer_table;
+pub mod refresh_rate;
 pub mod snap_meta_cache;
 pub mod stc_guard;
 

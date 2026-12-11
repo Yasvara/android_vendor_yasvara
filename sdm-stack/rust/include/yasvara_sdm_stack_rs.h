@@ -338,6 +338,79 @@ int32_t yas_color_mode_debounce_eval(YasColorModeDebounce *state,
                                      YasColorModeDebounceOut *out);
 uint32_t yas_stc_classify_asset(const uint8_t *ptr, size_t len);
 
+
+// ============================================================================
+// Refresh-Rate & Smart-Idle Timeout State Machine (display_builtin.cpp)
+// ============================================================================
+#define YAS_RR_STATE_ACTIVE 0u
+#define YAS_RR_STATE_IDLE_ARMED 1u
+#define YAS_RR_STATE_IDLE_LOWERED 2u
+#define YAS_RR_STATE_CONFIG_SWITCHING 3u
+#define YAS_DEFAULT_IDLE_TIMEOUT_MS 70u
+
+typedef struct YasRefreshState {
+  uint64_t idle_armed_since_ms;
+  uint64_t last_switch_ms;
+  uint32_t current_fps;
+  uint32_t min_fps;
+  uint32_t max_fps;
+  uint32_t idle_timeout_ms;
+  uint32_t poms_pending_cycles;
+  uint8_t state;
+  uint8_t enhance_idle_time;
+  uint8_t handle_idle_timeout;
+  uint8_t _pad;
+} YasRefreshState;
+
+typedef struct YasRefreshEvalIn {
+  uint64_t now_ms;
+  uint32_t req_fps;
+  uint8_t active;
+  uint8_t dynamic_fps;
+  uint8_t qsync_active;
+  uint8_t disable_dyn_fps;
+  uint8_t final_rate;
+  uint8_t idle_screen;
+  uint8_t enable_qsync_idle;
+  uint8_t _pad;
+} YasRefreshEvalIn;
+
+typedef struct YasRefreshEvalOut {
+  int32_t error;
+  uint32_t target_fps;
+  uint8_t apply_hw;
+  uint8_t process_idle_safe_mode;
+  uint8_t _pad[2];
+} YasRefreshEvalOut;
+
+typedef struct YasIdleTimeoutOut {
+  uint8_t accepted;
+  uint8_t process_comp_idle;
+  uint8_t request_refresh;
+  uint8_t clear_poms;
+} YasIdleTimeoutOut;
+
+typedef struct YasActiveConfigOut {
+  uint8_t set_qsync_continuous;
+  uint8_t set_avr_step;
+  uint8_t needs_power_cycle;
+  uint8_t _pad;
+  uint32_t poms_cycles;
+} YasActiveConfigOut;
+
+void yas_rr_init(YasRefreshState *st, uint32_t min_fps, uint32_t max_fps, uint32_t current_fps,
+                 uint32_t idle_timeout_ms, uint8_t enhance_idle);
+void yas_rr_set_idle_timeout(YasRefreshState *st, uint32_t idle_timeout_ms);
+uint8_t yas_rr_can_lower_fps(const YasRefreshState *st, uint64_t now_ms, uint8_t idle_screen);
+void yas_rr_on_idle_timeout(YasRefreshState *st, uint64_t now_ms, uint8_t display_on,
+                            uint8_t avr_step_enabled, uint8_t pending_commit,
+                            YasIdleTimeoutOut *out);
+void yas_rr_eval_set_fps(YasRefreshState *st, const YasRefreshEvalIn *inp, YasRefreshEvalOut *out);
+void yas_rr_on_hw_fps_result(YasRefreshState *st, uint32_t applied_fps, uint8_t success,
+                             uint64_t now_ms);
+void yas_rr_on_active_config(YasRefreshState *st, uint32_t new_fps, uint8_t vrr_enabled,
+                             uint32_t avr_step, uint8_t dms_non_seamless, YasActiveConfigOut *out);
+
 #ifdef __cplusplus
 }
 #endif

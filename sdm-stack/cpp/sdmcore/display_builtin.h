@@ -411,6 +411,7 @@ class DisplayBuiltIn : public DisplayBase,
   QSyncMode active_qsync_mode_ = kQSyncModeNone;
   std::shared_ptr<IPCIntf> ipc_intf_ = nullptr;
   bool enhance_idle_time_ = false;
+  YasRefreshState rr_state_ = {};
   int idle_time_ms_ = 0;
   struct timespec idle_timer_start_;
   std::shared_ptr<DemuraIntf> demura_ = nullptr;
