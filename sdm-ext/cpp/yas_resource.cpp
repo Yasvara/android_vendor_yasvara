@@ -337,6 +337,7 @@ void YasResourceProxy::SpecFenceClear(DispEntry *disp) {
     slot.fence.reset();
   }
   disp->cached_retire_fence.reset();
+  disp->last_commit_release_fence.reset();
 }
 
 void YasResourceProxy::SpecFenceStart(DispEntry *disp, sdm::LayerStack *stack) {
@@ -388,17 +389,11 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
   std::shared_ptr<sdm::Fence> fallback_fence;
   if (unified && disp->type != sdm::kVirtual) {
     // All planes on the same CRTC share the same K-1 output_fence (signals at K+2 when
-    // CRTC_SET_OUTPUT_FENCE_OFFSET == 1). Use it for newly added / SDE<->GPU-transitioning
-    // layers so their buffers are never released prematurely (-1) mid-scanout.
-    for (const auto &slot : disp->release_fences) {
-      if (slot.active && slot.fence) {
-        fallback_fence = slot.fence;
-        break;
-      }
-    }
-    if (!fallback_fence) {
-      fallback_fence = disp->cached_retire_fence;
-    }
+    // CRTC_SET_OUTPUT_FENCE_OFFSET == 1). Use the latest commit's release fence as the
+    // fallback for newly added / GPU->SDE-transitioning layers so buffers are never
+    // released prematurely (-1 or stale signaled fence) while DPU is still scanning out.
+    fallback_fence = disp->last_commit_release_fence ? disp->last_commit_release_fence
+                                                     : disp->cached_retire_fence;
   }
   for (sdm::Layer *l : stack->layers) {
     if (!l) continue;
@@ -429,6 +424,26 @@ void YasResourceProxy::SpecFenceApplyStartFences(DispEntry *disp, sdm::LayerStac
 void YasResourceProxy::SpecFenceCacheReleaseFences(
     DispEntry *disp, const std::map<uint32_t, sdm::HWLayersInfo> &info) {
   if (!disp) return;
+  const bool unified_non_virt =
+      (disp->draw_method != sdm::kDrawDefault) && (disp->type != sdm::kVirtual);
+  std::shared_ptr<sdm::Fence> latest_fence;
+  for (const auto &kv : info) {
+    if (kv.second.sync_handle) {
+      latest_fence = kv.second.sync_handle;
+      break;
+    }
+    for (const sdm::Layer &hl : kv.second.hw_layers) {
+      if (hl.input_buffer.release_fence) {
+        latest_fence = hl.input_buffer.release_fence;
+        break;
+      }
+    }
+    if (latest_fence) break;
+  }
+  if (latest_fence) {
+    disp->last_commit_release_fence = latest_fence;
+  }
+
   for (auto &slot : disp->release_fences) {
     if (!slot.active) continue;
     bool updated = false;
@@ -442,8 +457,16 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
       }
       if (updated) break;
     }
-    // Parity with SpecFenceMgr::CacheReleaseFences: keep active slot fence intact until
-    // SpecFenceStart prunes removed layer_ids, preventing premature buffer reuse during GPU<->SDE.
+    if (!updated) {
+      // Refresh GPU-composed/off-SDE active slots with the latest CRTC release fence in
+      // unified draw so a stale, already-signaled fence from >=3 commits ago is never
+      // handed back when the layer (e.g. StatusBar) returns to SDE composition.
+      if (unified_non_virt) {
+        slot.fence = disp->last_commit_release_fence;
+      } else {
+        slot.fence.reset();
+      }
+    }
   }
 }
 

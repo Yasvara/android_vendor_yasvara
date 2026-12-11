@@ -130,6 +130,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
     YasQosData default_qos = {};
     FenceSlot release_fences[kMaxFenceSlots] = {};
     std::shared_ptr<sdm::Fence> cached_retire_fence;
+    std::shared_ptr<sdm::Fence> last_commit_release_fence;
   };
 
   const YasHwCoreCaps *FindCore(uint32_t core_id) const;
