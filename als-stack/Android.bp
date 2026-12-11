@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 Under-Display Ambient Light Compensation Stack.
+// Replaces Xiaomi `citsensorservice` boledalgo (11 threads, 20Hz CWB) with
+// a `#![no_std]` zero-alloc Rust core + 1-thread event-driven daemon.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_als_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_als",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_als_test",
+    crate_name: "yasvara_als",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "yasvara-alsd",
+    vendor: true,
+    init_rc: ["init/yasvara-alsd.rc"],
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/yasvara_alsd.cpp",
+    ],
+    static_libs: [
+        "libyasvara_als_rs",
+    ],
+    shared_libs: [
+        "android.frameworks.sensorservice-V1-ndk",
+        "android.hardware.sensors-V3-ndk",
+        "libbinder_ndk",
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Wno-unused-parameter",
+    ],
+}

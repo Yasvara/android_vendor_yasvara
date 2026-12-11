@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+type yasvara_alsd, domain;
+type yasvara_alsd_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(yasvara_alsd)
+
+# AIDL ISensorManager client + BnEventQueueCallback (raw ALS + rear ALS)
+binder_use(yasvara_alsd)
+binder_call(yasvara_alsd, system_server)
+binder_call(system_server, yasvara_alsd)
+allow yasvara_alsd fwk_sensor_service:service_manager find;
+
+# Direct Qualcomm QSH / ADSP QRTR IPC via libqsh.so (set_lux)
+allow yasvara_alsd self:qipcrtr_socket create_socket_perms_no_ioctl;
+allow yasvara_alsd self:socket create_socket_perms_no_ioctl;
+
+# Persistent pread() on /sys/class/backlight/panel0-backlight/brightness
+r_dir_file(yasvara_alsd, sysfs_leds)
+r_dir_file(yasvara_alsd, sysfs_graphics)
+allow yasvara_alsd sysfs:dir r_dir_perms;
+allow yasvara_alsd sysfs:lnk_file read;
+
+# Read-only factory calibration (/mnt/vendor/persist/sensors/lightSensorCali.json)
+allow yasvara_alsd mnt_vendor_file:dir search;
+r_dir_file(yasvara_alsd, vendor_persist_sensors_file)

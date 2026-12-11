@@ -1,0 +1,11 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+service vendor.yasvara-alsd /vendor/bin/yasvara-alsd
+    class late_start
+    user system
+    group system
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh
+    shutdown critical
+
