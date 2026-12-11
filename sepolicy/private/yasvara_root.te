@@ -51,6 +51,18 @@ type yasvara_root_service, system_server_service, service_manager_type;
 # rules are tightened and this line is dropped.
 userdebug_or_eng(`permissive yasvara_rootd;')
 
+# Boot walks every property node and the metadata boot counter. Those accesses
+# stay denied once this domain is enforcing (vendor props are neverallowed for
+# coredomain). dontaudit keeps the userdebug audit log from filling with them.
+dontaudit yasvara_rootd property_type:file { getattr open read map };
+dontaudit yasvara_rootd properties_device:dir { getattr open read search };
+dontaudit yasvara_rootd metadata_file:dir getattr;
+dontaudit yasvara_rootd vold_metadata_file:dir { getattr open read search write add_name remove_name setattr };
+dontaudit yasvara_rootd vold_metadata_file:file { getattr create open read write setattr unlink rename };
+dontaudit yasvara_rootd self:capability fsetid;
+dontaudit yasvara_rootd adb_data_file:dir { getattr search };
+dontaudit yasvara_rootd adb_data_file:lnk_file { getattr read };
+
 # ---- what the daemon does --------------------------------------------------------------------
 allow yasvara_rootd self:unix_stream_socket { accept listen read write getattr getopt setopt shutdown };
 allow yasvara_rootd self:unix_dgram_socket { create write sendto getopt setopt };
