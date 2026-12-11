@@ -92,5 +92,6 @@ cc_library_shared {
         "-Wno-unused-parameter",
         "-fno-operator-names",
         "-DLOG_TAG=\"YasvaraSDM\"",
+        "-DYAS_DISABLE_ORIG_FALLBACK=1",
     ],
 }
