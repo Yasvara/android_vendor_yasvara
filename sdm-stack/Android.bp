@@ -52,6 +52,7 @@ rust_test_host {
 cc_library_shared {
     name: "libsdmdal_yasvara",
     stem: "libsdmdal",
+    overrides: ["libsdmdal"],
     vendor: true,
     compile_multilib: "64",
     sanitize: {
@@ -123,6 +124,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libsdmcore_yasvara",
     stem: "libsdmcore",
+    overrides: ["libsdmcore"],
     vendor: true,
     compile_multilib: "64",
     sanitize: {
@@ -204,6 +206,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libsdmclient_yasvara",
     stem: "libsdmclient",
+    overrides: ["libsdmclient"],
     vendor: true,
     compile_multilib: "64",
     sanitize: {
@@ -267,6 +270,7 @@ cc_library_shared {
 cc_binary {
     name: "composer_yasvara",
     stem: "vendor.qti.hardware.display.composer-service",
+    overrides: ["vendor.qti.hardware.display.composer-service"],
     vendor: true,
     relative_install_path: "hw",
     compile_multilib: "64",
