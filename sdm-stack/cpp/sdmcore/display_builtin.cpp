@@ -308,6 +308,7 @@ DisplayError DisplayBuiltIn::Init() {
   if (error != kErrorNone) {
     DLOGW("Failed to initialize event proxy info");
     event_proxy_info_.Deinit();
+    error = kErrorNone;
   }
 
   if (pf_factory_ && prop_intf_) {
