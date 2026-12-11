@@ -2355,9 +2355,18 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
   }
 
   if (!validate && release_fence_fd && retire_fence_fd) {
+    // In unified/async draw (retire_fence_offset == 1), SpecFence hands commit K-1's
+    // release fence to SurfaceFlinger as commit K's release fence. Advance CRTC
+    // output_fence_offset by +1 (cached property, zero per-frame ioctl overhead) so
+    // commit K-1's release fence signals at (K-1)+3 == K+2 on video-mode panels instead
+    // of K+1 (which releases frame K's buffer while DPU is still scanning it out).
+    uint32_t offset = hw_layers_info->retire_fence_offset;
+    if (!(panel_mode_changed_ & DRM_MODE_FLAG_VID_MODE_PANEL)) {
+      uint32_t out_offset = (offset > 0) ? 1u : 0u;
+      drm_atomic_intf_->Perform(DRMOps::CRTC_SET_OUTPUT_FENCE_OFFSET, token_.crtc_id, out_offset);
+    }
     drm_atomic_intf_->Perform(DRMOps::CRTC_GET_RELEASE_FENCE, token_.crtc_id, release_fence_fd);
     // Set retire fence offset.
-    uint32_t offset = hw_layers_info->retire_fence_offset;
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_RETIRE_FENCE_OFFSET, token_.conn_id, offset);
     drm_atomic_intf_->Perform(DRMOps::CONNECTOR_GET_RETIRE_FENCE, token_.conn_id, retire_fence_fd);
   }

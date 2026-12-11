@@ -384,6 +384,22 @@ void YasResourceProxy::SpecFenceStart(DispEntry *disp, sdm::LayerStack *stack) {
 
 void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStack *stack) {
   if (!disp || !stack) return;
+  const bool unified = (disp->draw_method != sdm::kDrawDefault);
+  std::shared_ptr<sdm::Fence> fallback_fence;
+  if (unified && disp->type != sdm::kVirtual) {
+    // All planes on the same CRTC share the same K-1 output_fence (signals at K+2 when
+    // CRTC_SET_OUTPUT_FENCE_OFFSET == 1). Use it for newly added / SDE<->GPU-transitioning
+    // layers so their buffers are never released prematurely (-1) mid-scanout.
+    for (const auto &slot : disp->release_fences) {
+      if (slot.active && slot.fence) {
+        fallback_fence = slot.fence;
+        break;
+      }
+    }
+    if (!fallback_fence) {
+      fallback_fence = disp->cached_retire_fence;
+    }
+  }
   for (sdm::Layer *l : stack->layers) {
     if (!l) continue;
     std::shared_ptr<sdm::Fence> f;
@@ -392,6 +408,9 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
         f = slot.fence;
         break;
       }
+    }
+    if (!f && fallback_fence) {
+      f = fallback_fence;
     }
     l->input_buffer.release_fence = std::move(f);
   }
@@ -1376,7 +1395,13 @@ sdm::DisplayError YasResourceProxy::PostPrepare(sdm::Handle display_ctx,
 }
 sdm::DisplayError YasResourceProxy::Commit(sdm::Handle display_ctx,
                                            sdm::DispLayerStack *disp_layer_stack) {
-  const DispEntry *disp = FindDisplay(display_ctx);
+  DispEntry *disp = FindDisplay(display_ctx);
+  if (disp && (CanUseM2c(disp) || !orig_res_) && disp->draw_method != sdm::kDrawDefault &&
+      disp_layer_stack && disp_layer_stack->stack &&
+      disp_layer_stack->stack->layers.size() <= kMaxFenceSlots) {
+    SpecFenceStart(disp, disp_layer_stack->stack);
+    SpecFenceApplyStartFences(disp, disp_layer_stack->stack);
+  }
   if (CanUseM2c(disp) && !disp->orig_needs_commit_sync) {
     return sdm::kErrorNone;
   }
