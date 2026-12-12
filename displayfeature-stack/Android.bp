@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 
-// Yasvara Spec 0 DisplayFeature Stack for SM8735 (Onyx).
+// Yasvara DisplayFeature stack for SM8735 (Onyx).
 // Replaces:
 //   1. `/vendor/bin/displayfeature` (51 KB, eliminates dead `libtflite.so` link)
 //   2. `/vendor/lib64/libdisplayfeature.so` (68 KB, legacy Binder client/Bn/Bp)
 //   3. `/vendor/lib64/libdisplayfeatureservice.so` (83 KB, eliminates dead HIDL
 //      transport/base links and per-call std::string heap allocations)
+//   4. `/vendor/bin/hw/vendor.xiaomi.hardware.displayfeature_aidl-service`
+//      (52 KB, eliminates unused `libbase`/`libcutils` links, fixes deadlock in
+//      callback notification and dead-callback sweep)
 // Built on a shared `#![no_std]` zero-alloc Rust dispatch core + thin C++ shims.
 
 package {
@@ -124,6 +127,35 @@ cc_binary {
         "libdisplayfeatureservice_yasvara",
         "liblog",
         "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+cc_binary {
+    name: "vendor.xiaomi.hardware.displayfeature_aidl-service_yasvara",
+    stem: "vendor.xiaomi.hardware.displayfeature_aidl-service",
+    overrides: ["vendor.xiaomi.hardware.displayfeature_aidl-service"],
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/displayfeature_aidl_service.cpp",
+    ],
+    shared_libs: [
+        "libbinder",
+        "libbinder_ndk",
+        "libhardware",
+        "liblog",
+        "libutils",
+        "vendor.xiaomi.hardware.displayfeature_aidl-V2-ndk",
     ],
     cflags: [
         "-Wall",
