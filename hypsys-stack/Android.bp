@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara HypSys / MiSys vendor stack for SM8735 (Onyx).
+// Replaces `/vendor/bin/hypsys_vendor` (557 KB, 17 shared libs, telemetry/log
+// daemons, and mandatory dummy-service client dependency) with a minimal
+// `IMiSysImpl/default` AIDL file/property bridge backed by a `#![no_std]`
+// Rust path & bounds validation core.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_hypsys_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_hypsys",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_hypsys_test",
+    crate_name: "yasvara_hypsys",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "hypsys_vendor_yasvara",
+    stem: "hypsys_vendor",
+    overrides: ["hypsys_vendor"],
+    vendor: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/hypsys_vendor.cpp",
+    ],
+    local_include_dirs: ["include"],
+    static_libs: [
+        "libyasvara_hypsys_rs",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "vendor.xiaomi.hardware.misys.common-V3-ndk",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
