@@ -2,31 +2,87 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Zero-allocation `#![no_std]` CBOR parser for the RKP ProvisioningInfo certificate
-//! extension (OID `1.3.6.1.4.1.11129.2.1.30`), extracting top-level map key `3` (manufacturer).
+//! extension (OID `1.3.6.1.4.1.11129.2.1.30`), extracting top-level map key `3` (manufacturer),
+//! key `5` nested map key `1` (certification status), and key `8` (`vb_state`).
 
 use crate::contract::{MAX_CBOR_DEPTH, MAX_PROP_VALUE_BYTES, MAX_PROVISIONING_BYTES};
 
-/// Parses top-level CBOR map key `3` (UTF-8 text string) from a ProvisioningInfo payload.
-/// Returns a trimmed slice bounded by `MAX_PROP_VALUE_BYTES` (91 UTF-8 bytes).
-pub fn parse_provisioning_manufacturer(cbor: &[u8]) -> Option<&str> {
+/// Parsed RKP `ProvisioningInfo` fields (all zero-copy slices into the extension payload).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProvisioningInfo<'a> {
+    pub manufacturer: Option<&'a str>,
+    pub cert_status: Option<&'a str>,
+    pub vb_state: Option<&'a str>,
+}
+
+fn read_bounded_tstr<'a>(cbor: &'a [u8], pos: &mut usize) -> Option<&'a str> {
+    let val_len = usize::try_from(read_cbor_header(cbor, pos, 3)?).ok()?;
+    let end = pos.checked_add(val_len)?;
+    let raw = core::str::from_utf8(cbor.get(*pos..end)?).ok()?;
+    *pos = end;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PROP_VALUE_BYTES {
+        return None;
+    }
+    Some(trimmed)
+}
+
+/// Parses RKP `ProvisioningInfo` CBOR map in a single zero-allocation pass:
+/// - key `3`: manufacturer (UTF-8 text string)
+/// - key `5`: nested map `{1: cert_status}` (e.g. `"APPROVED"` / `"NOT_APPROVED"`) or flat text string
+/// - key `8`: verified boot state (`"green"` / `"yellow"` / `"orange"`)
+pub fn parse_provisioning_info(cbor: &[u8]) -> Option<ProvisioningInfo<'_>> {
     if cbor.is_empty() || cbor.len() > MAX_PROVISIONING_BYTES {
         return None;
     }
     let mut pos = 0usize;
     let map_len = read_cbor_header(cbor, &mut pos, 5)?;
+    let mut info = ProvisioningInfo::default();
     for _ in 0..map_len {
         let key_initial = *cbor.get(pos)?;
         if (key_initial >> 5) == 0 {
             let key = read_cbor_header(cbor, &mut pos, 0)?;
-            if key == 3 {
-                let val_len = usize::try_from(read_cbor_header(cbor, &mut pos, 3)?).ok()?;
-                let end = pos.checked_add(val_len)?;
-                let raw = core::str::from_utf8(cbor.get(pos..end)?).ok()?;
-                let trimmed = raw.trim();
-                if trimmed.is_empty() || trimmed.len() > MAX_PROP_VALUE_BYTES {
-                    return None;
+            match key {
+                3 => {
+                    info.manufacturer = read_bounded_tstr(cbor, &mut pos);
+                    if info.manufacturer.is_none() {
+                        return None;
+                    }
+                    continue;
                 }
-                return Some(trimmed);
+                5 => {
+                    let val_initial = *cbor.get(pos)?;
+                    if (val_initial >> 5) == 3 {
+                        info.cert_status = read_bounded_tstr(cbor, &mut pos);
+                        continue;
+                    }
+                    if (val_initial >> 5) == 5 {
+                        let inner_len = read_cbor_header(cbor, &mut pos, 5)?;
+                        for _ in 0..inner_len {
+                            let ik_init = *cbor.get(pos)?;
+                            if (ik_init >> 5) == 0 {
+                                let ik = read_cbor_header(cbor, &mut pos, 0)?;
+                                if ik == 1 && (*cbor.get(pos)? >> 5) == 3 {
+                                    info.cert_status = read_bounded_tstr(cbor, &mut pos);
+                                    continue;
+                                }
+                            } else if !skip_cbor_item(cbor, &mut pos, 1) {
+                                return None;
+                            }
+                            if !skip_cbor_item(cbor, &mut pos, 1) {
+                                return None;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                8 => {
+                    if (*cbor.get(pos)? >> 5) == 3 {
+                        info.vb_state = read_bounded_tstr(cbor, &mut pos);
+                        continue;
+                    }
+                }
+                _ => {}
             }
         } else if !skip_cbor_item(cbor, &mut pos, 0) {
             return None;
@@ -35,7 +91,13 @@ pub fn parse_provisioning_manufacturer(cbor: &[u8]) -> Option<&str> {
             return None;
         }
     }
-    None
+    Some(info)
+}
+
+/// Parses top-level CBOR map key `3` (UTF-8 text string) from a ProvisioningInfo payload.
+/// Returns a trimmed slice bounded by `MAX_PROP_VALUE_BYTES` (91 UTF-8 bytes).
+pub fn parse_provisioning_manufacturer(cbor: &[u8]) -> Option<&str> {
+    parse_provisioning_info(cbor)?.manufacturer
 }
 
 fn read_cbor_header(cbor: &[u8], pos: &mut usize, expected_major: u8) -> Option<u64> {
@@ -149,6 +211,20 @@ mod tests {
             0x03, 0x66, b'G', b'o', b'o', b'g', b'l', b'e', // 3: "Google"
         ];
         assert_eq!(parse_provisioning_manufacturer(&cbor), Some("Google"));
+    }
+
+    #[test]
+    fn parses_real_droid_ca3_provisioning_info_with_vb_state() {
+        // {1: 128, 3: "Xiaomi", 5: {1: "NOT_APPROVED"}, 7: 20260901, 8: "orange"}
+        let cbor = [
+            0xa5, 0x01, 0x18, 0x80, 0x03, 0x66, b'X', b'i', b'a', b'o', b'm', b'i', 0x05, 0xa1,
+            0x01, 0x6c, b'N', b'O', b'T', b'_', b'A', b'P', b'P', b'R', b'O', b'V', b'E', b'D',
+            0x07, 0x1a, 0x01, 0x35, 0x28, 0x25, 0x08, 0x66, b'o', b'r', b'a', b'n', b'g', b'e',
+        ];
+        let info = parse_provisioning_info(&cbor).unwrap();
+        assert_eq!(info.manufacturer, Some("Xiaomi"));
+        assert_eq!(info.cert_status, Some("NOT_APPROVED"));
+        assert_eq!(info.vb_state, Some("orange"));
     }
 
     #[test]

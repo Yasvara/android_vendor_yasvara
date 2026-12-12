@@ -6,7 +6,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
 use log::{info, warn};
@@ -15,13 +15,16 @@ use yasvara_integrity_core::policy::PolicySnapshot;
 
 use crate::cache::{Failure, FileCache};
 
-static GLOBAL_POLICY: LazyLock<RwLock<FileCache<PolicySnapshot>>> =
+static POLICY_PATH: LazyLock<String> =
+    LazyLock::new(|| format!("{ATTEST_DIR}/{POLICY_FILENAME}"));
+
+static GLOBAL_POLICY: LazyLock<RwLock<FileCache<Arc<PolicySnapshot>>>> =
     LazyLock::new(|| RwLock::new(FileCache::new()));
 
-/// Returns the cached `PolicySnapshot` from `/data/misc/yasvara_attest/policy.bin`, or `None`
+/// Returns the cached `Arc<PolicySnapshot>` from `/data/misc/yasvara_attest/policy.bin`, or `None`
 /// if not yet published (e.g. very early boot before `YasvaraAttestationService` starts).
-pub fn current() -> Option<PolicySnapshot> {
-    let path = format!("{ATTEST_DIR}/{POLICY_FILENAME}");
+pub fn current() -> Option<Arc<PolicySnapshot>> {
+    let path = POLICY_PATH.as_str();
     let mut store = match GLOBAL_POLICY.write() {
         Ok(s) => s,
         Err(e) => {
@@ -29,7 +32,9 @@ pub fn current() -> Option<PolicySnapshot> {
             return None;
         }
     };
-    let lookup = store.current_bytes(Path::new(&path), Instant::now(), PolicySnapshot::decode);
+    let lookup = store.current_bytes(Path::new(path), Instant::now(), |b| {
+        PolicySnapshot::decode(b).map(Arc::new)
+    });
     if let Some(failure) = lookup.diagnostic {
         if !matches!(failure, Failure::Io { kind: io::ErrorKind::NotFound, .. }) {
             warn!("YasvaraPolicy: {} unavailable: {}", path, failure);

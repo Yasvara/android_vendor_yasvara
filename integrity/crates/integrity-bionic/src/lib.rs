@@ -35,7 +35,7 @@ use yasvara_integrity_core::prop_policy::{
     cmdline_is_collector, cmdline_is_placeholder, cmdline_is_rkp_mfg_exempt, cmdline_is_zygote,
     csv_contains_token, find_boot_story, find_collector_story_cstr, is_boot_digest_prop,
     is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
-    may_intercept, normalize_build_flavor, parse_fingerprint_segments, sdk_for_release,
+    may_intercept, normalize_build_flavor, parse_fingerprint_product, parse_fingerprint_segments,
     staging_for_identity_cstr, PropVerdict, ROLE_APP, ROLE_COLLECTOR, ROLE_NONE,
     ROLE_RKP_MFG_EXEMPT,
 };
@@ -57,10 +57,8 @@ const K_PIF_ENABLED_PROP: &[u8] = b"persist.sys.yasvara.pif.enabled\0";
 const K_LEGACY_PIF_PROP: &[u8] = b"persist.sys.yasvara.pif\0";
 const K_TRICKY_PROP: &[u8] = b"persist.sys.yasvara.trickystore\0";
 const K_PATCH_OVERRIDE_PROP: &[u8] = b"persist.sys.yasvara.trickystore.patch_override\0";
-const K_PIF_RELEASE_PROP: &[u8] = b"persist.sys.yasvara.pif.release\0";
 const K_RO_FINGERPRINT_PROP: &[u8] = b"ro.build.fingerprint\0";
 const K_RO_SECURITY_PATCH_PROP: &[u8] = b"ro.build.version.security_patch\0";
-const K_RO_SDK_PROP: &[u8] = b"ro.build.version.sdk\0";
 const K_RKP_MFG_PROP: &[u8] = b"persist.sys.yasvara.rkp_manufacturer\0";
 const K_RKP_EXEMPT_SLOTS: [&[u8]; 8] = [
     b"persist.sys.yasvara.rkp_exempt.0\0",
@@ -257,11 +255,11 @@ fn is_dynamic_rkp_exempt(name: &[u8]) -> bool {
     false
 }
 
-fn resolve_process_role() -> i32 {
+fn resolve_process_role_and_pid() -> (i32, i32) {
     // SAFETY: External libc/host syscall trampoline.
     let cur = unsafe { yasvara_bionic_getpid() };
     if CACHED_PID.load(Ordering::Acquire) == cur {
-        return CACHED_ROLE.load(Ordering::Relaxed);
+        return (CACHED_ROLE.load(Ordering::Relaxed), cur);
     }
 
     // SAFETY: External libc/host syscall trampoline.
@@ -271,7 +269,7 @@ fn resolve_process_role() -> i32 {
         if cur == 1 || (app_id != 0 && app_id != AID_WEBVIEW_ZYGOTE) {
             CACHED_ROLE.store(ROLE_NONE, Ordering::Relaxed);
             CACHED_PID.store(cur, Ordering::Release);
-            return ROLE_NONE;
+            return (ROLE_NONE, cur);
         }
         // SAFETY: `cmdline` is a valid writable stack buffer.
         if unsafe { yasvara_bionic_read_cmdline(cmdline.as_mut_ptr(), cmdline.len()) } {
@@ -281,24 +279,24 @@ fn resolve_process_role() -> i32 {
                 CACHED_PID.store(cur, Ordering::Release);
             }
         }
-        return ROLE_NONE;
+        return (ROLE_NONE, cur);
     }
 
     // SAFETY: `cmdline` is a valid writable stack buffer.
     if !unsafe { yasvara_bionic_read_cmdline(cmdline.as_mut_ptr(), cmdline.len()) } {
-        return ROLE_NONE;
+        return (ROLE_NONE, cur);
     }
     let name = slice_until_nul(&cmdline);
     let mut role = classify_app_cmdline(name);
     if role == ROLE_NONE {
-        return ROLE_NONE;
+        return (ROLE_NONE, cur);
     }
     if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) == 0 && is_dynamic_rkp_exempt(name) {
         role |= ROLE_RKP_MFG_EXEMPT;
     }
     CACHED_ROLE.store(role, Ordering::Relaxed);
     CACHED_PID.store(cur, Ordering::Release);
-    role
+    (role, cur)
 }
 
 #[inline]
@@ -349,14 +347,12 @@ fn compute_policy_flags(include_pif: bool) -> u32 {
 }
 
 #[inline]
-fn cached_policy_flags(need_pif: bool) -> u32 {
+fn cached_policy_flags(cur_pid: i32, need_pif: bool) -> u32 {
     // SAFETY: External libc/host trampoline returning atomic global property serial.
     let serial = unsafe { yasvara_prop_area_serial() };
     if serial == 0 {
         return compute_policy_flags(need_pif);
     }
-    // SAFETY: External libc/host syscall trampoline.
-    let cur_pid = unsafe { yasvara_bionic_getpid() };
     if CACHED_FLAGS_SERIAL.load(Ordering::Acquire) == serial
         && CACHED_FLAGS_PID.load(Ordering::Relaxed) == cur_pid
     {
@@ -370,18 +366,6 @@ fn cached_policy_flags(need_pif: bool) -> u32 {
     CACHED_FLAGS_PID.store(cur_pid, Ordering::Relaxed);
     CACHED_FLAGS_SERIAL.store(serial, Ordering::Release);
     flags
-}
-
-/// Independent ROM/boot/adb/marker stealth gate (AreaSerial-cached).
-#[inline]
-fn stealth_enabled() -> bool {
-    (cached_policy_flags(false) & FLAG_STEALTH) != 0
-}
-
-/// Independent built-in PIF profile spoofing gate for Play Integrity collectors (AreaSerial-cached).
-#[inline]
-fn pif_profile_enabled() -> bool {
-    (cached_policy_flags(true) & FLAG_PIF) != 0
 }
 
 /// Returns the immutable mapped RO pointer to `ro.yasvara.boot.digest` iff it is a valid
@@ -428,6 +412,7 @@ unsafe fn emit_dynamic(
 
 unsafe fn rkp_manufacturer_override(
     role: i32,
+    flags: u32,
     name: &[u8],
     buffer: *mut c_char,
     size: usize,
@@ -436,7 +421,7 @@ unsafe fn rkp_manufacturer_override(
     if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) != 0 {
         return ptr::null();
     }
-    if (cached_policy_flags(false) & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
+    if (flags & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
         return ptr::null();
     }
     let mut raw = [0u8; PROP_VALUE_MAX];
@@ -482,32 +467,9 @@ fn is_grf_sdk_value(val: &[u8]) -> bool {
     parse_two_digit_u8(val).is_some_and(|sdk| sdk >= 35)
 }
 
-/// Returns a downgraded SDK C-string (`"36\0"` / `"36.0\0"`) when the collector's active
-/// release (from PIF or stock fingerprint) is strictly below the host platform SDK.
-unsafe fn downgraded_sdk_cstr(target_rel: &[u8], full: bool) -> Option<&'static [u8]> {
-    let (target_sdk, sdk_cstr, sdk_full_cstr) = sdk_for_release(target_rel)?;
-    // SAFETY: NUL-terminated static property name.
-    let raw_ptr = unsafe { yasvara_prop_raw_get_ro(K_RO_SDK_PROP.as_ptr() as *const c_char) };
-    let host_sdk = unsafe { cstr_bytes(raw_ptr) }.and_then(parse_two_digit_u8)?;
-    if target_sdk < host_sdk {
-        Some(if full { sdk_full_cstr } else { sdk_cstr })
-    } else {
-        None
-    }
-}
-
-#[inline]
-fn is_sdk_prop(name: &[u8]) -> bool {
-    name.len() > 18 && &name[name.len() - 18..] == b".build.version.sdk"
-}
-
-#[inline]
-fn is_sdk_full_prop(name: &[u8]) -> bool {
-    name.len() > 23 && &name[name.len() - 23..] == b".build.version.sdk_full"
-}
-
 unsafe fn story_override(
     role: i32,
+    flags: u32,
     name: &[u8],
     name_ptr: *const c_char,
     buffer: *mut c_char,
@@ -530,15 +492,7 @@ unsafe fn story_override(
         if let Some(cstr) = find_collector_story_cstr(name) {
             return cstr.as_ptr() as *const c_char;
         }
-        if pif_profile_enabled() {
-            if is_sdk_prop(name) || is_sdk_full_prop(name) {
-                let mut rel_buf = [0u8; PROP_VALUE_MAX];
-                if let Some(rel) = raw_get_prop(K_PIF_RELEASE_PROP, &mut rel_buf) {
-                    if let Some(cstr) = unsafe { downgraded_sdk_cstr(rel, is_sdk_full_prop(name)) } {
-                        return cstr.as_ptr() as *const c_char;
-                    }
-                }
-            }
+        if (flags & FLAG_PIF) != 0 {
             if name.len() > 18 && &name[name.len() - 18..] == b".build.fingerprint" {
                 let mut raw = [0u8; PROP_VALUE_MAX];
                 if let Some(fp) = raw_get_prop(K_PIF_FINGERPRINT_PROP, &mut raw) {
@@ -557,8 +511,15 @@ unsafe fn story_override(
             if let Some(staging_cstr) = staging_for_identity_cstr(name) {
                 let mut raw = [0u8; PROP_VALUE_MAX];
                 if let Some(val) = raw_get_prop(staging_cstr, &mut raw) {
+                    if name == b"ro.board.first_api_level" {
+                        // Match PlayIntegrityFork v19 enforced prop check for PIF-spoofed collectors
+                        // (enables felix/tangorpro/Pixel 11 Canary prints while keeping
+                        // ro.product.first_api_level at the profile's DEVICE_INITIAL_SDK_INT).
+                        // SAFETY: Caller upholds `buffer`/`size` contract.
+                        return unsafe { emit_dynamic(b"32", buffer, size, intern) };
+                    }
                     // Android 15+ GRF devices store 6-digit YYYYMM (e.g. 202404) in
-                    // ro.board/vendor/odm.first_api_level; never overwrite with a 2-digit SDK >= 35.
+                    // ro.vendor/odm.first_api_level; never overwrite with a 2-digit SDK >= 35.
                     if name.len() > 16
                         && &name[name.len() - 16..] == b".first_api_level"
                         && name != b"ro.product.first_api_level"
@@ -599,14 +560,19 @@ unsafe fn story_override(
                 {
                     return unsafe { emit_dynamic(fp, buffer, size, intern) };
                 }
-                if let Some((rel, build_id, inc)) = parse_fingerprint_segments(fp) {
-                    if is_sdk_prop(name) || is_sdk_full_prop(name) {
-                        if let Some(cstr) =
-                            unsafe { downgraded_sdk_cstr(rel, is_sdk_full_prop(name)) }
-                        {
-                            return cstr.as_ptr() as *const c_char;
+                if name.len() > 13 && &name[name.len() - 13..] == b".build.flavor" {
+                    if let Some(product) = parse_fingerprint_product(fp) {
+                        let mut flavor = [0u8; PROP_OVERRIDE_MAX];
+                        let needed = product.len() + 5;
+                        if needed < flavor.len() {
+                            flavor[..product.len()].copy_from_slice(product);
+                            flavor[product.len()..needed].copy_from_slice(b"-user");
+                            // SAFETY: Caller upholds `buffer`/`size` contract.
+                            return unsafe { emit_dynamic(&flavor[..needed], buffer, size, intern) };
                         }
                     }
+                }
+                if let Some((rel, build_id, inc)) = parse_fingerprint_segments(fp) {
                     if (name.len() > 9 && &name[name.len() - 9..] == b".build.id")
                         || name == b"ro.build.display.id"
                     {
@@ -629,7 +595,7 @@ unsafe fn story_override(
         }
     } else {
         // SAFETY: Caller upholds `buffer`/`size` contract.
-        let mfg = unsafe { rkp_manufacturer_override(role, name, buffer, size, intern) };
+        let mfg = unsafe { rkp_manufacturer_override(role, flags, name, buffer, size, intern) };
         if !mfg.is_null() {
             return mfg;
         }
@@ -656,12 +622,12 @@ unsafe fn story_override(
 
 #[no_mangle]
 pub extern "C" fn yasvara_prop_is_app_process() -> bool {
-    (resolve_process_role() & ROLE_APP) != 0
+    (resolve_process_role_and_pid().0 & ROLE_APP) != 0
 }
 
 #[no_mangle]
 pub extern "C" fn yasvara_prop_is_non_collector_app_process() -> bool {
-    (resolve_process_role() & (ROLE_APP | ROLE_COLLECTOR)) == ROLE_APP
+    (resolve_process_role_and_pid().0 & (ROLE_APP | ROLE_COLLECTOR)) == ROLE_APP
 }
 
 /// # Safety
@@ -675,7 +641,7 @@ pub unsafe extern "C" fn yasvara_prop_should_hide(name: *const c_char) -> bool {
     if !may_intercept(bytes) {
         return false;
     }
-    let role = resolve_process_role();
+    let (role, pid) = resolve_process_role_and_pid();
     if (role & ROLE_APP) == 0 {
         return false;
     }
@@ -685,7 +651,7 @@ pub unsafe extern "C" fn yasvara_prop_should_hide(name: *const c_char) -> bool {
     if is_rkp_mfg_staging(bytes) {
         return true;
     }
-    if !stealth_enabled() {
+    if (cached_policy_flags(pid, false) & FLAG_STEALTH) == 0 {
         return false;
     }
     is_hidden_marker(bytes)
@@ -716,7 +682,7 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
         unsafe { *value = digest_ptr };
         return if digest_ptr.is_null() { PropVerdict::Real } else { PropVerdict::Overridden };
     }
-    let role = resolve_process_role();
+    let (role, pid) = resolve_process_role_and_pid();
     if (role & ROLE_APP) == 0 {
         return PropVerdict::Real;
     }
@@ -727,12 +693,13 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
         return PropVerdict::Hidden;
     }
     let is_ro = bytes.len() >= 3 && &bytes[..3] == b"ro.";
-    if stealth_enabled() {
+    let flags = cached_policy_flags(pid, (role & ROLE_COLLECTOR) != 0);
+    if (flags & FLAG_STEALTH) != 0 {
         if is_hidden_marker(bytes) {
             return PropVerdict::Hidden;
         }
         // SAFETY: Caller guarantees `buffer` (if non-null) has `PROP_OVERRIDE_MAX` bytes.
-        let v = unsafe { story_override(role, bytes, name, buffer, PROP_OVERRIDE_MAX, true) };
+        let v = unsafe { story_override(role, flags, bytes, name, buffer, PROP_OVERRIDE_MAX, true) };
         if !v.is_null() {
             // SAFETY: `value` is non-null.
             unsafe { *value = v };
@@ -740,7 +707,7 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
         }
     } else {
         // SAFETY: Caller guarantees `buffer` (if non-null) has `PROP_OVERRIDE_MAX` bytes.
-        let v = unsafe { rkp_manufacturer_override(role, bytes, buffer, PROP_OVERRIDE_MAX, true) };
+        let v = unsafe { rkp_manufacturer_override(role, flags, bytes, buffer, PROP_OVERRIDE_MAX, true) };
         if !v.is_null() {
             // SAFETY: `value` is non-null.
             unsafe { *value = v };
@@ -782,7 +749,7 @@ pub unsafe extern "C" fn yasvara_prop_should_spoof(
         }
         return true;
     }
-    let role = resolve_process_role();
+    let (role, pid) = resolve_process_role_and_pid();
     if (role & ROLE_APP) == 0 {
         return false;
     }
@@ -799,9 +766,10 @@ pub unsafe extern "C" fn yasvara_prop_should_spoof(
         unsafe { *value = 0 };
         return true;
     }
-    if !stealth_enabled() {
+    let flags = cached_policy_flags(pid, (role & ROLE_COLLECTOR) != 0);
+    if (flags & FLAG_STEALTH) == 0 {
         // SAFETY: `value` has `PROP_VALUE_MAX` bytes.
-        let v = unsafe { rkp_manufacturer_override(role, bytes, value, PROP_VALUE_MAX, false) };
+        let v = unsafe { rkp_manufacturer_override(role, flags, bytes, value, PROP_VALUE_MAX, false) };
         if v.is_null() {
             return false;
         }
@@ -818,7 +786,7 @@ pub unsafe extern "C" fn yasvara_prop_should_spoof(
         return true;
     }
     // SAFETY: `value` has `PROP_VALUE_MAX` bytes.
-    let v = unsafe { story_override(role, bytes, name, value, PROP_VALUE_MAX, false) };
+    let v = unsafe { story_override(role, flags, bytes, name, value, PROP_VALUE_MAX, false) };
     if v.is_null() {
         return false;
     }
@@ -838,7 +806,11 @@ pub unsafe extern "C" fn yasvara_prop_synth_absent_index(name: *const c_char) ->
     let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
         return -1;
     };
-    if !may_intercept(bytes) || !yasvara_prop_is_app_process() || !stealth_enabled() {
+    if !may_intercept(bytes) {
+        return -1;
+    }
+    let (role, pid) = resolve_process_role_and_pid();
+    if (role & ROLE_APP) == 0 || (cached_policy_flags(pid, false) & FLAG_STEALTH) == 0 {
         return -1;
     }
     match find_boot_story(bytes) {

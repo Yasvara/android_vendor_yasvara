@@ -6,7 +6,7 @@
 //! keybox acceptance drift. Zero external ASN.1/Base64 crate dependencies.
 
 use std::path::Path;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 use std::time::Instant;
 
 use bssl_crypto::digest::Sha256;
@@ -16,7 +16,7 @@ use bssl_crypto::rsa::{KeySize as RsaKeySize, PrivateKey as RsaPrivateKey};
 use log::{info, warn};
 
 use yasvara_integrity_core::base64;
-use yasvara_integrity_core::cbor::parse_provisioning_manufacturer;
+use yasvara_integrity_core::cbor::parse_provisioning_info;
 use yasvara_integrity_core::contract::{
     ATTEST_DIR, KEYBOX_ERR_BAD_CERTIFICATE, KEYBOX_ERR_CHAIN_TOO_SHORT, KEYBOX_ERR_EMPTY,
     KEYBOX_ERR_INVALID_KEYBOX, KEYBOX_ERR_NONE, KEYBOX_ERR_NOT_XML, KEYBOX_ERR_NO_CERTIFICATE,
@@ -146,12 +146,14 @@ impl SigningKey {
     }
 }
 
-/// Active keybox batch keys + RKP manufacturer (used by `keystore2`).
+/// Active keybox batch keys + RKP provisioning metadata (used by `keystore2`).
 #[derive(Clone)]
 pub struct KeyboxEntry {
     pub ec: Option<(EcSigningKey, Vec<Vec<u8>>)>,
     pub rsa: Option<(RsaPrivateKey, Vec<Vec<u8>>)>,
     pub rkp_manufacturer: Option<String>,
+    pub rkp_cert_status: Option<String>,
+    pub rkp_vb_state: Option<String>,
 }
 
 impl KeyboxEntry {
@@ -185,14 +187,19 @@ struct ParsedBlock {
     ec_key: Option<EcSigningKey>,
     rsa_key: Option<RsaPrivateKey>,
     rkp_manufacturer: Option<String>,
+    rkp_cert_status: Option<String>,
+    rkp_vb_state: Option<String>,
 }
 
-static GLOBAL_KEYBOX: LazyLock<RwLock<FileCache<KeyboxEntry>>> =
+static KEYBOX_PATH: LazyLock<String> =
+    LazyLock::new(|| format!("{ATTEST_DIR}/{KEYBOX_FILENAME}"));
+
+static GLOBAL_KEYBOX: LazyLock<RwLock<FileCache<Arc<KeyboxEntry>>>> =
     LazyLock::new(|| RwLock::new(FileCache::new()));
 
 /// Returns the currently installed keybox from `/data/misc/yasvara_attest/keybox.xml`.
-pub fn current() -> Option<KeyboxEntry> {
-    let path = format!("{ATTEST_DIR}/{KEYBOX_FILENAME}");
+pub fn current() -> Option<Arc<KeyboxEntry>> {
+    let path = KEYBOX_PATH.as_str();
     let mut store = match GLOBAL_KEYBOX.write() {
         Ok(s) => s,
         Err(e) => {
@@ -200,7 +207,9 @@ pub fn current() -> Option<KeyboxEntry> {
             return None;
         }
     };
-    let lookup = store.current(Path::new(&path), Instant::now(), parse_keybox_xml);
+    let lookup = store.current(Path::new(path), Instant::now(), |raw| {
+        parse_keybox_xml(raw).map(Arc::new)
+    });
     if let Some(failure) = lookup.diagnostic {
         warn!(
             "YasvaraKeybox: configured keybox {} unavailable: {}; check provisioning/format, \
@@ -212,10 +221,12 @@ pub fn current() -> Option<KeyboxEntry> {
     if lookup.loaded {
         if let Some(entry) = lookup.entry {
             info!(
-                "YasvaraKeybox: loaded (ec_chain={:?}, rsa_chain={:?}, rkp_mfg={:?})",
+                "YasvaraKeybox: loaded (ec_chain={:?}, rsa_chain={:?}, rkp_mfg={:?}, rkp_status={:?}, rkp_vb={:?})",
                 entry.ec.as_ref().map(|e| e.1.len()),
                 entry.rsa.as_ref().map(|r| r.1.len()),
                 entry.rkp_manufacturer,
+                entry.rkp_cert_status,
+                entry.rkp_vb_state,
             );
         }
     }
@@ -330,14 +341,30 @@ pub fn inspect_keybox(raw: &str, require_private_key: bool) -> KeyboxInspection 
         return fail(KEYBOX_ERR_NO_PRIVATE_KEY);
     }
 
-    let mut entry = KeyboxEntry { ec: None, rsa: None, rkp_manufacturer: None };
+    let mut entry = KeyboxEntry {
+        ec: None,
+        rsa: None,
+        rkp_manufacturer: None,
+        rkp_cert_status: None,
+        rkp_vb_state: None,
+    };
     let mut ec_mfg: Option<String> = None;
     let mut rsa_mfg: Option<String> = None;
+    let mut ec_status: Option<String> = None;
+    let mut rsa_status: Option<String> = None;
+    let mut ec_vb: Option<String> = None;
+    let mut rsa_vb: Option<String> = None;
 
     for b in &blocks {
         if b.algorithm == "ecdsa" {
             if ec_mfg.is_none() {
                 ec_mfg = b.rkp_manufacturer.clone();
+            }
+            if ec_status.is_none() {
+                ec_status = b.rkp_cert_status.clone();
+            }
+            if ec_vb.is_none() {
+                ec_vb = b.rkp_vb_state.clone();
             }
             if entry.ec.is_none() {
                 if let Some(ref k) = b.ec_key {
@@ -348,6 +375,12 @@ pub fn inspect_keybox(raw: &str, require_private_key: bool) -> KeyboxInspection 
             if rsa_mfg.is_none() {
                 rsa_mfg = b.rkp_manufacturer.clone();
             }
+            if rsa_status.is_none() {
+                rsa_status = b.rkp_cert_status.clone();
+            }
+            if rsa_vb.is_none() {
+                rsa_vb = b.rkp_vb_state.clone();
+            }
             if entry.rsa.is_none() {
                 if let Some(ref k) = b.rsa_key {
                     entry.rsa = Some((k.clone(), b.certs_der.clone()));
@@ -356,11 +389,20 @@ pub fn inspect_keybox(raw: &str, require_private_key: bool) -> KeyboxInspection 
         }
     }
     let rkp_mfg = ec_mfg.or(rsa_mfg);
+    let rkp_status = ec_status.or(rsa_status);
+    let rkp_vb = ec_vb.or(rsa_vb);
     entry.rkp_manufacturer = rkp_mfg.clone();
+    entry.rkp_cert_status = rkp_status.clone();
+    entry.rkp_vb_state = rkp_vb.clone();
 
     let public_chain_xml = build_public_chain_xml(&blocks);
     let stamp = compute_keybox_stamp(&blocks);
-    let info_json = build_info_json(&blocks, rkp_mfg.as_deref().unwrap_or(""));
+    let info_json = build_info_json(
+        &blocks,
+        rkp_mfg.as_deref().unwrap_or(""),
+        rkp_status.as_deref().unwrap_or(""),
+        rkp_vb.as_deref().unwrap_or(""),
+    );
     let has_entry = entry.ec.is_some() || entry.rsa.is_some();
 
     KeyboxInspection {
@@ -459,7 +501,7 @@ fn parse_key_block(
         false
     };
 
-    let rkp_manufacturer = extract_rkp_manufacturer(&parsed_certs);
+    let (rkp_manufacturer, rkp_cert_status, rkp_vb_state) = extract_rkp_info(&parsed_certs);
     Ok(ParsedBlock {
         algorithm: algo,
         certs_der,
@@ -468,6 +510,8 @@ fn parse_key_block(
         ec_key,
         rsa_key,
         rkp_manufacturer,
+        rkp_cert_status,
+        rkp_vb_state,
     })
 }
 
@@ -504,7 +548,7 @@ pub fn validate_and_parse_chain(chain: &[Vec<u8>]) -> Option<Vec<X509Cert>> {
     Some(certs)
 }
 
-fn extract_rkp_manufacturer(certs: &[X509Cert]) -> Option<String> {
+fn extract_rkp_info(certs: &[X509Cert]) -> (Option<String>, Option<String>, Option<String>) {
     for cert in certs {
         let Some(ext) = cert.find_extension(OID_PROVISIONING_INFO) else {
             continue;
@@ -512,11 +556,17 @@ fn extract_rkp_manufacturer(certs: &[X509Cert]) -> Option<String> {
         if ext.value.len() > MAX_PROVISIONING_BYTES {
             continue;
         }
-        if let Some(mfg) = parse_provisioning_manufacturer(&ext.value) {
-            return Some(mfg.to_string());
+        if let Some(info) = parse_provisioning_info(&ext.value) {
+            if info.manufacturer.is_some() || info.cert_status.is_some() || info.vb_state.is_some() {
+                return (
+                    info.manufacturer.map(str::to_string),
+                    info.cert_status.map(str::to_string),
+                    info.vb_state.map(str::to_string),
+                );
+            }
         }
     }
-    None
+    (None, None, None)
 }
 
 fn build_public_chain_xml(blocks: &[ParsedBlock]) -> String {
@@ -548,7 +598,12 @@ fn compute_keybox_stamp(blocks: &[ParsedBlock]) -> String {
     format!("{}:{}", base64::encode(&digest), blocks.len())
 }
 
-fn build_info_json(blocks: &[ParsedBlock], rkp_mfg: &str) -> String {
+fn build_info_json(
+    blocks: &[ParsedBlock],
+    rkp_mfg: &str,
+    rkp_cert_status: &str,
+    rkp_vb_state: &str,
+) -> String {
     let first = &blocks[0];
     let serial_hex = format_serial_hex(&first.leaf_cert.tbs.serial_bytes);
     let issuer = first.leaf_cert.format_issuer_dn();
@@ -566,7 +621,7 @@ fn build_info_json(blocks: &[ParsedBlock], rkp_mfg: &str) -> String {
     algos.push(']');
 
     format!(
-        "{{\"algorithm\":\"{}\",\"serialHex\":\"{}\",\"issuer\":\"{}\",\"notAfter\":{},\"chainLength\":{},\"hasPrivateKey\":{},\"algorithms\":{},\"keyCount\":{},\"rkpManufacturer\":\"{}\"}}",
+        "{{\"algorithm\":\"{}\",\"serialHex\":\"{}\",\"issuer\":\"{}\",\"notAfter\":{},\"chainLength\":{},\"hasPrivateKey\":{},\"algorithms\":{},\"keyCount\":{},\"rkpManufacturer\":\"{}\",\"rkpCertStatus\":\"{}\",\"rkpVbState\":\"{}\"}}",
         json_escape(first.algorithm),
         json_escape(&serial_hex),
         json_escape(&issuer),
@@ -576,6 +631,8 @@ fn build_info_json(blocks: &[ParsedBlock], rkp_mfg: &str) -> String {
         algos,
         blocks.len(),
         json_escape(rkp_mfg),
+        json_escape(rkp_cert_status),
+        json_escape(rkp_vb_state),
     )
 }
 

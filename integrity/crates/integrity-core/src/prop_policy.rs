@@ -171,9 +171,29 @@ pub fn csv_contains_token(csv: &[u8], token: &[u8]) -> bool {
 }
 
 pub fn is_hidden_marker(name: &[u8]) -> bool {
-    for &pub_prop in PUBLIC_YASVARA_PROPS {
-        if bytes_eq(name, pub_prop.as_bytes()) {
-            return false;
+    // O(1) prefix gate: reject ~90% of `ro.*` / `sys.*` / `persist.*` names before scanning tables.
+    if name.len() < 5 {
+        return false;
+    }
+    match name[0] {
+        b'r' => {
+            // Only ro.yasvara*, ro.lineage*, ro.cm*, ro.evolution*, ro.boottime.*, ro.modversion, ro.build.selinux
+            if name[1] != b'o' || name[2] != b'.' {
+                return false;
+            }
+            match name[3] {
+                b'y' | b'l' | b'c' | b'e' | b'b' | b'm' => {}
+                _ => return false,
+            }
+        }
+        b'p' | b's' | b'i' | b'd' => {}
+        _ => return false,
+    }
+    if name[0] == b'r' && name[3] == b'y' {
+        for &pub_prop in PUBLIC_YASVARA_PROPS {
+            if bytes_eq(name, pub_prop.as_bytes()) {
+                return false;
+            }
         }
     }
     for &prefix in HIDDEN_PREFIXES {
@@ -208,6 +228,24 @@ pub fn is_product_manufacturer_prop(name: &[u8]) -> bool {
 }
 
 pub fn find_boot_story(name: &[u8]) -> Option<usize> {
+    // O(1) prefix gate: BOOT_STORY only contains ro.{boot,vendor,secureboot,crypto}.*,
+    // vendor.{boot,usb}.*, init.svc.adbd, sys.usb.*, persist.{sys,vendor}.usb.*.
+    if name.len() < 13 {
+        return None;
+    }
+    match name[0] {
+        b'r' => {
+            if name[1] != b'o' || name[2] != b'.' {
+                return None;
+            }
+            match name[3] {
+                b'b' | b'v' | b's' | b'c' => {}
+                _ => return None,
+            }
+        }
+        b'v' | b'i' | b's' | b'p' => {}
+        _ => return None,
+    }
     let mut i = 0;
     while i < BOOT_STORY.len() {
         if bytes_eq(name, BOOT_STORY[i].0.as_bytes()) {
@@ -401,6 +439,26 @@ pub fn parse_fingerprint_segments(fp: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     }
     let incremental = &after2[..c2];
     Some((release, build_id, incremental))
+}
+
+/// Parses `brand/PRODUCT/device:...` and returns the `PRODUCT` segment (e.g. `onyx_global`).
+pub fn parse_fingerprint_product(fp: &[u8]) -> Option<&[u8]> {
+    let mut s1 = 0usize;
+    while s1 < fp.len() && fp[s1] != b'/' {
+        s1 += 1;
+    }
+    if s1 == 0 || s1 + 1 >= fp.len() {
+        return None;
+    }
+    let after1 = &fp[s1 + 1..];
+    let mut s2 = 0usize;
+    while s2 < after1.len() && after1[s2] != b'/' && after1[s2] != b':' {
+        s2 += 1;
+    }
+    if s2 == 0 || s2 >= after1.len() || after1[s2] != b'/' {
+        return None;
+    }
+    Some(&after1[..s2])
 }
 
 /// Maps a major Android release string (`"13"`..`"17"`) to `(sdk_int, sdk_cstr, sdk_full_cstr)`.
