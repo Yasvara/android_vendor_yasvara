@@ -8,6 +8,7 @@ pub mod cache;
 pub mod keybox;
 pub mod patcher;
 pub mod policy;
+pub mod sw_tee;
 
 extern "C" {
     fn yasvara_verify_x509_signature(
