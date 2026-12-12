@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 `/vendor/bin/batterysecret` drop-in replacement.
+// Replaces Xiaomi's 68 KB proprietary `batterysecret` binary (which needlessly
+// linked libhidlbase, libhidltransport, android.hardware.health@1.0, libbinder,
+// libbase, libutils, and libc++) with a `#![no_std]` Rust crypto/protocol core
+// and a zero-heap POSIX netlink/sysfs shell linking only libcutils + libc.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_charging_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_charging",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_charging_test",
+    crate_name: "yasvara_charging",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "batterysecret",
+    vendor: true,
+    stl: "none",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/batterysecret.cpp",
+    ],
+    static_libs: [
+        "libyasvara_charging_rs",
+    ],
+    shared_libs: [
+        "libcutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+        "-fno-exceptions",
+        "-fno-rtti",
+    ],
+}
+
+cc_binary {
+    name: "power_off_alarm",
+    vendor: true,
+    stl: "none",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/power_off_alarm.cpp",
+    ],
+    static_libs: [
+        "libyasvara_charging_rs",
+    ],
+    shared_libs: [
+        "libcutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+        "-fno-exceptions",
+        "-fno-rtti",
+    ],
+}
