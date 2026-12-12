@@ -52,6 +52,7 @@ YasHwCoreCaps PackHwCoreCaps(const sdm::HWResourceInfo &hw) {
   c.max_pipe_width_dma = hw.max_pipe_width_dma;
   c.max_scaler_pipe_width = hw.max_scaler_pipe_width;
   c.max_mixer_width = hw.max_mixer_width;
+  c.max_rotation_pipe_width = hw.max_rotation_pipe_width;
   c.inrot_max_downscale = hw.inline_rot_info.max_downscale_rt;
   c.is_src_split = hw.is_src_split ? 1 : 0;
   c.has_qseed3 = hw.has_qseed3 ? 1 : 0;

@@ -235,6 +235,7 @@ typedef struct YasHwCoreCaps {
   uint32_t max_pipe_width_dma;
   uint32_t max_scaler_pipe_width;
   uint32_t max_mixer_width;
+  uint32_t max_rotation_pipe_width;
   float inrot_max_downscale;
   uint8_t is_src_split;
   uint8_t has_qseed3;

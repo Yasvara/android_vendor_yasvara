@@ -69,6 +69,7 @@ pub struct YasHwCoreCaps {
     pub max_pipe_width_dma: u32,
     pub max_scaler_pipe_width: u32,
     pub max_mixer_width: u32,
+    pub max_rotation_pipe_width: u32,
     pub inrot_max_downscale: f32,
     pub is_src_split: u8,
     pub has_qseed3: u8,
@@ -242,7 +243,9 @@ fn validate_layer(
     // 6. Rotation capability check (90/270 deg)
     let mut using_inrot = false;
     if rot90 {
-        if hw.has_inline_rot != 0 && hw.inrot_fmts.contains(l.format) {
+        let inrot_height_ok = hw.max_rotation_pipe_width == 0
+            || l.src_rect.height() <= hw.max_rotation_pipe_width as f32;
+        if hw.has_inline_rot != 0 && hw.inrot_fmts.contains(l.format) && inrot_height_ok {
             using_inrot = true;
         } else if hw.has_rotator != 0 && (hw.rot_fmts.is_empty() || hw.rot_fmts.contains(l.format)) {
             // Offline rotator path

@@ -378,7 +378,12 @@ pub fn resource_prepare(
             }
             let rot90 = (l.transform_bits & 4) != 0;
             if rot90 {
-                if hw.has_inline_rot == 0 || (!hw.inrot_fmts.is_empty() && !hw.inrot_fmts.contains(l.format)) {
+                let inrot_height_ok = hw.max_rotation_pipe_width == 0
+                    || l.src_rect.height() <= hw.max_rotation_pipe_width as f32;
+                if hw.has_inline_rot == 0
+                    || (!hw.inrot_fmts.is_empty() && !hw.inrot_fmts.contains(l.format))
+                    || !inrot_height_ok
+                {
                     out.error = DisplayError_kErrorNotSupported;
                     return out.error;
                 }
@@ -559,6 +564,13 @@ pub fn resource_prepare(
             clipped_src.bottom = floor_nonneg_f32(clipped_src.bottom);
         }
         if !clipped_src.is_valid() {
+            out.error = DisplayError_kErrorNotSupported;
+            return out.error;
+        }
+        if rot90
+            && hw.max_rotation_pipe_width > 0
+            && clipped_src.height() > hw.max_rotation_pipe_width as f32
+        {
             out.error = DisplayError_kErrorNotSupported;
             return out.error;
         }
@@ -1055,5 +1067,110 @@ mod yuv_align_tests {
         assert_eq!(p0.top_ext, 2474);
         assert_eq!(p0.preload_x, 12);
         assert_eq!(p0.preload_y, 4);
+    }
+
+    #[test]
+    fn inline_rot_rejects_src_height_above_max_rotation_pipe_width() {
+        use crate::precheck::{
+            precheck_run, YasDispCaps, YasPrecheckIn, YasPrecheckLayerIn, YasPrecheckOut,
+        };
+
+        let mut hw = YasHwCoreCaps::default();
+        hw.num_vig_pipe = 2;
+        hw.num_dma_pipe = 4;
+        hw.num_blending_stages = 11;
+        hw.max_pipe_width = 5120;
+        hw.max_pipe_width_dma = 5120;
+        hw.max_scaler_pipe_width = 2560;
+        hw.max_mixer_width = 2560;
+        hw.max_rotation_pipe_width = 1088; // SM8735 DPU in_rot_maxheight
+        hw.max_scale_up = 20;
+        hw.max_scale_down = 4;
+        hw.inrot_max_downscale = 2.2;
+        hw.is_src_split = 1;
+        hw.has_qseed3 = 1;
+        hw.has_inline_rot = 1;
+        hw.vig_fmts.banks[0] = 1u64 << 12;   // kFormatRGBA8888Ubwc
+        hw.inrot_fmts.banks[0] = 1u64 << 12; // kFormatRGBA8888Ubwc
+
+        let disp = YasDispCaps {
+            mixer_w: 1280,
+            mixer_h: 2772,
+            fb_w: 1280,
+            fb_h: 2772,
+            max_mixer_stages: 11,
+            is_video_mode: 0,
+            is_primary: 1,
+            _pad: [0; 2],
+        };
+
+        // Case 1: Full-screen landscape game (2772x1280 ROT_90 -> 1280x2772).
+        // src_rect.height = 1280 > 1088 -> MUST fall back to GPU/CLIENT.
+        let mut pc_in = YasPrecheckIn::default();
+        pc_in.app_layer_count = 1;
+        pc_in.layers[0] = YasPrecheckLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 2772.0, 1280.0),
+            dst_rect: YasRect::new(0.0, 0.0, 1280.0, 2772.0),
+            format: 12,
+            buf_w: 2816,
+            buf_h: 1280,
+            transform_bits: 4, // ROT_90
+            ..Default::default()
+        };
+        let mut pc_out = YasPrecheckOut::default();
+        precheck_run(&hw, &disp, &pc_in, &mut pc_out);
+        assert_eq!(pc_out.unsupported_mask & 1, 1);
+
+        let mut pt = YasPipeTable::default();
+        pt.count = 1;
+        pt.pipes[0] = YasHwPipeCap {
+            pipe_id: 121,
+            pipe_idx: 1,
+            sub_block_type: SUBBLOCK_VIG,
+            pipe_type: PIPE_TYPE_VIG,
+            ..Default::default()
+        };
+        let mut pin = YasResPrepareIn::default();
+        pin.hw_layer_count = 1;
+        pin.mixer_w = 1280;
+        pin.mixer_h = 2772;
+        pin.fps = 120;
+        pin.max_sde_clk = 660_000_000;
+        pin.layers[0] = YasResLayerIn {
+            src_rect: YasRect::new(0.0, 0.0, 2772.0, 1280.0),
+            dst_rect: YasRect::new(0.0, 0.0, 1280.0, 2772.0),
+            format: 12,
+            transform_bits: 4, // ROT_90
+            bpp_x2: 8,
+            is_ubwc: 1,
+            buf_w: 2816,
+            buf_h: 1280,
+            ..Default::default()
+        };
+        let mut pout = YasResPrepareOut::default();
+        assert_eq!(
+            resource_prepare(&hw, &pt, &pin, &mut pout),
+            DisplayError_kErrorNotSupported
+        );
+
+        // Case 2: 1920x1080 ROT_90 (src_rect.height = 1080 <= 1088) -> MUST succeed.
+        pc_in.layers[0].src_rect = YasRect::new(0.0, 0.0, 1920.0, 1080.0);
+        pc_in.layers[0].dst_rect = YasRect::new(0.0, 0.0, 1080.0, 1920.0);
+        pc_in.layers[0].buf_w = 1920;
+        pc_in.layers[0].buf_h = 1080;
+        pc_out = YasPrecheckOut::default();
+        precheck_run(&hw, &disp, &pc_in, &mut pc_out);
+        assert_eq!(pc_out.unsupported_mask & 1, 0);
+
+        pin.layers[0].src_rect = YasRect::new(0.0, 0.0, 1920.0, 1080.0);
+        pin.layers[0].dst_rect = YasRect::new(0.0, 0.0, 1080.0, 1920.0);
+        pin.layers[0].buf_w = 1920;
+        pin.layers[0].buf_h = 1080;
+        pout = YasResPrepareOut::default();
+        assert_eq!(
+            resource_prepare(&hw, &pt, &pin, &mut pout),
+            DisplayError_kErrorNone
+        );
+        assert_eq!(pout.pipes[0].use_inline_rot, 1);
     }
 }
