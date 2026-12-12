@@ -1,0 +1,96 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara HW-DSP stack for SM8735 (Onyx).
+// Replaces the proprietary Dolby DAP/DMS userspace control plane with a
+// `#![no_std]` Rust core and zero-thread AIDL AudioEffect plugin driving the
+// Hexagon ADSP DAP module directly via Qualcomm GEF (`libqtigefar.so`).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_hwdsp_rs",
+    vendor: true,
+    edition: "2021",
+    crate_name: "yasvara_hwdsp",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    lints: "vendor",
+    clippy_lints: "vendor",
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_hwdsp_test",
+    crate_name: "yasvara_hwdsp",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libhwdapaidl_yasvara",
+    stem: "libhwdapaidl",
+    overrides: ["libhwdapaidl"],
+    relative_install_path: "soundfx",
+    vendor: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/hwdsp_aidl_effect.cpp",
+    ],
+    static_libs: [
+        "libyasvara_hwdsp_rs",
+    ],
+    shared_libs: [
+        "android.hardware.audio.effect-V2-ndk",
+        "android.hardware.common-V2-ndk",
+        "android.hardware.common.fmq-V1-ndk",
+        "android.media.audio.common.types-V3-ndk",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
+cc_library_shared {
+    name: "libdmshal",
+    vendor: true,
+    compile_multilib: "64",
+    lto: {
+        thin: true,
+    },
+    srcs: [
+        "cpp/dmshal_shim.cpp",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
