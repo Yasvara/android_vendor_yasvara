@@ -389,10 +389,10 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
   const bool unified = (disp->draw_method != sdm::kDrawDefault);
   std::shared_ptr<sdm::Fence> fallback_fence;
   if (unified && disp->type != sdm::kVirtual) {
-    // All planes on the same CRTC share the same K-1 output_fence (signals at K+2 when
-    // CRTC_SET_OUTPUT_FENCE_OFFSET == 1). Use the latest commit's release fence as the
-    // fallback for newly added / GPU->SDE-transitioning layers so buffers are never
-    // released prematurely (-1 or stale signaled fence) while DPU is still scanning out.
+    // All planes on the same CRTC share the same K-1 output_fence (signals at V_K on
+    // video-mode panels when buffer K-1 finishes scanout). Use the latest commit's release
+    // fence as the fallback for newly added / GPU->SDE-transitioning layers so buffers are
+    // never released prematurely (-1 or stale signaled fence) while DPU is still scanning out.
     fallback_fence = disp->last_commit_release_fence ? disp->last_commit_release_fence
                                                      : disp->cached_retire_fence;
   }
