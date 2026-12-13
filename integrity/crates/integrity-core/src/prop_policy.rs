@@ -67,7 +67,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 /// Fast 3-byte prefix filter covering 100% of properties Yasvara ever hides, overrides,
-/// or normalizes (`ro.`, `per`, `ini`, `sys`, `ser`, `ven`, `dev`).
+/// or normalizes (`ro.`, `per`, `ini`, `sys`, `ser`, `ven`, `dev`, `deb`, `yas`).
 #[inline]
 pub fn may_intercept(name: &[u8]) -> bool {
     if name.len() < 3 {
@@ -79,7 +79,8 @@ pub fn may_intercept(name: &[u8]) -> bool {
         b'i' => name[1] == b'n' && name[2] == b'i',
         b's' => (name[1] == b'y' && name[2] == b's') || (name[1] == b'e' && name[2] == b'r'),
         b'v' => name[1] == b'e' && name[2] == b'n',
-        b'd' => name[1] == b'e' && name[2] == b'v',
+        b'd' => name[1] == b'e' && (name[2] == b'v' || name[2] == b'b'),
+        b'y' => name[1] == b'a' && name[2] == b's',
         _ => false,
     }
 }
@@ -186,7 +187,7 @@ pub fn is_hidden_marker(name: &[u8]) -> bool {
                 _ => return false,
             }
         }
-        b'p' | b's' | b'i' | b'd' => {}
+        b'p' | b's' | b'i' | b'd' | b'y' => {}
         _ => return false,
     }
     if name[0] == b'r' && name[3] == b'y' {
@@ -264,7 +265,8 @@ pub fn boot_story_value_cstr(index: usize) -> Option<&'static [u8]> {
         7 => Some(b"enforcing\0"),
         9 => Some(b"encrypted\0"),
         10 => Some(b"stopped\0"),
-        11 | 12 | 13 | 14 | 15 => Some(b"mtp\0"),
+        11 | 12 | 14 | 15 | 16 => Some(b"mtp\0"),
+        13 => Some(b"0\0"),
         _ => None,
     }
 }
@@ -511,7 +513,7 @@ mod tests {
 
     #[test]
     fn boot_story_table_alignment() {
-        assert_eq!(BOOT_STORY.len(), 16);
+        assert_eq!(BOOT_STORY.len(), 17);
         for (i, &(k, v)) in BOOT_STORY.iter().enumerate() {
             assert!(may_intercept(k.as_bytes()), "may_intercept missed BOOT_STORY key: {k}");
             assert_eq!(find_boot_story(k.as_bytes()), Some(i));
@@ -551,8 +553,22 @@ mod tests {
         assert!(is_hidden_marker(b"dev.mnt.dev.mnt.scratch"));
         assert!(is_hidden_marker(b"dev.mnt.rootdisk.mnt.scratch"));
         assert!(is_hidden_marker(b"ro.boottime.yasvara_sessiond"));
+        assert!(is_hidden_marker(b"debug.yasvara.kaca_rt"));
+        assert!(is_hidden_marker(b"persist.sys.pentas.mode"));
+        assert!(is_hidden_marker(b"yasvara.alih.scan"));
+        assert!(is_hidden_marker(b"yasvara.lepas.start"));
+        assert!(is_hidden_marker(b"init.svc.vendor.yasvara-alsd"));
+        assert!(is_hidden_marker(b"init.svc_debug_pid.vendor.yasvara-alsd"));
+        assert!(is_hidden_marker(b"ro.boottime.vendor.yasvara-alsd"));
+        assert!(is_hidden_marker(b"init.svc.hentak_scan"));
+        assert!(is_hidden_marker(b"init.svc_debug_pid.hentak_scan"));
+        assert!(is_hidden_marker(b"ro.boottime.hentak_scan"));
+        assert!(is_hidden_marker(b"init.svc.lepasd"));
+        assert!(is_hidden_marker(b"init.svc_debug_pid.lepasd"));
+        assert!(is_hidden_marker(b"ro.boottime.lepasd"));
         assert!(!is_hidden_marker(b"ro.boottime.init"));
         assert!(!is_hidden_marker(b"dev.mnt.blk.data"));
+        assert!(!is_hidden_marker(b"debug.atrace.tags.enableflags"));
     }
 
     #[test]

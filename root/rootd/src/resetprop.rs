@@ -479,11 +479,13 @@ const SHADOW_PROP_CONTEXTS: &[(&str, bool)] = &[
     ("u:object_r:build_prop:s0", true),
     ("u:object_r:build_vendor_prop:s0", true),
     ("u:object_r:build_odm_prop:s0", true),
+    ("u:object_r:build_attestation_prop:s0", true),
     ("u:object_r:bootloader_prop:s0", false),
     ("u:object_r:system_prop:s0", false),
     ("u:object_r:shell_prop:s0", false),
     ("u:object_r:vold_status_prop:s0", false),
     ("u:object_r:usb_control_prop:s0", false),
+    ("u:object_r:ffs_control_prop:s0", false),
     ("u:object_r:vendor_usb_prop:s0", false),
     ("u:object_r:init_service_status_prop:s0", false),
     ("u:object_r:init_svc_debug_prop:s0", false),
@@ -499,11 +501,29 @@ fn cstr_to_str(bytes: &[u8]) -> &str {
     std::str::from_utf8(trimmed).unwrap_or("")
 }
 
+fn synthesize_bootloader_fallback(prop_dir: &Path) -> String {
+    let sku = get_prop_direct(prop_dir, "ro.boot.hardware.sku")
+        .filter(|s| !s.is_empty() && s != "unknown")
+        .or_else(|| {
+            get_prop_direct(prop_dir, "ro.boot.hardware")
+                .filter(|s| !s.is_empty() && s != "unknown")
+        });
+    let hwver = get_prop_direct(prop_dir, "ro.boot.hwversion")
+        .filter(|s| !s.is_empty() && s != "unknown");
+    match (sku, hwver) {
+        (Some(s), Some(h)) => format!("{s}-{h}"),
+        (Some(s), None) => format!("{s}-1.0"),
+        (None, Some(h)) => format!("ABL-{h}"),
+        (None, None) => "1.0".to_string(),
+    }
+}
+
 fn transform_prop_entries(
     live: &[(String, String)],
     stealth_on: bool,
     rkp_mfg: Option<&str>,
     boot_digest: Option<&str>,
+    bootloader_fallback: Option<&str>,
 ) -> (Vec<(String, String)>, bool) {
     use yasvara_integrity_core::prop_policy::{
         boot_story_value_cstr, build_identity_story_cstr, find_boot_story, is_boot_digest_prop,
@@ -552,6 +572,12 @@ fn transform_prop_entries(
                         if s != v.as_str() {
                             new_val = Some(s.to_string());
                         }
+                    }
+                }
+            } else if kb == b"ro.bootloader" && (v.is_empty() || v == "unknown") {
+                if let Some(bl) = bootloader_fallback {
+                    if !bl.is_empty() && bl != v.as_str() {
+                        new_val = Some(bl.to_string());
                     }
                 }
             }
@@ -619,6 +645,7 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
     };
     let boot_digest = get_prop_direct(prop_dir, contract::PROP_BOOT_DIGEST)
         .filter(|s| digest::is_canonical_hex(s.as_bytes()));
+    let bootloader_fallback = stealth_on.then(|| synthesize_bootloader_fallback(prop_dir));
 
     if !stealth_on && rkp_mfg.is_none() && boot_digest.is_none() {
         let _ = fs::write(SHADOW_PROPS_SWITCH, b"0");
@@ -651,8 +678,13 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
 
         // Base shadow (exempt apps & non-RKP contexts).
         let base_dest = shadow_dir.join(ctx);
-        let (base_entries, base_changed) =
-            transform_prop_entries(&live, stealth_on, None, boot_digest.as_deref());
+        let (base_entries, base_changed) = transform_prop_entries(
+            &live,
+            stealth_on,
+            None,
+            boot_digest.as_deref(),
+            bootloader_fallback.as_deref(),
+        );
         if base_changed {
             if write_shadow_area(&base_dest, area_len, &base_entries).is_ok() {
                 any_written = true;
@@ -665,8 +697,13 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
         if supports_rkp {
             let rkp_dest = shadow_dir.join(format!("{ctx}.rkp"));
             if let Some(mfg) = rkp_mfg.as_deref() {
-                let (rkp_entries, rkp_changed) =
-                    transform_prop_entries(&live, stealth_on, Some(mfg), boot_digest.as_deref());
+                let (rkp_entries, rkp_changed) = transform_prop_entries(
+                    &live,
+                    stealth_on,
+                    Some(mfg),
+                    boot_digest.as_deref(),
+                    bootloader_fallback.as_deref(),
+                );
                 if rkp_changed {
                     if write_shadow_area(&rkp_dest, area_len, &rkp_entries).is_ok() {
                         any_written = true;
@@ -783,5 +820,35 @@ mod tests {
         assert_eq!(live_after, 2);
         assert_eq!(area.get("ro.boot.verifiedbootstate").as_deref(), Some("green"));
         assert_eq!(area.get("ro.build.fingerprint").as_deref(), Some("google/oriole/oriole:15/AP3A"));
+    }
+
+    #[test]
+    fn shadow_transform_rewrites_unknown_bootloader_and_hides_rom_props() {
+        let live = vec![
+            ("ro.bootloader".to_string(), "unknown".to_string()),
+            ("ro.boot.verifiedbootstate".to_string(), "orange".to_string()),
+            ("debug.yasvara.kaca_rt".to_string(), "1".to_string()),
+            ("yasvara.alih.scan".to_string(), "1".to_string()),
+            ("persist.sys.pentas.mode".to_string(), "1".to_string()),
+            ("init.svc.lepasd".to_string(), "running".to_string()),
+            ("ro.product.model".to_string(), "25053PC47G".to_string()),
+        ];
+        let (out, changed) =
+            transform_prop_entries(&live, true, None, None, Some("onyx-7.19.0"));
+        assert!(changed);
+        assert!(out.contains(&("ro.bootloader".to_string(), "onyx-7.19.0".to_string())));
+        assert!(out.contains(&("ro.boot.verifiedbootstate".to_string(), "green".to_string())));
+        assert!(out.contains(&("ro.product.model".to_string(), "25053PC47G".to_string())));
+        assert!(!out.iter().any(|(k, _)| k == "debug.yasvara.kaca_rt"
+            || k == "yasvara.alih.scan"
+            || k == "persist.sys.pentas.mode"
+            || k == "init.svc.lepasd"));
+
+        // Non-unknown bootloader value must be preserved verbatim.
+        let real = vec![("ro.bootloader".to_string(), "onyx-7.19.0".to_string())];
+        let (out2, changed2) =
+            transform_prop_entries(&real, true, None, None, Some("fallback-1.0"));
+        assert!(!changed2);
+        assert_eq!(out2, real);
     }
 }

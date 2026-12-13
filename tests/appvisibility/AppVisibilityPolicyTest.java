@@ -187,6 +187,24 @@ public final class AppVisibilityPolicyTest {
                 YasvaraTabirPolicy.isDevConcealedGlobalKey("adb_wifi_enabled"));
         check("devKey: development_settings_enabled matched",
                 YasvaraTabirPolicy.isDevConcealedGlobalKey("development_settings_enabled"));
+        check("devKey: stay_on_while_plugged_in matched",
+                YasvaraTabirPolicy.isDevConcealedGlobalKey("stay_on_while_plugged_in"));
+        check("devKey: wait_for_debugger matched",
+                YasvaraTabirPolicy.isDevConcealedGlobalKey("wait_for_debugger"));
+        check("devKey: adb_allowed_connection_time matched",
+                YasvaraTabirPolicy.isDevConcealedGlobalKey("adb_allowed_connection_time"));
+        check("devKey: debug_app matched",
+                YasvaraTabirPolicy.isDevConcealedGlobalKey("debug_app"));
+        check("devKey: verifier_verify_adb_installs matched",
+                YasvaraTabirPolicy.isDevConcealedGlobalKey("verifier_verify_adb_installs"));
+        check("devVal: adb_enabled -> 0",
+                "0".equals(YasvaraTabirPolicy.getConcealedDevGlobalValue("adb_enabled")));
+        check("devVal: verifier_verify_adb_installs -> 1",
+                "1".equals(YasvaraTabirPolicy.getConcealedDevGlobalValue("verifier_verify_adb_installs")));
+        check("devVal: adb_allowed_connection_time -> null",
+                YasvaraTabirPolicy.getConcealedDevGlobalValue("adb_allowed_connection_time") == null);
+        check("devVal: debug_app -> null",
+                YasvaraTabirPolicy.getConcealedDevGlobalValue("debug_app") == null);
         check("devKey: animator_duration_scale ignored",
                 !YasvaraTabirPolicy.isDevConcealedGlobalKey("animator_duration_scale"));
         check("devKey: null ignored",
