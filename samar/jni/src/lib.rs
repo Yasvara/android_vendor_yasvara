@@ -4,9 +4,9 @@
 //! JNI surface of the Samar policy for `com.android.server.yasvara.samar.SamarNative`.
 //! One policy per process; every call takes its lock briefly and never panics across the FFI.
 
-use jni::objects::{JClass, JDoubleArray, JFloatArray, JIntArray, JObject, JString};
+use jni::objects::{JClass, JDoubleArray, JFloatArray, JIntArray, JObjectArray, JString};
 use jni::sys::{jboolean, jdouble, jdoubleArray, jfloat, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
-use jni::JNIEnv;
+use jni::{Env, EnvUnowned, Outcome};
 use samar::geo;
 use samar::motion::{Source, Speed};
 use samar::policy::{Mode, Policy, Target};
@@ -21,11 +21,22 @@ fn policy() -> MutexGuard<'static, Policy> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn string(env: &mut JNIEnv, s: &JString) -> String {
+fn with_env_or<'l, T>(
+    mut env: EnvUnowned<'l>,
+    fallback: T,
+    f: impl FnOnce(&mut Env<'l>) -> T,
+) -> T {
+    match env.with_env(|e| -> jni::errors::Result<T> { Ok(f(e)) }).into_outcome() {
+        Outcome::Ok(v) => v,
+        _ => fallback,
+    }
+}
+
+fn string(env: &Env, s: &JString) -> String {
     if s.is_null() {
         return String::new();
     }
-    env.get_string(s).map(Into::into).unwrap_or_default()
+    s.try_to_string(env).unwrap_or_default()
 }
 
 fn jbool(b: bool) -> jboolean {
@@ -36,26 +47,26 @@ fn jbool(b: bool) -> jboolean {
     }
 }
 
-fn new_string(env: &mut JNIEnv, s: &str) -> jstring {
+fn new_string(env: &mut Env, s: &str) -> jstring {
     env.new_string(s).map(|j| j.into_raw()).unwrap_or(std::ptr::null_mut())
 }
 
-fn string_array(env: &mut JNIEnv, items: &[String]) -> jobjectArray {
-    let Ok(array) = env.new_object_array(items.len() as i32, "java/lang/String", JObject::null()) else {
+fn string_array(env: &mut Env, items: &[String]) -> jobjectArray {
+    let Ok(array) = JObjectArray::<JString>::new(env, items.len(), JString::null()) else {
         return std::ptr::null_mut();
     };
     for (i, item) in items.iter().enumerate() {
         let Ok(s) = env.new_string(item) else { return std::ptr::null_mut() };
-        if env.set_object_array_element(&array, i as i32, s).is_err() {
+        if array.set_element(env, i, &s).is_err() {
             return std::ptr::null_mut();
         }
     }
     array.into_raw()
 }
 
-fn double_array(env: &mut JNIEnv, values: &[f64]) -> jdoubleArray {
-    match env.new_double_array(values.len() as i32) {
-        Ok(a) if env.set_double_array_region(&a, 0, values).is_ok() => a.into_raw(),
+fn double_array(env: &mut Env, values: &[f64]) -> jdoubleArray {
+    match JDoubleArray::new(env, values.len()) {
+        Ok(a) if a.set_region(env, 0, values).is_ok() => a.into_raw(),
         _ => std::ptr::null_mut(),
     }
 }
@@ -66,58 +77,68 @@ fn app_id(id: jint) -> u32 {
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeDecode<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     text: JString<'l>,
 ) -> jboolean {
-    let text = string(&mut env, &text);
-    jbool(policy().decode(&text))
+    with_env_or(env, JNI_FALSE, |env| {
+        let text = string(env, &text);
+        jbool(policy().decode(&text))
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeEncode<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> jstring {
-    let text = policy().encode();
-    new_string(&mut env, &text)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let text = policy().encode();
+        new_string(env, &text)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeDump<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> jstring {
-    let text = policy().dump();
-    new_string(&mut env, &text)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let text = policy().dump();
+        new_string(env, &text)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeBind<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     pkg: JString<'l>,
     id: jint,
 ) {
-    let pkg = string(&mut env, &pkg);
-    if !pkg.is_empty() {
-        policy().bind(&pkg, app_id(id));
-    }
+    with_env_or(env, (), |env| {
+        let pkg = string(env, &pkg);
+        if !pkg.is_empty() {
+            policy().bind(&pkg, app_id(id));
+        }
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeUnbind<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     pkg: JString<'l>,
 ) {
-    let pkg = string(&mut env, &pkg);
-    policy().unbind(&pkg);
+    with_env_or(env, (), |env| {
+        let pkg = string(env, &pkg);
+        policy().unbind(&pkg);
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetExempt(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     id: jint,
     exempt: jboolean,
@@ -128,7 +149,7 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeS
 /// 0 real, 1 global, 2 the app's own profile.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeResolve(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     id: jint,
     emergency: jboolean,
@@ -144,29 +165,31 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeR
 /// bearing, bearing accuracy; absent fields are NaN. False when the app sees the real location.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeFix<'l>(
-    env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     id: jint,
     emergency: jboolean,
     source: jint,
     out: JDoubleArray<'l>,
 ) -> jboolean {
-    let Some(f) = policy().fix(app_id(id), emergency != JNI_FALSE, Source::from_u8(source as u8)) else {
-        return JNI_FALSE;
-    };
-    let o = |v: Option<f32>| v.map(f64::from).unwrap_or(f64::NAN);
-    let values = [
-        f.lat,
-        f.lng,
-        f.altitude.unwrap_or(f64::NAN),
-        f.accuracy as f64,
-        o(f.vertical_accuracy),
-        o(f.speed),
-        o(f.speed_accuracy),
-        o(f.bearing),
-        o(f.bearing_accuracy),
-    ];
-    jbool(env.set_double_array_region(&out, 0, &values).is_ok())
+    with_env_or(env, JNI_FALSE, |env| {
+        let Some(f) = policy().fix(app_id(id), emergency != JNI_FALSE, Source::from_u8(source as u8)) else {
+            return JNI_FALSE;
+        };
+        let o = |v: Option<f32>| v.map(f64::from).unwrap_or(f64::NAN);
+        let values = [
+            f.lat,
+            f.lng,
+            f.altitude.unwrap_or(f64::NAN),
+            f.accuracy as f64,
+            o(f.vertical_accuracy),
+            o(f.speed),
+            o(f.speed_accuracy),
+            o(f.bearing),
+            o(f.bearing_accuracy),
+        ];
+        jbool(out.set_region(env, 0, &values).is_ok())
+    })
 }
 
 /// Writes up to ids.length satellites: ids[i] = constellation << 24 | used << 16 | svid and four
@@ -174,7 +197,7 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeF
 /// the app sees the real sky.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSky<'l>(
-    env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     id: jint,
     emergency: jboolean,
@@ -182,27 +205,29 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeS
     ids: JIntArray<'l>,
     values: JFloatArray<'l>,
 ) -> jint {
-    let Some(sats) = policy().sky(app_id(id), emergency != JNI_FALSE, now_ns) else {
-        return -1;
-    };
-    let cap = env.get_array_length(&ids).unwrap_or(0).max(0) as usize;
-    let cap = cap.min(env.get_array_length(&values).unwrap_or(0).max(0) as usize / 4);
-    let n = sats.len().min(cap);
-    let mut id_buf = Vec::with_capacity(n);
-    let mut value_buf = Vec::with_capacity(n * 4);
-    for s in &sats[..n] {
-        id_buf.push(((s.constellation as i32) << 24) | ((s.used_in_fix as i32) << 16) | s.svid as i32);
-        value_buf.extend_from_slice(&[s.cn0, s.elevation, s.azimuth, s.carrier_hz]);
-    }
-    if env.set_int_array_region(&ids, 0, &id_buf).is_err() || env.set_float_array_region(&values, 0, &value_buf).is_err() {
-        return -1;
-    }
-    n as jint
+    with_env_or(env, -1, |env| {
+        let Some(sats) = policy().sky(app_id(id), emergency != JNI_FALSE, now_ns) else {
+            return -1;
+        };
+        let cap = ids.len(env).unwrap_or(0);
+        let cap = cap.min(values.len(env).unwrap_or(0) / 4);
+        let n = sats.len().min(cap);
+        let mut id_buf = Vec::with_capacity(n);
+        let mut value_buf = Vec::with_capacity(n * 4);
+        for s in &sats[..n] {
+            id_buf.push(((s.constellation as i32) << 24) | ((s.used_in_fix as i32) << 16) | s.svid as i32);
+            value_buf.extend_from_slice(&[s.cn0, s.elevation, s.azimuth, s.carrier_hz]);
+        }
+        if ids.set_region(env, 0, &id_buf).is_err() || values.set_region(env, 0, &value_buf).is_err() {
+            return -1;
+        }
+        n as jint
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeLayers(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     id: jint,
 ) -> jint {
@@ -211,7 +236,7 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeL
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeStep(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     now_ns: jlong,
 ) {
@@ -221,7 +246,7 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeS
 /// Bit 0 any override active, 1 something moving, 2 any layer active, 3 global switch on.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeState(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
 ) -> jint {
     let p = policy();
@@ -230,7 +255,7 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeS
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetGlobalOn(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     on: jboolean,
 ) {
@@ -240,140 +265,162 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeS
 /// Returns the implied jump speed in m/s, or NaN for an invalid point.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativePlace<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
     lat: jdouble,
     lng: jdouble,
     now_ns: jlong,
 ) -> jdouble {
-    let target = string(&mut env, &target);
-    policy().place(&target, lat, lng, now_ns).unwrap_or(f64::NAN)
+    with_env_or(env, f64::NAN, |env| {
+        let target = string(env, &target);
+        policy().place(&target, lat, lng, now_ns).unwrap_or(f64::NAN)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetAltitude<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
     altitude: jdouble,
 ) {
-    let target = string(&mut env, &target);
-    policy().set_altitude(&target, altitude);
+    with_env_or(env, (), |env| {
+        let target = string(env, &target);
+        policy().set_altitude(&target, altitude);
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetJoystick<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
     x: jfloat,
     y: jfloat,
 ) {
-    let target = string(&mut env, &target);
-    if x.is_finite() && y.is_finite() {
-        policy().set_joystick(&target, x as f64, y as f64);
-    }
+    with_env_or(env, (), |env| {
+        let target = string(env, &target);
+        if x.is_finite() && y.is_finite() {
+            policy().set_joystick(&target, x as f64, y as f64);
+        }
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetSpeed<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
     preset: jint,
 ) {
-    let target = string(&mut env, &target);
-    policy().set_speed(&target, Speed::from_u8(preset as u8));
+    with_env_or(env, (), |env| {
+        let target = string(env, &target);
+        policy().set_speed(&target, Speed::from_u8(preset as u8));
+    });
 }
 
 /// lat, lng, altitude, speed, heading, speed preset, has place (1/0); null for an unknown app.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativePosition<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
 ) -> jdoubleArray {
-    let target = string(&mut env, &target);
-    let Some(p) = policy().position(&target) else { return std::ptr::null_mut() };
-    let values = [p.lat, p.lng, p.altitude, p.speed, p.heading, p.speed_preset as u8 as f64, p.has_place as u8 as f64];
-    double_array(&mut env, &values)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let target = string(env, &target);
+        let Some(p) = policy().position(&target) else { return std::ptr::null_mut() };
+        let values = [p.lat, p.lng, p.altitude, p.speed, p.heading, p.speed_preset as u8 as f64, p.has_place as u8 as f64];
+        double_array(env, &values)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeMode<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     pkg: JString<'l>,
 ) -> jint {
-    let pkg = string(&mut env, &pkg);
-    policy().mode(&pkg) as jint
+    with_env_or(env, 0, |env| {
+        let pkg = string(env, &pkg);
+        policy().mode(&pkg) as jint
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetMode<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     pkg: JString<'l>,
     mode: jint,
 ) {
-    let pkg = string(&mut env, &pkg);
-    policy().set_mode(&pkg, Mode::from_u8(mode as u8));
+    with_env_or(env, (), |env| {
+        let pkg = string(env, &pkg);
+        policy().set_mode(&pkg, Mode::from_u8(mode as u8));
+    });
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeSetLayers<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
     mask: jint,
     value: jint,
 ) {
-    let target = string(&mut env, &target);
-    policy().set_layers(&target, mask as u32, value as u32);
+    with_env_or(env, (), |env| {
+        let target = string(env, &target);
+        policy().set_layers(&target, mask as u32, value as u32);
+    });
 }
 
 /// mask << 32 | value of a target's layer override; global reports all bits as set in the mask.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeLayerOverride<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     target: JString<'l>,
 ) -> jlong {
-    let target = string(&mut env, &target);
-    let (mask, value) = policy().layer_override(&target);
-    ((mask as jlong) << 32) | value as jlong
+    with_env_or(env, 0, |env| {
+        let target = string(env, &target);
+        let (mask, value) = policy().layer_override(&target);
+        ((mask as jlong) << 32) | value as jlong
+    })
 }
 
 /// One entry per configured app: "package\tmode\tmask\tvalue".
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeConfiguredApps<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> jobjectArray {
-    let apps: Vec<String> = policy()
-        .configured_apps()
-        .into_iter()
-        .map(|(pkg, mode, mask, value)| format!("{pkg}\t{}\t{mask}\t{value}", mode as u8))
-        .collect();
-    string_array(&mut env, &apps)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let apps: Vec<String> = policy()
+            .configured_apps()
+            .into_iter()
+            .map(|(pkg, mode, mask, value)| format!("{pkg}\t{}\t{mask}\t{value}", mode as u8))
+            .collect();
+        string_array(env, &apps)
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeAddPlace<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     name: JString<'l>,
     lat: jdouble,
     lng: jdouble,
 ) -> jboolean {
-    let name = string(&mut env, &name);
-    jbool(policy().add_place(&name, lat, lng))
+    with_env_or(env, JNI_FALSE, |env| {
+        let name = string(env, &name);
+        jbool(policy().add_place(&name, lat, lng))
+    })
 }
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeRemovePlace(
-    _: JNIEnv,
+    _: EnvUnowned,
     _: JClass,
     index: jint,
 ) -> jboolean {
@@ -382,35 +429,41 @@ pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeR
 
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativePlaceNames<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> jobjectArray {
-    let names: Vec<String> = policy().places().iter().map(|p| p.name.clone()).collect();
-    string_array(&mut env, &names)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let names: Vec<String> = policy().places().iter().map(|p| p.name.clone()).collect();
+        string_array(env, &names)
+    })
 }
 
 /// Saved place coordinates, lat/lng interleaved.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativePlaceCoords<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> jdoubleArray {
-    let coords: Vec<f64> = policy().places().iter().flat_map(|p| [p.lat, p.lng]).collect();
-    double_array(&mut env, &coords)
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let coords: Vec<f64> = policy().places().iter().flat_map(|p| [p.lat, p.lng]).collect();
+        double_array(env, &coords)
+    })
 }
 
 /// [lat, lng] or null.
 #[no_mangle]
 pub extern "system" fn Java_com_android_server_yasvara_samar_SamarNative_nativeParse<'l>(
-    mut env: JNIEnv<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
     text: JString<'l>,
     ref_lat: jdouble,
     ref_lng: jdouble,
 ) -> jdoubleArray {
-    let text = string(&mut env, &text);
-    match geo::parse(&text, ref_lat, ref_lng) {
-        Some((lat, lng)) => double_array(&mut env, &[lat, lng]),
-        None => std::ptr::null_mut(),
-    }
+    with_env_or(env, std::ptr::null_mut(), |env| {
+        let text = string(env, &text);
+        match geo::parse(&text, ref_lat, ref_lng) {
+            Some((lat, lng)) => double_array(env, &[lat, lng]),
+            None => std::ptr::null_mut(),
+        }
+    })
 }
