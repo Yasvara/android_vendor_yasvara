@@ -22,7 +22,9 @@
 
 #pragma once
 
+#include <atomic>
 #include <log/log.h>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -322,6 +324,24 @@ class AidlComposerClient : public BnComposerClient,
     Error presentDisplay(int64_t display, shared_ptr<Fence> *presentFence);
 
     void reset() { mWriter->reset(); }
+    void clearPendingDisplayBrightness(int64_t display) {
+      std::lock_guard<std::mutex> lock(mBrightnessMutex);
+      mPendingBrightness.erase(display);
+      mHasPendingBrightness.store(!mPendingBrightness.empty(), std::memory_order_release);
+      mOffDisplays.erase(display);
+    }
+    bool setDisplayPowerOff(int64_t display, bool off) {
+      std::lock_guard<std::mutex> lock(mBrightnessMutex);
+      const bool was_off = (mOffDisplays.find(display) != mOffDisplays.end());
+      if (off) {
+        mOffDisplays.insert(display);
+        mPendingBrightness.erase(display);
+        mHasPendingBrightness.store(!mPendingBrightness.empty(), std::memory_order_release);
+      } else {
+        mOffDisplays.erase(display);
+      }
+      return was_off;
+    }
 
    private:
     template <typename field, typename... Args, typename... prototypeParams>
@@ -401,7 +421,10 @@ class AidlComposerClient : public BnComposerClient,
     AidlComposerClient &mClient;
     std::unique_ptr<ComposerServiceWriter> mWriter;
     int32_t mCommandIndex;
+    std::mutex mBrightnessMutex;
+    std::atomic<bool> mHasPendingBrightness{false};
     std::unordered_map<int64_t, float> mPendingBrightness;
+    std::unordered_set<int64_t> mOffDisplays;
 
     // Buffer cache impl
     enum class BufferCache {
@@ -447,6 +470,7 @@ class AidlComposerClient : public BnComposerClient,
   std::shared_ptr<IComposerCallback> callback_ = nullptr;
   std::mutex m_command_mutex_;
   std::mutex m_display_data_mutex_;
+  std::mutex m_power_mode_mutex_;
   std::unique_ptr<CommandEngine> mCommandEngine;
   std::function<void()> mOnClientDestroyed;
   std::unordered_map<sdm::Display, DisplayData> mDisplayData;

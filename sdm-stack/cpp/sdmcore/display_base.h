@@ -499,6 +499,7 @@ class DisplayBase : public DisplayInterface, public CompManagerEventHandler {
   bool unified_draw_supported_ = false;  // Disabled by default (kDrawDefault) unless opt-in via property.
   bool validated_ = false;  // display validation status based on sideband events driver events etc.
   shared_ptr<Fence> retire_fence_ = nullptr;
+  bool retire_fence_timed_out_ = false;
   DisplayDrawMethod draw_method_ = kDrawDefault;
   bool noise_disable_prop_ = false;
   NoiseLayerConfig noise_layer_info_ = {};

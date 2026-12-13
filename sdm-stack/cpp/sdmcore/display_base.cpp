@@ -1960,6 +1960,7 @@ void DisplayBase::CleanupOnError() {
 DisplayError DisplayBase::PostCommit() {
   DTRACE_SCOPED();
   idle_hint_set_ = false;
+  retire_fence_timed_out_ = false;
   // Store retire fence to track commit start.
   CacheRetireFence();
   if (secure_event_ == kSecureDisplayEnd || secure_event_ == kTUITransitionEnd ||
@@ -3153,8 +3154,11 @@ DisplayError DisplayBase::GetRefreshRateRange(uint32_t *min_refresh_rate,
 DisplayError DisplayBase::HandlePendingVSyncEnable(const shared_ptr<Fence> &retire_fence) {
   if (vsync_enable_pending_) {
     // Retire fence signalling confirms that CRTC enabled, hence wait for retire fence before
-    // we enable vsync
-    Fence::Wait(retire_fence_);
+    // we enable vsync (bounded timeout so CommitThread never stalls indefinitely).
+    if (retire_fence && Fence::Wait(retire_fence, 500) != 0) {
+      DLOGW("Timed out waiting for retire_fence before enabling pending vsync");
+      retire_fence_timed_out_ = true;
+    }
 
     DisplayError error = SetVSyncStateLocked(true /* enable */);
     if (error != kErrorNone) {

@@ -205,6 +205,9 @@ ScopedAStatus AidlComposerClient::createVirtualDisplay(int32_t in_width, int32_t
 
     auto dpy = mDisplayData.emplace(static_cast<sdm::Display>(display), DisplayData(true)).first;
     dpy->second.OutputBuffers.resize(in_output_buffer_slot_count);
+    if (mCommandEngine) {
+      mCommandEngine->clearPendingDisplayBrightness(static_cast<int64_t>(display));
+    }
 
     aidl_return->display = display;
     aidl_return->format = in_format_hint;
@@ -256,6 +259,9 @@ ScopedAStatus AidlComposerClient::destroyVirtualDisplay(int64_t in_display) {
     std::lock_guard<std::mutex> lock(m_display_data_mutex_);
 
     mDisplayData.erase(in_display);
+    if (mCommandEngine) {
+      mCommandEngine->clearPendingDisplayBrightness(in_display);
+    }
     if (in_display >= 0 && in_display < YAS_BUF_CACHE_DISPLAYS) {
       yas_buf_cache_clear_display(&mBufCache, static_cast<uint32_t>(in_display));
     }
@@ -919,16 +925,34 @@ ScopedAStatus AidlComposerClient::setDisplayedContentSamplingEnabled(
 }
 
 ScopedAStatus AidlComposerClient::setPowerMode(int64_t in_display, PowerMode in_mode) {
+  std::lock_guard<std::mutex> power_lock(m_power_mode_mutex_);
+  bool was_off = false;
   {
     std::lock_guard<std::mutex> lock(m_display_data_mutex_);
     if (mDisplayData.find(in_display) == mDisplayData.end()) {
       return TO_BINDER_STATUS(INT32(Error::BadDisplay));
     }
+    if (in_mode != PowerMode::OFF && mCommandEngine) {
+      was_off = mCommandEngine->setDisplayPowerOff(in_display, false);
+    }
   }
 
   auto error = lifecycle_->SetPowerMode(in_display, static_cast<int32_t>(in_mode));
   if (error != sdm::kErrorNone) {
+    if (in_mode != PowerMode::OFF && was_off) {
+      std::lock_guard<std::mutex> lock(m_display_data_mutex_);
+      if (mCommandEngine && mDisplayData.find(in_display) != mDisplayData.end()) {
+        mCommandEngine->setDisplayPowerOff(in_display, true);
+      }
+    }
     return TO_BINDER_STATUS(INT32(Error::BadParameter));
+  }
+
+  if (in_mode == PowerMode::OFF) {
+    std::lock_guard<std::mutex> lock(m_display_data_mutex_);
+    if (mCommandEngine && mDisplayData.find(in_display) != mDisplayData.end()) {
+      mCommandEngine->setDisplayPowerOff(in_display, true);
+    }
   }
 
   return TO_BINDER_STATUS(INT32(Error::None));
@@ -985,6 +1009,9 @@ void AidlComposerClient::OnHotplug(uint64_t in_display, bool in_connected) {
   if (in_connected) {
     std::lock_guard<std::mutex> lock_d(m_display_data_mutex_);
     mDisplayData.emplace(in_display, DisplayData(false));
+    if (mCommandEngine) {
+      mCommandEngine->clearPendingDisplayBrightness(static_cast<int64_t>(in_display));
+    }
   }
 
   callback_->onHotplug(in_display, in_connected);
@@ -1001,6 +1028,9 @@ void AidlComposerClient::OnHotplug(uint64_t in_display, bool in_connected) {
     std::lock_guard<std::mutex> lock(m_command_mutex_);
     std::lock_guard<std::mutex> lock_d(m_display_data_mutex_);
     mDisplayData.erase(in_display);
+    if (mCommandEngine) {
+      mCommandEngine->clearPendingDisplayBrightness(static_cast<int64_t>(in_display));
+    }
     if (in_display >= 0 && in_display < YAS_BUF_CACHE_DISPLAYS) {
       yas_buf_cache_clear_display(&mBufCache, static_cast<uint32_t>(in_display));
     }
@@ -1097,12 +1127,34 @@ Error AidlComposerClient::CommandEngine::execute(const std::vector<DisplayComman
       if (std::isnan(brightness) || brightness > 1.0f ||
           (brightness < 0.0f && brightness != -1.0f)) {
         writeError("executeSetDisplayBrightness", Error::BadParameter);
-      } else if (has_frame_commit) {
-        mPendingBrightness[displayCmd.display] = brightness;
       } else {
-        mPendingBrightness.erase(displayCmd.display);
-        ExecuteCommand(displayCmd.brightness, &CommandEngine::executeSetDisplayBrightness,
-                       displayCmd.display, *displayCmd.brightness);
+        bool display_valid = false;
+        bool execute_now = false;
+        {
+          std::lock_guard<std::mutex> data_lock(mClient.m_display_data_mutex_);
+          display_valid =
+              (mClient.mDisplayData.find(displayCmd.display) != mClient.mDisplayData.end());
+          if (display_valid) {
+            std::lock_guard<std::mutex> lock(mBrightnessMutex);
+            if (mOffDisplays.find(displayCmd.display) != mOffDisplays.end()) {
+              mPendingBrightness.erase(displayCmd.display);
+              mHasPendingBrightness.store(!mPendingBrightness.empty(), std::memory_order_release);
+            } else if (has_frame_commit) {
+              mPendingBrightness[displayCmd.display] = brightness;
+              mHasPendingBrightness.store(true, std::memory_order_release);
+            } else {
+              mPendingBrightness.erase(displayCmd.display);
+              mHasPendingBrightness.store(!mPendingBrightness.empty(), std::memory_order_release);
+              execute_now = true;
+            }
+          }
+        }
+        if (!display_valid) {
+          writeError("executeSetDisplayBrightness", Error::BadDisplay);
+        } else if (execute_now) {
+          ExecuteCommand(displayCmd.brightness, &CommandEngine::executeSetDisplayBrightness,
+                         displayCmd.display, *displayCmd.brightness);
+        }
       }
     }
     for (const auto &layerCmd : displayCmd.layers) {
@@ -1276,12 +1328,20 @@ void AidlComposerClient::CommandEngine::executeSetDisplayBrightness(
 }
 
 void AidlComposerClient::CommandEngine::flushPendingDisplayBrightness(int64_t display) {
-  auto it = mPendingBrightness.find(display);
-  if (it == mPendingBrightness.end()) {
+  if (!mHasPendingBrightness.load(std::memory_order_acquire)) {
     return;
   }
-  const float brightness = it->second;
-  mPendingBrightness.erase(it);
+  float brightness = 0.0f;
+  {
+    std::lock_guard<std::mutex> lock(mBrightnessMutex);
+    auto it = mPendingBrightness.find(display);
+    if (it == mPendingBrightness.end()) {
+      return;
+    }
+    brightness = it->second;
+    mPendingBrightness.erase(it);
+    mHasPendingBrightness.store(!mPendingBrightness.empty(), std::memory_order_release);
+  }
   auto err = mClient.settings_->SetDisplayBrightness(display, brightness, true);
   if (err != sdm::kErrorNone) {
     writeError("executeSetDisplayBrightness", Error::BadConfig);
@@ -1368,6 +1428,9 @@ void AidlComposerClient::CommandEngine::executePresentOrValidateDisplay(
     }
     // perform post present display.
     postPresentDisplay(display, &presentFence);
+    if (status == sdm::kErrorNone || status == sdm::kErrorNeedsCommit) {
+      flushPendingDisplayBrightness(display);
+    }
   }
 }
 
@@ -1380,13 +1443,14 @@ void AidlComposerClient::CommandEngine::executeAcceptDisplayChanges(int64_t disp
 
 Error AidlComposerClient::CommandEngine::presentDisplay(int64_t display,
                                                         shared_ptr<Fence> *presentFence) {
-  flushPendingDisplayBrightness(display);
   auto err = mClient.drawcycle_->PresentDisplay(display, presentFence);
   if (err != sdm::kErrorNone) {
     return Error::BadConfig;
   }
 
-  return postPresentDisplay(display, presentFence);
+  auto post_err = postPresentDisplay(display, presentFence);
+  flushPendingDisplayBrightness(display);
+  return post_err;
 }
 
 void AidlComposerClient::CommandEngine::executePresentDisplay(int64_t display) {

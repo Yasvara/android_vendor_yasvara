@@ -387,6 +387,7 @@ class DisplayBuiltIn : public DisplayBase,
   float level_remainder_ = 0.0f;
   float cached_brightness_ = 0.0f;
   bool pending_brightness_ = false;
+  bool awaiting_retire_fence_for_brightness_ = false;
   recursive_mutex brightness_lock_;
   vector<LayerRect> left_frame_roi_ = {};
   vector<LayerRect> right_frame_roi_ = {};

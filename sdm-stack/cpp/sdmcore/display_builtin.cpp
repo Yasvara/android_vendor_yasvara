@@ -1530,13 +1530,30 @@ DisplayError DisplayBuiltIn::CommitLocked(LayerStack *layer_stack) {
 DisplayError DisplayBuiltIn::PostCommit() {
   DisplayError err = kErrorNone;
   DisplayBase::PostCommit();
-  // Mutex scope
+  bool need_brightness = false;
   {
     lock_guard<recursive_mutex> obj(brightness_lock_);
-    if (pending_brightness_) {
-      Fence::Wait(retire_fence_);
-      err = SetPanelBrightness(cached_brightness_, true);
-      pending_brightness_ = false;
+    need_brightness = pending_brightness_;
+    if (need_brightness) {
+      awaiting_retire_fence_for_brightness_ = true;
+    }
+  }
+  if (need_brightness) {
+    if (!retire_fence_timed_out_) {
+      if (Fence::Wait(retire_fence_, 500) != 0) {
+        DLOGW("Timed out waiting for retire_fence before applying pending brightness");
+      }
+    }
+    // Mutex scope
+    {
+      lock_guard<recursive_mutex> obj(brightness_lock_);
+      awaiting_retire_fence_for_brightness_ = false;
+      if (pending_brightness_) {
+        err = SetPanelBrightness(cached_brightness_, true);
+        if (err != kErrorDeferred) {
+          pending_brightness_ = false;
+        }
+      }
     }
   }
   if (err == kErrorNone) {
@@ -1792,6 +1809,12 @@ DisplayError DisplayBuiltIn::SetPanelBrightness(float brightness, bool return_er
     if (brightness != -1.0f && !(0.0f <= brightness && brightness <= 1.0f)) {
       DLOGE("Bad brightness value = %f", brightness);
       return kErrorParameters;
+    }
+
+    if (awaiting_retire_fence_for_brightness_) {
+      cached_brightness_ = brightness;
+      pending_brightness_ = true;
+      return return_error ? kErrorDeferred : kErrorNone;
     }
 
     // -1.0f = off, 0.0f = min, 1.0f = max
