@@ -16,6 +16,10 @@ pub const ROLE_NONE: i32 = 0;
 pub const ROLE_APP: i32 = 1 << 0;
 pub const ROLE_COLLECTOR: i32 = 1 << 1;
 pub const ROLE_RKP_MFG_EXEMPT: i32 = 1 << 2;
+/// Play Store (`com.android.vending*`): keeps stock host identity (matching Java
+/// `YasvaraSpoofEngine` `!isVending`) while preserving `android-build` user/host alignment
+/// and read access to PIF staging toggles.
+pub const ROLE_VENDING: i32 = 1 << 3;
 
 /// One-pass resolution verdict for `__system_property_read_callback` / `__system_property_serial`.
 #[repr(u32)]
@@ -98,13 +102,16 @@ pub fn cmdline_is_placeholder(n: &[u8]) -> bool {
     contains_subslice(n, b"app_process")
 }
 
+pub fn cmdline_is_vending(n: &[u8]) -> bool {
+    bytes_eq(n, b"com.android.vending") || starts_with(n, b"com.android.vending.")
+}
+
 pub fn cmdline_is_collector(n: &[u8]) -> bool {
     bytes_eq(n, b"com.google.android.gms")
         || starts_with(n, b"com.google.android.gms.")
         || bytes_eq(n, b"com.google.android.gsf")
         || starts_with(n, b"com.google.process.g")
-        || bytes_eq(n, b"com.android.vending")
-        || starts_with(n, b"com.android.vending.")
+        || cmdline_is_vending(n)
 }
 
 pub fn cmdline_is_rkp_mfg_exempt(n: &[u8]) -> bool {
@@ -129,6 +136,9 @@ pub fn classify_app_cmdline(name: &[u8]) -> i32 {
     let mut role = ROLE_APP;
     if cmdline_is_collector(name) {
         role |= ROLE_COLLECTOR;
+    }
+    if cmdline_is_vending(name) {
+        role |= ROLE_VENDING;
     }
     if cmdline_is_rkp_mfg_exempt(name) {
         role |= ROLE_RKP_MFG_EXEMPT;
@@ -594,6 +604,10 @@ mod tests {
         assert_eq!(
             classify_app_cmdline(b"com.google.android.gms.unstable"),
             ROLE_APP | ROLE_COLLECTOR
+        );
+        assert_eq!(
+            classify_app_cmdline(b"com.android.vending"),
+            ROLE_APP | ROLE_COLLECTOR | ROLE_VENDING
         );
         assert_eq!(
             classify_app_cmdline(b"com.google.android.GoogleCamera"),

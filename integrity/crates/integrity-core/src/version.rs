@@ -56,6 +56,27 @@ pub fn parse_os_patchlevel(value: &str) -> Option<u32> {
     year.checked_mul(100)?.checked_add(month)
 }
 
+/// Converts a validated `YYYY-MM-DD` (or `YYYY-MM`) patch date into UTC epoch seconds at
+/// `00:00:00 UTC` (Howard Hinnant's civil-from-days formula, zero alloc, `#![no_std]`).
+pub fn patch_date_to_utc_seconds(value: &str) -> Option<u64> {
+    let (year, month, day) = parse_patch_date(value)?;
+    if year < 1970 {
+        return None;
+    }
+    let y = i64::from(year) - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400; // [0, 399]
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let days = era * 146_097 + doe - 719_468;
+    if days < 0 {
+        return None;
+    }
+    (days as u64).checked_mul(86_400)
+}
+
 /// Parses `"17"`, `"16.1"`, `"14.0.1"` -> `major * 10000 + minor * 100 + sub` (KeyMint tag 705).
 pub fn parse_version_number(value: &str) -> Option<u32> {
     let mut parts = value.trim().split('.');
@@ -77,6 +98,10 @@ pub fn infer_version_from_build_id(build_id: &str) -> Option<u32> {
     let id = build_id.trim();
     if id.is_empty() {
         return None;
+    }
+    // Android 18: Trunk Stable DP2 / DP3 / DP4 (DP1 is Android 17 QPR Beta, like CP1=16, BP1=15)
+    if id.starts_with("DP2") || id.starts_with("DP3") || id.starts_with("DP4") {
+        return Some(180_000);
     }
     // Android 17: Trunk Stable CP2 / CP3 / CP4 / DP1
     if id.starts_with("CP2")
@@ -279,10 +304,16 @@ mod tests {
         assert_eq!(parse_long_patch("2025-02-29"), None);
         assert_eq!(parse_long_patch("2026-13-01"), None);
         assert_eq!(parse_long_patch("2026-09-05-extra"), None);
+        assert_eq!(patch_date_to_utc_seconds("1970-01-01"), Some(0));
+        assert_eq!(patch_date_to_utc_seconds("2024-02-29"), Some(1_709_164_800));
+        assert_eq!(patch_date_to_utc_seconds("2026-11-05"), Some(1_793_836_800));
+        assert_eq!(patch_date_to_utc_seconds("1969-12-31"), None);
     }
 
     #[test]
     fn canary_and_trunk_stable_inference() {
+        assert_eq!(infer_version_from_build_id("DP21.261120.006"), Some(180_000));
+        assert_eq!(infer_version_from_build_id("DP11.261109.008"), Some(170_000));
         assert_eq!(infer_version_from_build_id("CP2A.260605.006"), Some(170_000));
         assert_eq!(infer_version_from_build_id("ZP11.260410.001"), Some(170_000));
         assert_eq!(infer_version_from_build_id("ZP11.251201.001"), Some(160_000));

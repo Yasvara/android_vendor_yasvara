@@ -37,8 +37,9 @@ use yasvara_integrity_core::prop_policy::{
     is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
     may_intercept, normalize_build_flavor, parse_fingerprint_product, parse_fingerprint_segments,
     staging_for_identity_cstr, PropVerdict, ROLE_APP, ROLE_COLLECTOR, ROLE_NONE,
-    ROLE_RKP_MFG_EXEMPT,
+    ROLE_RKP_MFG_EXEMPT, ROLE_VENDING,
 };
+use yasvara_integrity_core::version::patch_date_to_utc_seconds;
 
 // Thin platform primitives provided by `bionic/libc/bionic/system_property_api.cpp` &
 // `yasvara_prop_hide.cpp` (or by the host test harness).
@@ -59,6 +60,10 @@ const K_TRICKY_PROP: &[u8] = b"persist.sys.yasvara.trickystore\0";
 const K_PATCH_OVERRIDE_PROP: &[u8] = b"persist.sys.yasvara.trickystore.patch_override\0";
 const K_RO_FINGERPRINT_PROP: &[u8] = b"ro.build.fingerprint\0";
 const K_RO_SECURITY_PATCH_PROP: &[u8] = b"ro.build.version.security_patch\0";
+const K_RO_VENDOR_DEVICE_PROP: &[u8] = b"ro.product.vendor.device\0";
+const K_RO_DEVICE_PROP: &[u8] = b"ro.product.device\0";
+const K_PIF_DEVICE_PROP: &[u8] = b"persist.sys.yasvara.pif.device\0";
+const K_PIF_SECURITY_PATCH_PROP: &[u8] = b"persist.sys.yasvara.pif.security_patch\0";
 const K_RKP_MFG_PROP: &[u8] = b"persist.sys.yasvara.rkp_manufacturer\0";
 const K_RKP_EXEMPT_SLOTS: [&[u8]; 8] = [
     b"persist.sys.yasvara.rkp_exempt.0\0",
@@ -467,6 +472,39 @@ fn is_grf_sdk_value(val: &[u8]) -> bool {
     parse_two_digit_u8(val).is_some_and(|sdk| sdk >= 35)
 }
 
+fn format_u64_ascii(mut n: u64, out: &mut [u8; 24]) -> &[u8] {
+    if n == 0 {
+        out[0] = b'0';
+        return &out[..1];
+    }
+    let mut rev = [0u8; 24];
+    let mut len = 0usize;
+    while n > 0 && len < rev.len() {
+        rev[len] = b'0' + (n % 10) as u8;
+        n /= 10;
+        len += 1;
+    }
+    let mut i = 0usize;
+    while i < len {
+        out[i] = rev[len - 1 - i];
+        i += 1;
+    }
+    &out[..len]
+}
+
+fn is_same_device_pif() -> bool {
+    let mut pif_buf = [0u8; PROP_VALUE_MAX];
+    let Some(pif_dev) = raw_get_prop(K_PIF_DEVICE_PROP, &mut pif_buf) else {
+        return false;
+    };
+    let host_ptr = unsafe { yasvara_prop_raw_get_ro(K_RO_VENDOR_DEVICE_PROP.as_ptr() as *const c_char) };
+    let host_dev = unsafe { cstr_bytes(host_ptr) }.filter(|b| !b.is_empty()).or_else(|| {
+        let p = unsafe { yasvara_prop_raw_get_ro(K_RO_DEVICE_PROP.as_ptr() as *const c_char) };
+        unsafe { cstr_bytes(p) }.filter(|b| !b.is_empty())
+    });
+    host_dev.is_some_and(|h| h == pif_dev)
+}
+
 unsafe fn story_override(
     role: i32,
     flags: u32,
@@ -492,7 +530,9 @@ unsafe fn story_override(
         if let Some(cstr) = find_collector_story_cstr(name) {
             return cstr.as_ptr() as *const c_char;
         }
-        if (flags & FLAG_PIF) != 0 {
+        let same_dev = is_same_device_pif();
+        let vending_stock = (role & ROLE_VENDING) != 0 && !same_dev;
+        if (flags & FLAG_PIF) != 0 && !vending_stock {
             if name.len() > 18 && &name[name.len() - 18..] == b".build.fingerprint" {
                 let mut raw = [0u8; PROP_VALUE_MAX];
                 if let Some(fp) = raw_get_prop(K_PIF_FINGERPRINT_PROP, &mut raw) {
@@ -506,15 +546,63 @@ unsafe fn story_override(
                         // SAFETY: Caller upholds `buffer`/`size` contract.
                         return unsafe { emit_dynamic(&assembled[..n], buffer, size, intern) };
                     }
+                    // Oversized (>=92B) PIF fingerprint cannot fit in legacy 92-byte
+                    // __system_property_get buffers: return empty string (AOSP kLongFlag
+                    // semantics) rather than falling through to leak the real host fingerprint.
+                    // SAFETY: Caller upholds `buffer`/`size` contract.
+                    return unsafe { emit_dynamic(b"", buffer, size, intern) };
+                }
+            }
+            if name.len() > 15 && &name[name.len() - 15..] == b".build.date.utc" {
+                let mut sp_buf = [0u8; PROP_VALUE_MAX];
+                if let Some(sp) = raw_get_prop(K_PIF_SECURITY_PATCH_PROP, &mut sp_buf) {
+                    if let Ok(sp_str) = core::str::from_utf8(sp) {
+                        if let Some(utc) = patch_date_to_utc_seconds(sp_str) {
+                            let mut num_buf = [0u8; 24];
+                            let ascii = format_u64_ascii(utc, &mut num_buf);
+                            // SAFETY: Caller upholds `buffer`/`size` contract.
+                            return unsafe { emit_dynamic(ascii, buffer, size, intern) };
+                        }
+                    }
+                }
+            }
+            if !same_dev {
+                if name == b"ro.bootloader" {
+                    let mut dev_buf = [0u8; PROP_VALUE_MAX];
+                    if let Some(dev) = raw_get_prop(K_PIF_DEVICE_PROP, &mut dev_buf) {
+                        let mut bl = [0u8; PROP_VALUE_MAX];
+                        let needed = dev.len() + 4;
+                        if needed < bl.len() {
+                            bl[..dev.len()].copy_from_slice(dev);
+                            bl[dev.len()..needed].copy_from_slice(b"-1.0");
+                            // SAFETY: Caller upholds `buffer`/`size` contract.
+                            return unsafe { emit_dynamic(&bl[..needed], buffer, size, intern) };
+                        }
+                    }
+                } else if name == b"ro.product.board"
+                    || name == b"ro.hardware"
+                    || name == b"ro.boot.hardware"
+                    || name == b"ro.boot.hardware.sku"
+                    || name == b"ro.boot.product.hardware.sku"
+                {
+                    let mut dev_buf = [0u8; PROP_VALUE_MAX];
+                    if let Some(dev) = raw_get_prop(K_PIF_DEVICE_PROP, &mut dev_buf) {
+                        // SAFETY: Caller upholds `buffer`/`size` contract.
+                        return unsafe { emit_dynamic(dev, buffer, size, intern) };
+                    }
                 }
             }
             if let Some(staging_cstr) = staging_for_identity_cstr(name) {
                 let mut raw = [0u8; PROP_VALUE_MAX];
                 if let Some(val) = raw_get_prop(staging_cstr, &mut raw) {
                     if name == b"ro.board.first_api_level" {
-                        // Match PlayIntegrityFork v19 enforced prop check for PIF-spoofed collectors
-                        // (enables felix/tangorpro/Pixel 11 Canary prints while keeping
-                        // ro.product.first_api_level at the profile's DEVICE_INITIAL_SDK_INT).
+                        if same_dev {
+                            // Preserve native GRF ro.board.first_api_level (e.g. 202404) on
+                            // same-device PIF (e.g. HOS4 on onyx).
+                            return ptr::null();
+                        }
+                        // Match PlayIntegrityFork v19 enforced prop check for foreign PIF profiles
+                        // while keeping ro.product.first_api_level at DEVICE_INITIAL_SDK_INT.
                         // SAFETY: Caller upholds `buffer`/`size` contract.
                         return unsafe { emit_dynamic(b"32", buffer, size, intern) };
                     }
@@ -532,7 +620,22 @@ unsafe fn story_override(
                 }
             }
         } else {
-            // Stock-fingerprint collector alignment (PIF off): keep native Bionic props
+            // Foreign-device PIF with stock Play Store UI: still serve PIF first_api_level &
+            // board.first_api_level=32 to Vending's ahbr.java (bxyq) while keeping Build.* stock.
+            if (flags & FLAG_PIF) != 0 && vending_stock {
+                if name == b"ro.board.first_api_level" {
+                    return unsafe { emit_dynamic(b"32", buffer, size, intern) };
+                }
+                if name == b"ro.product.first_api_level" {
+                    let mut raw = [0u8; PROP_VALUE_MAX];
+                    if let Some(val) =
+                        raw_get_prop(b"persist.sys.yasvara.pif.first_api_level\0", &mut raw)
+                    {
+                        return unsafe { emit_dynamic(val, buffer, size, intern) };
+                    }
+                }
+            }
+            // Stock-fingerprint collector alignment (PIF off or foreign-PIF Vending): keep native Bionic props
             // byte-for-byte consistent with Java Build.* and KeyMint attestation cert.
             if name.len() > 15 && &name[name.len() - 15..] == b".security_patch" {
                 let mut raw = [0u8; PROP_VALUE_MAX];
