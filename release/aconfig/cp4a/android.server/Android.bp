@@ -4,7 +4,7 @@
 //
 
 aconfig_values {
-    name: "aconfig-values-yasvara-cp2a-android.server-all",
+    name: "aconfig-values-yasvara-cp4a-android.server-all",
     package: "android.server",
     srcs: [
         "*_flag_values.textproto",

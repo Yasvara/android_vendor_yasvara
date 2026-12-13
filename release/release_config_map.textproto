@@ -1,19 +1,9 @@
 # SPDX-FileCopyrightText: The Yasvara Project
 # SPDX-License-Identifier: Apache-2.0
 #
-# Yasvara standalone cp2a release configuration.
+# Yasvara cp4a release configuration overlay.
 
 default_containers: "product"
 default_containers: "system"
 default_containers: "system_ext"
 default_containers: "vendor"
-
-release_config {
-    name: "cp2a"
-    flag_value_files: "release_configs/cp2a.textproto"
-}
-
-build_config {
-    name: "cp2a"
-    flag_value_files: "build_config/cp2a.textproto"
-}

@@ -51,6 +51,7 @@ rust_test_host {
 cc_library_shared {
     name: "libdisplaydebug_yasvara",
     stem: "libdisplaydebug",
+    overrides: ["libdisplaydebug"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -84,6 +85,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libsdmutils_yasvara",
     stem: "libsdmutils",
+    overrides: ["libsdmutils"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -128,6 +130,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libdrmutils_yasvara",
     stem: "libdrmutils",
+    overrides: ["libdrmutils"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -166,6 +169,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libhistogram_yasvara",
     stem: "libhistogram",
+    overrides: ["libhistogram"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -202,6 +206,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libqservice_yasvara",
     stem: "libqservice",
+    overrides: ["libqservice"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -232,6 +237,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libqdutils_yasvara",
     stem: "libqdutils",
+    overrides: ["libqdutils"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -267,6 +273,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libqdMetaData_yasvara",
     stem: "libqdMetaData",
+    overrides: ["libqdMetaData"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -298,6 +305,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libgpu_tonemapper_yasvara",
     stem: "libgpu_tonemapper",
+    overrides: ["libgpu_tonemapper"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [
@@ -337,6 +345,7 @@ cc_library_shared {
 cc_library_shared {
     name: "libdisplayconfig_qti_yasvara",
     stem: "libdisplayconfig.qti",
+    overrides: ["libdisplayconfig.qti"],
     vendor: true,
     compile_multilib: "64",
     header_libs: [

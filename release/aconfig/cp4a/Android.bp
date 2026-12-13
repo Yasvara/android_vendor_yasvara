@@ -4,7 +4,7 @@
 //
 
 aconfig_value_set {
-    name: "aconfig_value_set-yasvara-cp2a",
+    name: "aconfig_value_set-yasvara-cp4a",
     srcs: [
         "*/Android.bp",
     ],
