@@ -708,12 +708,13 @@ sdm::DisplayError YasStrategy::Stop() {
   const bool validate_only = cur_stack_ && cur_stack_->stack && cur_stack_->stack->validate_only;
   const bool geom_changed =
       cur_stack_ && cur_stack_->stack && cur_stack_->stack->flags.geometry_changed;
+  const uint8_t cfbt_reason = static_cast<uint8_t>(cached_fbt_bits >> 1);
   const bool cached_fbt = (draw_method_ == sdm::kDrawUnifiedWithGPUTarget) &&
                           ((cached_fbt_bits & 1u) != 0) && cached_fb_ready_ &&
                           committed_since_last_stop && !validate_only && !geom_changed;
-  const uint8_t cfbt_reason = static_cast<uint8_t>(cached_fbt_bits >> 1);
   if (cached_fbt) {
-    ALOGI("cfbt_hit: reason=%u dm=%d ready=%d comm=%d sf=0x%x", cfbt_reason,
+    ALOGV("cfbt_hit: reason=%u dm=%d ready=%d comm=%d sf=0x%x",
+          static_cast<unsigned>(cfbt_reason),
           static_cast<int>(draw_method_), cached_fb_ready_, committed_since_last_stop,
           fin.stack_flags);
   }

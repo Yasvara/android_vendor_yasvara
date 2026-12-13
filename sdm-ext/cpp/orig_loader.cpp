@@ -16,12 +16,13 @@
 namespace yasvara_sdm {
 
 namespace {
+#if !(defined(YAS_DISABLE_ORIG_FALLBACK) && YAS_DISABLE_ORIG_FALLBACK)
 constexpr const char *kOrigLibPath = "/vendor/lib64/libsdmextension_orig.so";
-constexpr const char *kPropRustMask = "vendor.display.yasvara_rust_mask";
-constexpr const char *kPropIdlePolicy = "vendor.display.yasvara_idle_policy";
-
 std::once_flag g_orig_once;
 void *g_orig_handle = nullptr;
+#endif
+constexpr const char *kPropRustMask = "vendor.display.yasvara_rust_mask";
+constexpr const char *kPropIdlePolicy = "vendor.display.yasvara_idle_policy";
 
 std::atomic<uint32_t> g_prop_serial{0xffffffffu};
 // Default 199 (0xC7): PU (0x1) + Strategy (0x2) + Precheck (0x4) + ResourcePrepare (0x40) + M2c Lifecycle (0x80)
@@ -30,7 +31,7 @@ std::atomic<uint32_t> g_idle_policy{1u};
 
 void RefreshPropsIfNeeded() {
   const uint32_t cur_serial = __system_property_area_serial();
-  if (cur_serial == g_prop_serial.load(std::memory_order_relaxed)) {
+  if (cur_serial == g_prop_serial.load(std::memory_order_acquire)) {
     return;
   }
   char buf[PROP_VALUE_MAX] = {};
@@ -45,7 +46,7 @@ void RefreshPropsIfNeeded() {
   }
   g_rust_mask.store(mask, std::memory_order_relaxed);
   g_idle_policy.store(idle, std::memory_order_relaxed);
-  g_prop_serial.store(cur_serial, std::memory_order_relaxed);
+  g_prop_serial.store(cur_serial, std::memory_order_release);
 }
 }  // namespace
 
@@ -76,6 +77,9 @@ void *ResolveOrigSym(const char *name) {
 }
 
 sdm::DisplayError CreateOrigExtension(uint16_t version, sdm::ExtensionInterface **out) {
+  if (!out) {
+    return sdm::kErrorParameters;
+  }
   using CreateFn = sdm::DisplayError (*)(uint16_t, sdm::ExtensionInterface **);
   auto fn = reinterpret_cast<CreateFn>(ResolveOrigSym("CreateExtensionInterface"));
   if (!fn) {

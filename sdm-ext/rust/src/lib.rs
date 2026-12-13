@@ -810,9 +810,14 @@ mod tests {
         let mut max_att = 0;
         let mut cached = 0u8;
         // Frame 1: first time drawing GPU_TARGET -> needs refresh (cached == 0)
+        // With 11 pipes available, static layers 1 and 2 must remain on SDE rather than being
+        // greedily absorbed into GPU_TARGET alongside the top overlay.
         assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
         let p1 = eng.next_strategy(&f);
         assert_eq!(p1.has_gpu_layers, 1);
+        assert_eq!(p1.layer_comp[0], LayerComposition_kCompositionSDE);
+        assert_eq!(p1.layer_comp[1], LayerComposition_kCompositionSDE);
+        assert_eq!(p1.layer_comp[2], LayerComposition_kCompositionSDE);
         assert_eq!(p1.layer_comp[3], LayerComposition_kCompositionGPU);
         assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
         assert_eq!(cached & 1, 0);
@@ -843,6 +848,38 @@ mod tests {
         let _p5 = eng.next_strategy(&f);
         assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
         assert_eq!(cached & 1, 0);
+    }
+
+    #[test]
+    fn cached_fbt_allows_static_a8_overlay_without_mask_layer_flag() {
+        let mut eng = YasStrategyEngine::new(onyx_cfg());
+        let mut f = YasStrategyFrameIn::default();
+        f.app_layer_count = 2;
+        f.gpu_target_index = 2;
+        f.max_layers = 11;
+        f.stack_flags = SFLAG_FBT_VALID | SFLAG_ALLOW_SKIP_VALIDATE;
+        f.fbt_sig = 0xabcd_ef01;
+        f.layers[0] = mk_layer(15, YasRect::new(0.0, 0.0, 1280.0, 2772.0), LFLAG_UPDATING, true);
+        f.layers[1] = mk_layer(
+            3,
+            YasRect::new(0.0, 0.0, 1280.0, 2772.0),
+            LFLAG_UNSUPPORTED_PRECHECK,
+            false,
+        );
+        f.layers[1].format = 29; // kFormatA8 without LFLAG_MASK_LAYER
+
+        let mut max_att = 0;
+        let mut cached = 0u8;
+        assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
+        let _p1 = eng.next_strategy(&f);
+        assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
+        assert_eq!(cached & 1, 0);
+
+        f.stack_flags |= SFLAG_CACHED_FB_READY;
+        assert_eq!(eng.start(&f, &mut max_att), DisplayError_kErrorNeedsValidate);
+        let _p2 = eng.next_strategy(&f);
+        assert_eq!(eng.stop(&f, &mut cached), DisplayError_kErrorNone);
+        assert_eq!(cached & 1, 1);
     }
 
     #[test]

@@ -14,8 +14,8 @@ sdm::DisplayError CreateOrigExtension(uint16_t version, sdm::ExtensionInterface 
 sdm::DisplayError DestroyOrigExtension(sdm::ExtensionInterface *ext);
 
 // Lock-free cached property reader (re-checks only when Android property serial advances).
-uint32_t GetRustMask();    // persist.yasvara.sdm.rust_mask  (default 3: bit0=PU, bit1=Strategy)
-uint32_t GetIdlePolicy();  // persist.yasvara.sdm.idle_policy (default 1: smart <=4 layers SDE)
+uint32_t GetRustMask();    // vendor.display.yasvara_rust_mask  (default 3: bit0=PU, bit1=Strategy)
+uint32_t GetIdlePolicy();  // vendor.display.yasvara_idle_policy (default 1: smart <=4 layers SDE)
 
 // Tracks the live CwbManagerInterface so Rust fast-paths delegate frames with pending CWB work.
 void SetActiveCwbManager(sdm::CwbManagerInterface *mgr);

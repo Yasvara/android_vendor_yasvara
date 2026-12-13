@@ -398,6 +398,11 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
   }
   for (sdm::Layer *l : stack->layers) {
     if (!l) continue;
+    if (l->flags.solid_fill || l->composition == sdm::kCompositionGPU ||
+        l->composition == sdm::kCompositionNone) {
+      l->input_buffer.release_fence.reset();
+      continue;
+    }
     std::shared_ptr<sdm::Fence> f;
     for (const auto &slot : disp->release_fences) {
       if (slot.active && slot.layer_id == l->layer_id) {
@@ -451,7 +456,11 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
     for (const auto &kv : info) {
       for (const sdm::Layer &hl : kv.second.hw_layers) {
         if (hl.layer_id == slot.layer_id) {
-          slot.fence = hl.input_buffer.release_fence;
+          if (hl.flags.solid_fill) {
+            slot.fence.reset();
+          } else {
+            slot.fence = hl.input_buffer.release_fence;
+          }
           updated = true;
           break;
         }
@@ -1040,6 +1049,7 @@ sdm::DisplayError YasResourceProxy::Precheck(sdm::Handle display_ctx,
           bool ou = (orig_unsup & (1u << i)) != 0;
           if (ru != ou) {
             const sdm::Layer *l = stack->layers[i];
+            if (!l) continue;
             ALOGW("  diff L[%u] fmt=0x%x lf=0x%x bf=0x%x rot=%.0f src=[%.0f,%.0f,%.0f,%.0f] dst=[%.0f,%.0f,%.0f,%.0f] rust=%d orig=%d",
                   i, static_cast<unsigned>(l->input_buffer.format), l->flags.flags,
                   l->input_buffer.flags.flags, l->transform.rotation,
@@ -1112,6 +1122,7 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
       if (DispEntry *disp = FindDisplay(a0)) {
         if (sp) {
           if (sp->release_fence) {
+            disp->last_commit_release_fence = sp->release_fence;
             for (auto &slot : disp->release_fences) {
               if (slot.active) slot.fence = sp->release_fence;
             }
@@ -1254,7 +1265,10 @@ sdm::DisplayError YasResourceProxy::Stop(sdm::Handle display_ctx,
 sdm::DisplayError YasResourceProxy::SetDrawMethod(sdm::Handle display_ctx,
                                                   const sdm::DisplayDrawMethod &draw_method) {
   if (DispEntry *disp = FindDisplay(display_ctx)) {
-    disp->draw_method = draw_method;
+    if (disp->draw_method != draw_method) {
+      SpecFenceClear(disp);
+      disp->draw_method = draw_method;
+    }
   }
   return orig_res_ ? orig_res_->SetDrawMethod(display_ctx, draw_method) : sdm::kErrorNone;
 }
@@ -1267,9 +1281,11 @@ sdm::DisplayError YasResourceProxy::Prepare(sdm::Handle display_ctx,
   if (disp) {
     if (StackNeedsColorPipeline(disp, disp_layer_stack)) {
       disp->hdr_seen = true;
-      disp->color_cooldown = 2u;
       disp->sspp_color_reset_mask = ~0ull;
-      SetColorCooldownForDisplay(disp->display_id, 2u);
+      if (orig_res_) {
+        disp->color_cooldown = 2u;
+        SetColorCooldownForDisplay(disp->display_id, 2u);
+      }
     }
     if (disp_layer_stack->stack_info.iwe_target_index >= 0) {
       disp->iwe_seen = true;
@@ -1492,9 +1508,11 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
     const bool color_now = disp_layer_stack && StackNeedsColorPipeline(disp, disp_layer_stack);
     if (color_now) {
       disp->hdr_seen = true;
-      disp->color_cooldown = 2u;
       disp->sspp_color_reset_mask = ~0ull;
-      SetColorCooldownForDisplay(disp->display_id, 2u);
+      if (orig_res_) {
+        disp->color_cooldown = 2u;
+        SetColorCooldownForDisplay(disp->display_id, 2u);
+      }
     } else if (disp->color_cooldown > 0) {
       disp->color_cooldown--;
       SetColorCooldownForDisplay(disp->display_id, disp->color_cooldown);
@@ -1589,6 +1607,7 @@ sdm::DisplayError YasResourceProxy::UpdateSyncHandle(sdm::Handle display_ctx,
                                                      const sdm::SyncPoints &sync_points) {
   if (DispEntry *disp = FindDisplay(display_ctx)) {
     if (sync_points.release_fence) {
+      disp->last_commit_release_fence = sync_points.release_fence;
       for (auto &slot : disp->release_fences) {
         if (slot.active) slot.fence = sync_points.release_fence;
       }
@@ -1642,9 +1661,11 @@ sdm::DisplayError YasResourceProxy::ForceToneMapConfigure(sdm::Handle display_ct
                                                           sdm::DispLayerStack *disp_layer_stack) {
   if (DispEntry *e = FindDisplay(display_ctx)) {
     e->hdr_seen = true;
-    e->color_cooldown = 4u;
     e->sspp_color_reset_mask = ~0ull;
-    SetColorCooldownForDisplay(e->display_id, 4u);
+    if (orig_res_) {
+      e->color_cooldown = 4u;
+      SetColorCooldownForDisplay(e->display_id, 4u);
+    }
   }
   return orig_res_ ? orig_res_->ForceToneMapConfigure(display_ctx, disp_layer_stack)
                    : sdm::kErrorNone;
@@ -1706,9 +1727,11 @@ sdm::DisplayError YasResourceProxy::SetBlendSpace(sdm::Handle display_ctx,
     disp->blend_space = blend_space;
     if (IsBlendSpaceHdr(blend_space)) {
       disp->hdr_seen = true;
-      disp->color_cooldown = 2u;
       disp->sspp_color_reset_mask = ~0ull;
-      SetColorCooldownForDisplay(disp->display_id, 2u);
+      if (orig_res_) {
+        disp->color_cooldown = 2u;
+        SetColorCooldownForDisplay(disp->display_id, 2u);
+      }
     }
   }
   return orig_res_ ? orig_res_->SetBlendSpace(display_ctx, blend_space) : sdm::kErrorNone;

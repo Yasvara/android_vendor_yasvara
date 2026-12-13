@@ -91,7 +91,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
  private:
   static constexpr size_t kMaxCores = 4;
   static constexpr size_t kMaxDisplays = 8;
-  static constexpr size_t kMaxFenceSlots = 32;
+  static constexpr size_t kMaxFenceSlots = 64;
 
   struct FenceSlot {
     uint64_t layer_id = 0;

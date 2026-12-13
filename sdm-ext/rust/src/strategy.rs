@@ -706,8 +706,13 @@ impl YasStrategyEngine {
             if (l.flags & LFLAG_SKIP) != 0 {
                 return 6;
             }
-            // Mirrors StrategyImpl::NeedsFrameBufferRefresh this[0x3241] (unsupported non-mask layer)
-            if (l.flags & LFLAG_UNSUPPORTED_PRECHECK) != 0 && (l.flags & LFLAG_MASK_LAYER) == 0 {
+            // Mirrors StrategyImpl::NeedsFrameBufferRefresh this[0x3241] (unsupported non-mask layer).
+            // Allow static A8 decoration masks (kFormatA8 == 29) even when mask_layer == 0.
+            const FORMAT_A8: u32 = 29;
+            if (l.flags & LFLAG_UNSUPPORTED_PRECHECK) != 0
+                && (l.flags & LFLAG_MASK_LAYER) == 0
+                && l.format != FORMAT_A8
+            {
                 return 15;
             }
             if l.layer_id != p.layer_id {
@@ -1030,24 +1035,11 @@ impl YasStrategyEngine {
             idx += 1;
         }
 
-        // Mirrors Qualcomm LoadBasedComp / CacheComp (verified via live StratSHADOW):
-        // When a GPU band already exists (e.g. ScreenDecorHwcOverlay A8 mask) and at least one layer
-        // outside the band is updating, absorb contiguous static non-protected layers immediately
-        // adjacent to [lo..=hi] so they are cached once in FBT (0% GPU after frame 1, fewer DPU pipes).
-        let mut has_updating_sde = false;
-        let mut u_idx = 0usize;
-        while u_idx < n {
-            if visible[u_idx]
-                && !rc_mask[u_idx]
-                && (gpu_mask & (1u32 << u_idx)) == 0
-                && (frame.layers[u_idx].flags & LFLAG_UPDATING) != 0
-            {
-                has_updating_sde = true;
-                break;
-            }
-            u_idx += 1;
-        }
-        if (has_updating_sde || (self.validated_once && self.last_had_gpu))
+        // Only absorb contiguous static layers into GPU_TARGET when HW pipe count exceeds
+        // `max_hw`. When sufficient DPU pipes are available (e.g. only a top overlay forced
+        // CLIENT), keep static overlays like StatusBar / Pentas on dedicated SDE pipes.
+        let mut hw_needed = Self::count_hw_for_band(n, visible, rc_mask, gpu_mask);
+        if hw_needed > max_hw
             && (frame.stack_flags & (SFLAG_SKIP_PRESENT | SFLAG_ANIMATING)) == 0
         {
             let static_block_flags = LFLAG_UPDATING
@@ -1060,31 +1052,26 @@ impl YasStrategyEngine {
                 | LFLAG_FOD_PRESSED
                 | LFLAG_CURSOR
                 | LFLAG_IS_GAME;
-            let was_prev_gpu = |idx: usize| -> bool {
-                self.validated_once
-                    && (idx as u32) < self.prev_app_count
-                    && self.prev_layers[idx].layer_id == frame.layers[idx].layer_id
-                    && self.prev_layers[idx].plan_comp == LayerComposition_kCompositionGPU
-            };
-            // Absorb contiguous static layers directly below `lo` (never absorbing layer 0 when
-            // !has_updating_sde unless it was already in GPU; stops at updating layers).
-            while let Some(prev) = Self::find_prev_sde(lo, visible, rc_mask, gpu_mask, frame) {
-                let eligible = (frame.layers[prev].flags & static_block_flags) == 0
-                    && (has_updating_sde || was_prev_gpu(prev));
-                if eligible {
+            while hw_needed > max_hw {
+                let Some(prev) = Self::find_prev_sde(lo, visible, rc_mask, gpu_mask, frame) else {
+                    break;
+                };
+                if (frame.layers[prev].flags & static_block_flags) == 0 {
                     lo = prev;
                     gpu_mask |= 1u32 << prev;
+                    hw_needed = Self::count_hw_for_band(n, visible, rc_mask, gpu_mask);
                 } else {
                     break;
                 }
             }
-            // Absorb contiguous static layers directly above `hi`.
-            while let Some(next) = Self::find_next_sde(hi, n, visible, rc_mask, gpu_mask, frame) {
-                let eligible = (frame.layers[next].flags & static_block_flags) == 0
-                    && (has_updating_sde || was_prev_gpu(next));
-                if eligible {
+            while hw_needed > max_hw {
+                let Some(next) = Self::find_next_sde(hi, n, visible, rc_mask, gpu_mask, frame) else {
+                    break;
+                };
+                if (frame.layers[next].flags & static_block_flags) == 0 {
                     hi = next;
                     gpu_mask |= 1u32 << next;
+                    hw_needed = Self::count_hw_for_band(n, visible, rc_mask, gpu_mask);
                 } else {
                     break;
                 }
