@@ -69,7 +69,7 @@
 namespace sdm {
 
 bool SDMDisplay::mmrm_restricted_ = false;
-uint32_t SDMDisplay::throttling_refresh_rate_ = 60;
+uint32_t SDMDisplay::throttling_refresh_rate_ = 0;
 
 bool NeedsToneMap(const LayerStack &layer_stack) {
   for (Layer *layer : layer_stack.layers) {
@@ -1309,8 +1309,16 @@ DisplayError SDMDisplay::GetColorModes(uint32_t *out_num_modes,
 
 DisplayError SDMDisplay::getDisplayDecorationSupport(uint32_t *format,
                                                      uint32_t *alpha) {
-  // ScreenDecoration layers supported even if RC HW is disabled since its
-  // coming from framework and is independent of RC HW support.
+  // Only advertise R_8 (A8) display decoration support when hardware rounded
+  // corners (HW RC) are enabled. Without HW RC, SystemUI allocates a
+  // full-screen A8 ScreenDecorHwcOverlay that forces CLIENT composition.
+  int enable_rounded_corner = 0;
+  SDMDebugHandler::Get()->GetProperty(ENABLE_ROUNDED_CORNER,
+                                      &enable_rounded_corner);
+  if (enable_rounded_corner != 1) {
+    return kErrorNotSupported;
+  }
+
   *format = static_cast<uint32_t>(SDMPixelFormat::PIXEL_FORMAT_R_8);
   *alpha = static_cast<uint32_t>(SDMAlphaInterpretation::COVERAGE);
 
@@ -1463,8 +1471,9 @@ DisplayError SDMDisplay::SetClientTarget(const SnapHandle *target,
   }
 
   Layer *sdm_layer = client_target_->GetSDMLayer();
-  sdm_layer->frame_rate =
-      std::min(current_refresh_rate_, SDMDisplay::GetThrottlingRefreshRate());
+  const uint32_t throttle_rate = SDMDisplay::GetThrottlingRefreshRate();
+  sdm_layer->frame_rate = (throttle_rate > 0) ? std::min(current_refresh_rate_, throttle_rate)
+                                              : current_refresh_rate_;
 
   SetClientTargetDataSpace(dataspace);
   client_target_->SetLayerSurfaceDamage(damage);
@@ -3058,13 +3067,14 @@ bool SDMDisplay::CanSkipSdmPrepare(uint32_t *num_types,
 }
 
 void SDMDisplay::UpdateRefreshRate() {
+  const uint32_t throttle_rate = SDMDisplay::GetThrottlingRefreshRate();
   for (auto sdm_layer : sdm_layer_stack_->layer_set_) {
     if (sdm_layer->HasMetaDataRefreshRate()) {
       continue;
     }
     auto layer = sdm_layer->GetSDMLayer();
-    layer->frame_rate =
-        std::min(current_refresh_rate_, SDMDisplay::GetThrottlingRefreshRate());
+    layer->frame_rate = (throttle_rate > 0) ? std::min(current_refresh_rate_, throttle_rate)
+                                            : current_refresh_rate_;
   }
 }
 

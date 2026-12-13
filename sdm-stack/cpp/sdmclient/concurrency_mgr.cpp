@@ -990,7 +990,7 @@ void ConcurrencyMgr::UpdateThrottlingRate() {
 
   for (int i = 0; i < kNumDisplays; i++) {
     auto &display = sdm_display_[i];
-    if (!display)
+    if (!display || display->GetDisplayClass() == DISPLAY_CLASS_VIRTUAL)
       continue;
     if (display->GetCurrentPowerMode() != SDMPowerMode::POWER_MODE_OFF)
       new_min = (new_min == 0)

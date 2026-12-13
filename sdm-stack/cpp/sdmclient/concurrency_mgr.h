@@ -567,7 +567,7 @@ private:
   static const int kCommitDoneTimeoutMs = 100;
   static const int kDenomNstoMs = 1000000;
   static const int kNumDrawCycles = 3;
-  uint32_t throttling_refresh_rate_ = 60;
+  uint32_t throttling_refresh_rate_ = 0;
   std::mutex hotplug_mutex_;
   std::condition_variable hotplug_cv_;
   bool resource_ready_ = false;
