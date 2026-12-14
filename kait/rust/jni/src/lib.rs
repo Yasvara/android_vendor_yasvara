@@ -239,14 +239,14 @@ fn pin_dex_buffer(bytes: Vec<u8>) -> (*mut c_void, jlong) {
 // --- Tiny Safe JNI Helpers ---
 
 #[inline]
-unsafe fn jni_fn(env: *mut JNIEnv) -> &'static JNINativeInterface_ {
-    unsafe { &**env }
+unsafe fn jni_fn(env: *mut JNIEnv) -> &'static JNINativeInterface__1_4 {
+    unsafe { &(**env).v1_4 }
 }
 
 unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
     let f = unsafe { jni_fn(env) };
-    if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
-        unsafe { (f.ExceptionClear.unwrap())(env) };
+    if unsafe { (f.ExceptionCheck)(env) } {
+        unsafe { (f.ExceptionClear)(env) };
         true
     } else {
         false
@@ -255,19 +255,19 @@ unsafe fn clear_exception(env: *mut JNIEnv) -> bool {
 
 unsafe fn find_global_class(env: *mut JNIEnv, name: &[u8]) -> Option<jclass> {
     let f = unsafe { jni_fn(env) };
-    let local = unsafe { (f.FindClass.unwrap())(env, name.as_ptr() as *const c_char) };
+    let local = unsafe { (f.FindClass)(env, name.as_ptr() as *const c_char) };
     if local.is_null() || unsafe { clear_exception(env) } {
         return None;
     }
-    let global = unsafe { (f.NewGlobalRef.unwrap())(env, local) } as jclass;
-    unsafe { (f.DeleteLocalRef.unwrap())(env, local) };
+    let global = unsafe { (f.NewGlobalRef)(env, local) } as jclass;
+    unsafe { (f.DeleteLocalRef)(env, local) };
     if global.is_null() { None } else { Some(global) }
 }
 
 unsafe fn get_mid(env: *mut JNIEnv, cls: jclass, name: &[u8], sig: &[u8]) -> Option<jmethodID> {
     let f = unsafe { jni_fn(env) };
     let mid = unsafe {
-        (f.GetMethodID.unwrap())(
+        (f.GetMethodID)(
             env,
             cls,
             name.as_ptr() as *const c_char,
@@ -289,7 +289,7 @@ unsafe fn get_static_mid(
 ) -> Option<jmethodID> {
     let f = unsafe { jni_fn(env) };
     let mid = unsafe {
-        (f.GetStaticMethodID.unwrap())(
+        (f.GetStaticMethodID)(
             env,
             cls,
             name.as_ptr() as *const c_char,
@@ -306,7 +306,7 @@ unsafe fn get_static_mid(
 unsafe fn get_fid(env: *mut JNIEnv, cls: jclass, name: &[u8], sig: &[u8]) -> Option<jfieldID> {
     let f = unsafe { jni_fn(env) };
     let fid = unsafe {
-        (f.GetFieldID.unwrap())(
+        (f.GetFieldID)(
             env,
             cls,
             name.as_ptr() as *const c_char,
@@ -325,24 +325,24 @@ unsafe fn jstring_to_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
         return None;
     }
     let f = unsafe { jni_fn(env) };
-    let chars = unsafe { (f.GetStringUTFChars.unwrap())(env, s, ptr::null_mut()) };
+    let chars = unsafe { (f.GetStringUTFChars)(env, s, ptr::null_mut()) };
     if chars.is_null() {
         unsafe { clear_exception(env) };
         return None;
     }
     let out = unsafe { CStr::from_ptr(chars) }.to_string_lossy().into_owned();
-    unsafe { (f.ReleaseStringUTFChars.unwrap())(env, s, chars) };
+    unsafe { (f.ReleaseStringUTFChars)(env, s, chars) };
     Some(out)
 }
 
 unsafe fn throw_new(env: *mut JNIEnv, class_name: &[u8], msg: &str) {
     let f = unsafe { jni_fn(env) };
-    let cls = unsafe { (f.FindClass.unwrap())(env, class_name.as_ptr() as *const c_char) };
+    let cls = unsafe { (f.FindClass)(env, class_name.as_ptr() as *const c_char) };
     if !cls.is_null() {
         if let Ok(cmsg) = CString::new(msg) {
-            unsafe { (f.ThrowNew.unwrap())(env, cls, cmsg.as_ptr()) };
+            unsafe { (f.ThrowNew)(env, cls, cmsg.as_ptr()) };
         }
-        unsafe { (f.DeleteLocalRef.unwrap())(env, cls) };
+        unsafe { (f.DeleteLocalRef)(env, cls) };
     }
 }
 
@@ -352,16 +352,16 @@ unsafe fn load_class_from_loader(env: *mut JNIEnv, loader: jobject, dotted_name:
     let Ok(cname) = CString::new(dotted_name) else {
         return ptr::null_mut();
     };
-    let jname = unsafe { (f.NewStringUTF.unwrap())(env, cname.as_ptr()) };
+    let jname = unsafe { (f.NewStringUTF)(env, cname.as_ptr()) };
     if jname.is_null() {
         unsafe { clear_exception(env) };
         return ptr::null_mut();
     }
     let arg = jvalue { l: jname };
     let cls = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, loader, cache.mid_cl_load_class.0, &arg)
+        (f.CallObjectMethodA)(env, loader, cache.mid_cl_load_class.0, &arg)
     } as jclass;
-    unsafe { (f.DeleteLocalRef.unwrap())(env, jname) };
+    unsafe { (f.DeleteLocalRef)(env, jname) };
     if cls.is_null() || unsafe { clear_exception(env) } {
         return ptr::null_mut();
     }
@@ -373,15 +373,15 @@ unsafe fn load_class_from_loader(env: *mut JNIEnv, loader: jobject, dotted_name:
 unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Option<()> {
     let f = unsafe { jni_fn(env) };
     let cls_object = unsafe { find_global_class(env, b"java/lang/Object\0") }?;
-    let dummy_arr = unsafe { (f.NewObjectArray.unwrap())(env, 0, cls_object, ptr::null_mut()) };
+    let dummy_arr = unsafe { (f.NewObjectArray)(env, 0, cls_object, ptr::null_mut()) };
     if dummy_arr.is_null() {
         return None;
     }
-    let arr_cls_local = unsafe { (f.GetObjectClass.unwrap())(env, dummy_arr) };
-    let cls_object_array = unsafe { (f.NewGlobalRef.unwrap())(env, arr_cls_local) } as jclass;
+    let arr_cls_local = unsafe { (f.GetObjectClass)(env, dummy_arr) };
+    let cls_object_array = unsafe { (f.NewGlobalRef)(env, arr_cls_local) } as jclass;
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, arr_cls_local);
-        (f.DeleteLocalRef.unwrap())(env, dummy_arr);
+        (f.DeleteLocalRef)(env, arr_cls_local);
+        (f.DeleteLocalRef)(env, dummy_arr);
     }
 
     let cls_class = unsafe { find_global_class(env, b"java/lang/Class\0") }?;
@@ -405,7 +405,7 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
             b"(Ljava/lang/String;)Ljava/lang/Class;\0",
         )
     }?;
-    unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_cl) };
+    unsafe { (f.DeleteGlobalRef)(env, cls_cl) };
 
     let mid_method_invoke = unsafe {
         get_mid(
@@ -418,9 +418,9 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
     let mid_exec_get_name = unsafe { get_mid(env, cls_exec, b"getName\0", b"()Ljava/lang/String;\0") }?;
     let mid_exec_set_accessible = unsafe { get_mid(env, cls_acc, b"setAccessible\0", b"(Z)V\0") }?;
     unsafe {
-        (f.DeleteGlobalRef.unwrap())(env, cls_method);
-        (f.DeleteGlobalRef.unwrap())(env, cls_exec);
-        (f.DeleteGlobalRef.unwrap())(env, cls_acc);
+        (f.DeleteGlobalRef)(env, cls_method);
+        (f.DeleteGlobalRef)(env, cls_exec);
+        (f.DeleteGlobalRef)(env, cls_acc);
     }
 
     let mid_class_get_name =
@@ -433,7 +433,7 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
     let mid_class_is_array = unsafe { get_mid(env, cls_class, b"isArray\0", b"()Z\0") }?;
     let mid_class_is_primitive = unsafe { get_mid(env, cls_class, b"isPrimitive\0", b"()Z\0") }?;
     let mid_class_get_modifiers = unsafe { get_mid(env, cls_class, b"getModifiers\0", b"()I\0") }?;
-    unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_class) };
+    unsafe { (f.DeleteGlobalRef)(env, cls_class) };
 
     let mid_dex_file_init = unsafe {
         get_mid(
@@ -473,17 +473,17 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
     // Load Kait's own HookSnapshot & KaitHookRecord classes from framework_cl.
     let load_fw_global = |name: &str| -> Option<jclass> {
         let cname = CString::new(name).ok()?;
-        let jname = unsafe { (f.NewStringUTF.unwrap())(env, cname.as_ptr()) };
+        let jname = unsafe { (f.NewStringUTF)(env, cname.as_ptr()) };
         let arg = jvalue { l: jname };
         let local = unsafe {
-            (f.CallObjectMethodA.unwrap())(env, framework_cl_global, mid_cl_load_class, &arg)
+            (f.CallObjectMethodA)(env, framework_cl_global, mid_cl_load_class, &arg)
         } as jclass;
-        unsafe { (f.DeleteLocalRef.unwrap())(env, jname) };
+        unsafe { (f.DeleteLocalRef)(env, jname) };
         if local.is_null() || unsafe { clear_exception(env) } {
             return None;
         }
-        let g = unsafe { (f.NewGlobalRef.unwrap())(env, local) } as jclass;
-        unsafe { (f.DeleteLocalRef.unwrap())(env, local) };
+        let g = unsafe { (f.NewGlobalRef)(env, local) } as jclass;
+        unsafe { (f.DeleteLocalRef)(env, local) };
         if g.is_null() { None } else { Some(g) }
     };
 
@@ -562,19 +562,19 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
 
 unsafe fn elevate_framework_dex_trust(env: *mut JNIEnv, loader: jobject, ops: &KaitArtOps) {
     let f = unsafe { jni_fn(env) };
-    let cl_cls = unsafe { (f.GetObjectClass.unwrap())(env, loader) };
+    let cl_cls = unsafe { (f.GetObjectClass)(env, loader) };
     let Some(fid_path_list) =
         (unsafe { get_fid(env, cl_cls, b"pathList\0", b"Ldalvik/system/DexPathList;\0") })
     else {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, cl_cls) };
+        unsafe { (f.DeleteLocalRef)(env, cl_cls) };
         return;
     };
-    let path_list = unsafe { (f.GetObjectField.unwrap())(env, loader, fid_path_list) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, cl_cls) };
+    let path_list = unsafe { (f.GetObjectField)(env, loader, fid_path_list) };
+    unsafe { (f.DeleteLocalRef)(env, cl_cls) };
     if path_list.is_null() {
         return;
     }
-    let pl_cls = unsafe { (f.GetObjectClass.unwrap())(env, path_list) };
+    let pl_cls = unsafe { (f.GetObjectClass)(env, path_list) };
     let Some(fid_elems) = (unsafe {
         get_fid(
             env,
@@ -584,53 +584,53 @@ unsafe fn elevate_framework_dex_trust(env: *mut JNIEnv, loader: jobject, ops: &K
         )
     }) else {
         unsafe {
-            (f.DeleteLocalRef.unwrap())(env, pl_cls);
-            (f.DeleteLocalRef.unwrap())(env, path_list);
+            (f.DeleteLocalRef)(env, pl_cls);
+            (f.DeleteLocalRef)(env, path_list);
         }
         return;
     };
-    let elems = unsafe { (f.GetObjectField.unwrap())(env, path_list, fid_elems) } as jobjectArray;
+    let elems = unsafe { (f.GetObjectField)(env, path_list, fid_elems) } as jobjectArray;
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, pl_cls);
-        (f.DeleteLocalRef.unwrap())(env, path_list);
+        (f.DeleteLocalRef)(env, pl_cls);
+        (f.DeleteLocalRef)(env, path_list);
     }
     if elems.is_null() {
         return;
     }
-    let len = unsafe { (f.GetArrayLength.unwrap())(env, elems) };
+    let len = unsafe { (f.GetArrayLength)(env, elems) };
     for i in 0..len {
-        let elem = unsafe { (f.GetObjectArrayElement.unwrap())(env, elems, i) };
+        let elem = unsafe { (f.GetObjectArrayElement)(env, elems, i) };
         if elem.is_null() {
             continue;
         }
-        let e_cls = unsafe { (f.GetObjectClass.unwrap())(env, elem) };
+        let e_cls = unsafe { (f.GetObjectClass)(env, elem) };
         if let Some(fid_dex) =
             unsafe { get_fid(env, e_cls, b"dexFile\0", b"Ldalvik/system/DexFile;\0") }
         {
-            let dex_obj = unsafe { (f.GetObjectField.unwrap())(env, elem, fid_dex) };
+            let dex_obj = unsafe { (f.GetObjectField)(env, elem, fid_dex) };
             if !dex_obj.is_null() {
-                let d_cls = unsafe { (f.GetObjectClass.unwrap())(env, dex_obj) };
+                let d_cls = unsafe { (f.GetObjectClass)(env, dex_obj) };
                 if let Some(fid_cookie) =
                     unsafe { get_fid(env, d_cls, b"mCookie\0", b"Ljava/lang/Object;\0") }
                 {
-                    let cookie = unsafe { (f.GetObjectField.unwrap())(env, dex_obj, fid_cookie) };
+                    let cookie = unsafe { (f.GetObjectField)(env, dex_obj, fid_cookie) };
                     if !cookie.is_null() {
                         unsafe { (ops.make_dex_trusted)(env, cookie) };
-                        unsafe { (f.DeleteLocalRef.unwrap())(env, cookie) };
+                        unsafe { (f.DeleteLocalRef)(env, cookie) };
                     }
                 }
                 unsafe {
-                    (f.DeleteLocalRef.unwrap())(env, d_cls);
-                    (f.DeleteLocalRef.unwrap())(env, dex_obj);
+                    (f.DeleteLocalRef)(env, d_cls);
+                    (f.DeleteLocalRef)(env, dex_obj);
                 }
             }
         }
         unsafe {
-            (f.DeleteLocalRef.unwrap())(env, e_cls);
-            (f.DeleteLocalRef.unwrap())(env, elem);
+            (f.DeleteLocalRef)(env, e_cls);
+            (f.DeleteLocalRef)(env, elem);
         }
     }
-    unsafe { (f.DeleteLocalRef.unwrap())(env, elems) };
+    unsafe { (f.DeleteLocalRef)(env, elems) };
 }
 
 /// Publishes a new immutable `HookSnapshot` onto `KaitNativeHooker.snapshot` (`@Volatile`).
@@ -642,7 +642,7 @@ unsafe fn publish_snapshot(
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
     let modern_arr = unsafe {
-        (f.NewObjectArray.unwrap())(
+        (f.NewObjectArray)(
             env,
             snap.modern.len() as jsize,
             cache.cls_hook_record.0,
@@ -650,7 +650,7 @@ unsafe fn publish_snapshot(
         )
     };
     let legacy_arr = unsafe {
-        (f.NewObjectArray.unwrap())(
+        (f.NewObjectArray)(
             env,
             snap.legacy.len() as jsize,
             cache.cls_object.0,
@@ -661,23 +661,23 @@ unsafe fn publish_snapshot(
         unsafe {
             clear_exception(env);
             if !modern_arr.is_null() {
-                (f.DeleteLocalRef.unwrap())(env, modern_arr);
+                (f.DeleteLocalRef)(env, modern_arr);
             }
             if !legacy_arr.is_null() {
-                (f.DeleteLocalRef.unwrap())(env, legacy_arr);
+                (f.DeleteLocalRef)(env, legacy_arr);
             }
         }
         return;
     }
     for (i, &cb) in snap.modern.iter().enumerate() {
-        unsafe { (f.SetObjectArrayElement.unwrap())(env, modern_arr, i as jsize, cb.as_raw()) };
+        unsafe { (f.SetObjectArrayElement)(env, modern_arr, i as jsize, cb.as_raw()) };
     }
     for (i, &cb) in snap.legacy.iter().enumerate() {
-        unsafe { (f.SetObjectArrayElement.unwrap())(env, legacy_arr, i as jsize, cb.as_raw()) };
+        unsafe { (f.SetObjectArrayElement)(env, legacy_arr, i as jsize, cb.as_raw()) };
     }
     let ctor_args = [jvalue { l: modern_arr }, jvalue { l: legacy_arr }];
     let snapshot_obj = unsafe {
-        (f.NewObjectA.unwrap())(
+        (f.NewObjectA)(
             env,
             cache.cls_hook_snapshot.0,
             cache.mid_snapshot_init.0,
@@ -685,13 +685,13 @@ unsafe fn publish_snapshot(
         )
     };
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, modern_arr);
-        (f.DeleteLocalRef.unwrap())(env, legacy_arr);
+        (f.DeleteLocalRef)(env, modern_arr);
+        (f.DeleteLocalRef)(env, legacy_arr);
     }
     if snapshot_obj.is_null() || unsafe { clear_exception(env) } {
         return;
     }
-    let h_cls = unsafe { (f.GetObjectClass.unwrap())(env, hooker_obj) };
+    let h_cls = unsafe { (f.GetObjectClass)(env, hooker_obj) };
     if let Some(fid) = unsafe {
         get_fid(
             env,
@@ -700,11 +700,11 @@ unsafe fn publish_snapshot(
             b"Lorg/yasvara/kait/impl/hooks/HookSnapshot;\0",
         )
     } {
-        unsafe { (f.SetObjectField.unwrap())(env, hooker_obj, fid, snapshot_obj) };
+        unsafe { (f.SetObjectField)(env, hooker_obj, fid, snapshot_obj) };
     }
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, h_cls);
-        (f.DeleteLocalRef.unwrap())(env, snapshot_obj);
+        (f.DeleteLocalRef)(env, h_cls);
+        (f.DeleteLocalRef)(env, snapshot_obj);
     }
 }
 
@@ -716,22 +716,22 @@ unsafe fn stub_loader_for(env: *mut JNIEnv, hooker_cl: jobject) -> jobject {
     let cache = jni_cache();
     let mut loaders = STUB_LOADERS.lock();
     for &(parent, child) in loaders.iter() {
-        if unsafe { (f.IsSameObject.unwrap())(env, parent.as_raw(), hooker_cl) } == JNI_TRUE {
-            return unsafe { (f.NewLocalRef.unwrap())(env, child.as_raw()) };
+        if unsafe { (f.IsSameObject)(env, parent.as_raw(), hooker_cl) } == JNI_TRUE {
+            return unsafe { (f.NewLocalRef)(env, child.as_raw()) };
         }
     }
     // Empty dex path: classes come from DexFile.loadClass, so nothing is probed on disk.
-    let empty = unsafe { (f.NewStringUTF.unwrap())(env, b"\0".as_ptr() as *const c_char) };
+    let empty = unsafe { (f.NewStringUTF)(env, b"\0".as_ptr() as *const c_char) };
     let pcl_args = [jvalue { l: empty }, jvalue { l: hooker_cl }];
     let child = unsafe {
-        (f.NewObjectA.unwrap())(env, cache.cls_path_cl.0, cache.mid_path_cl_init.0, pcl_args.as_ptr())
+        (f.NewObjectA)(env, cache.cls_path_cl.0, cache.mid_path_cl_init.0, pcl_args.as_ptr())
     };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, empty) };
+    unsafe { (f.DeleteLocalRef)(env, empty) };
     if child.is_null() || unsafe { clear_exception(env) } {
         return ptr::null_mut();
     }
-    let g_parent = unsafe { (f.NewGlobalRef.unwrap())(env, hooker_cl) };
-    let g_child = unsafe { (f.NewGlobalRef.unwrap())(env, child) };
+    let g_parent = unsafe { (f.NewGlobalRef)(env, hooker_cl) };
+    let g_child = unsafe { (f.NewGlobalRef)(env, child) };
     if !g_parent.is_null() && !g_child.is_null() {
         loaders.push((GlobalObj::from_raw(g_parent), GlobalObj::from_raw(g_child)));
     }
@@ -751,9 +751,9 @@ unsafe fn commit_art_hook(
         if batch.depth > 0 && batch.owner_tid == current_tid() {
             let f = unsafe { jni_fn(env) };
             let key = unsafe { (ops.get_art_method_ptr)(env, target) };
-            let g_target = unsafe { (f.NewGlobalRef.unwrap())(env, target) };
-            let g_hook = unsafe { (f.NewGlobalRef.unwrap())(env, hook) };
-            let g_backup = unsafe { (f.NewGlobalRef.unwrap())(env, backup) };
+            let g_target = unsafe { (f.NewGlobalRef)(env, target) };
+            let g_hook = unsafe { (f.NewGlobalRef)(env, hook) };
+            let g_backup = unsafe { (f.NewGlobalRef)(env, backup) };
             if key != 0 && !g_target.is_null() && !g_hook.is_null() && !g_backup.is_null() {
                 batch.pending.push(PendingHook {
                     key,
@@ -767,7 +767,7 @@ unsafe fn commit_art_hook(
             unsafe {
                 for g in [g_target, g_hook, g_backup] {
                     if !g.is_null() {
-                        (f.DeleteGlobalRef.unwrap())(env, g);
+                        (f.DeleteGlobalRef)(env, g);
                     }
                 }
             }
@@ -794,22 +794,22 @@ unsafe fn flush_hook_batch(env: *mut JNIEnv) {
     let cache = jni_cache();
     let n = pending.len() as jsize;
     let mk = || unsafe {
-        (f.NewObjectArray.unwrap())(env, n, cache.cls_object.0, ptr::null_mut())
+        (f.NewObjectArray)(env, n, cache.cls_object.0, ptr::null_mut())
     };
     let (targets, hooks, backups) = (mk(), mk(), mk());
-    let results = unsafe { (f.NewBooleanArray.unwrap())(env, n) };
+    let results = unsafe { (f.NewBooleanArray)(env, n) };
     let mut flags = vec![JNI_FALSE; pending.len()];
     if !targets.is_null() && !hooks.is_null() && !backups.is_null() && !results.is_null() {
         for (i, p) in pending.iter().enumerate() {
             unsafe {
-                (f.SetObjectArrayElement.unwrap())(env, targets, i as jsize, p.target.as_raw());
-                (f.SetObjectArrayElement.unwrap())(env, hooks, i as jsize, p.hook.as_raw());
-                (f.SetObjectArrayElement.unwrap())(env, backups, i as jsize, p.backup.as_raw());
+                (f.SetObjectArrayElement)(env, targets, i as jsize, p.target.as_raw());
+                (f.SetObjectArrayElement)(env, hooks, i as jsize, p.hook.as_raw());
+                (f.SetObjectArrayElement)(env, backups, i as jsize, p.backup.as_raw());
             }
         }
         unsafe {
             (ops.hook_methods)(env, targets, hooks, backups, results);
-            (f.GetBooleanArrayRegion.unwrap())(env, results, 0, n, flags.as_mut_ptr());
+            (f.GetBooleanArrayRegion)(env, results, 0, n, flags.as_mut_ptr());
         }
     }
     unsafe { clear_exception(env) };
@@ -819,15 +819,15 @@ unsafe fn flush_hook_batch(env: *mut JNIEnv) {
             registry().forget(p.key);
         }
         unsafe {
-            (f.DeleteGlobalRef.unwrap())(env, p.target.as_raw());
-            (f.DeleteGlobalRef.unwrap())(env, p.hook.as_raw());
-            (f.DeleteGlobalRef.unwrap())(env, p.backup.as_raw());
+            (f.DeleteGlobalRef)(env, p.target.as_raw());
+            (f.DeleteGlobalRef)(env, p.hook.as_raw());
+            (f.DeleteGlobalRef)(env, p.backup.as_raw());
         }
     }
     unsafe {
         for a in [targets, hooks, backups, results as jobject] {
             if !a.is_null() {
-                (f.DeleteLocalRef.unwrap())(env, a);
+                (f.DeleteLocalRef)(env, a);
             }
         }
     }
@@ -879,10 +879,10 @@ unsafe fn install_art_hook(
     let shorty = unsafe { CStr::from_ptr(shorty_buf.as_ptr()) }.to_str().ok()?;
 
     // Read modifiers via Java Executable.getModifiers() to know static & constructor status cleanly.
-    let target_cls = unsafe { (f.GetObjectClass.unwrap())(env, target_method) };
+    let target_cls = unsafe { (f.GetObjectClass)(env, target_method) };
     let mid_get_mod = unsafe { get_mid(env, target_cls, b"getModifiers\0", b"()I\0") }?;
-    let mods = unsafe { (f.CallIntMethodA.unwrap())(env, target_method, mid_get_mod, ptr::null()) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, target_cls) };
+    let mods = unsafe { (f.CallIntMethodA)(env, target_method, mid_get_mod, ptr::null()) };
+    unsafe { (f.DeleteLocalRef)(env, target_cls) };
     if unsafe { clear_exception(env) } {
         return None;
     }
@@ -890,11 +890,11 @@ unsafe fn install_art_hook(
     let is_static = (mods & ACC_STATIC) != 0;
 
     let j_target_name = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, target_method, cache.mid_exec_get_name.0, ptr::null())
+        (f.CallObjectMethodA)(env, target_method, cache.mid_exec_get_name.0, ptr::null())
     } as jstring;
     let mut target_name = unsafe { jstring_to_string(env, j_target_name) }.unwrap_or_else(|| "m".into());
     if !j_target_name.is_null() {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, j_target_name) };
+        unsafe { (f.DeleteLocalRef)(env, j_target_name) };
     }
     if target_name.contains('.') || target_name.contains('<') || target_name.contains('>') {
         target_name = "constructor".to_owned();
@@ -903,13 +903,13 @@ unsafe fn install_art_hook(
     }
 
     let j_hooker_name = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, hooker_class, cache.mid_class_get_name.0, ptr::null())
+        (f.CallObjectMethodA)(env, hooker_class, cache.mid_class_get_name.0, ptr::null())
     } as jstring;
     let hooker_name = unsafe { jstring_to_string(env, j_hooker_name) }?;
-    unsafe { (f.DeleteLocalRef.unwrap())(env, j_hooker_name) };
+    unsafe { (f.DeleteLocalRef)(env, j_hooker_name) };
 
     let hooker_cl = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, hooker_class, cache.mid_class_get_cl.0, ptr::null())
+        (f.CallObjectMethodA)(env, hooker_class, cache.mid_class_get_cl.0, ptr::null())
     };
     if hooker_cl.is_null() || unsafe { clear_exception(env) } {
         return None;
@@ -935,22 +935,22 @@ unsafe fn install_art_hook(
         Ok(img) => img,
         Err(e) => {
             log_e!("build_hook_dex failed for {target_name} ({shorty}): {e:?}");
-            unsafe { (f.DeleteLocalRef.unwrap())(env, hooker_cl) };
+            unsafe { (f.DeleteLocalRef)(env, hooker_cl) };
             return None;
         }
     };
 
     // Pin DEX memory and open via dalvik.system.DexFile(ByteBuffer[], null, null).
     let (dex_ptr, dex_len) = pin_dex_buffer(dex_img.bytes);
-    let direct_buf = unsafe { (f.NewDirectByteBuffer.unwrap())(env, dex_ptr, dex_len) };
-    let buf_arr = unsafe { (f.NewObjectArray.unwrap())(env, 1, cache.cls_byte_buffer.0, direct_buf) };
+    let direct_buf = unsafe { (f.NewDirectByteBuffer)(env, dex_ptr, dex_len) };
+    let buf_arr = unsafe { (f.NewObjectArray)(env, 1, cache.cls_byte_buffer.0, direct_buf) };
     let dex_args = [
         jvalue { l: buf_arr },
         jvalue { l: ptr::null_mut() },
         jvalue { l: ptr::null_mut() },
     ];
     let java_dex = unsafe {
-        (f.NewObjectA.unwrap())(
+        (f.NewObjectA)(
             env,
             cache.cls_dex_file.0,
             cache.mid_dex_file_init.0,
@@ -958,27 +958,27 @@ unsafe fn install_art_hook(
         )
     };
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, buf_arr);
-        (f.DeleteLocalRef.unwrap())(env, direct_buf);
+        (f.DeleteLocalRef)(env, buf_arr);
+        (f.DeleteLocalRef)(env, direct_buf);
     }
     if java_dex.is_null() || unsafe { clear_exception(env) } {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, hooker_cl) };
+        unsafe { (f.DeleteLocalRef)(env, hooker_cl) };
         log_e!("install_art_hook: failed to construct DexFile for {gen_class_name}");
         return None;
     }
 
     let child_cl = unsafe { stub_loader_for(env, hooker_cl) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, hooker_cl) };
+    unsafe { (f.DeleteLocalRef)(env, hooker_cl) };
     if child_cl.is_null() {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, java_dex) };
+        unsafe { (f.DeleteLocalRef)(env, java_dex) };
         return None;
     }
 
     let c_gen_name = CString::new(gen_class_name.as_str()).ok()?;
-    let j_gen_name = unsafe { (f.NewStringUTF.unwrap())(env, c_gen_name.as_ptr()) };
+    let j_gen_name = unsafe { (f.NewStringUTF)(env, c_gen_name.as_ptr()) };
     let load_args = [jvalue { l: j_gen_name }, jvalue { l: child_cl }];
     let built_cls = unsafe {
-        (f.CallObjectMethodA.unwrap())(
+        (f.CallObjectMethodA)(
             env,
             java_dex,
             cache.mid_dex_file_load_class.0,
@@ -986,9 +986,9 @@ unsafe fn install_art_hook(
         )
     } as jclass;
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, j_gen_name);
-        (f.DeleteLocalRef.unwrap())(env, child_cl);
-        (f.DeleteLocalRef.unwrap())(env, java_dex);
+        (f.DeleteLocalRef)(env, j_gen_name);
+        (f.DeleteLocalRef)(env, child_cl);
+        (f.DeleteLocalRef)(env, java_dex);
     }
     if built_cls.is_null() || unsafe { clear_exception(env) } {
         log_e!("install_art_hook: failed to load {gen_class_name}");
@@ -1001,7 +1001,7 @@ unsafe fn install_art_hook(
     let c_sig = CString::new(dex_img.hook_signature.as_str()).ok()?;
 
     let hooker_fid = unsafe {
-        (f.GetStaticFieldID.unwrap())(
+        (f.GetStaticFieldID)(
             env,
             built_cls,
             b"h\0".as_ptr() as *const c_char,
@@ -1009,10 +1009,10 @@ unsafe fn install_art_hook(
         )
     };
     let hook_mid = unsafe {
-        (f.GetStaticMethodID.unwrap())(env, built_cls, c_hook_name.as_ptr(), c_sig.as_ptr())
+        (f.GetStaticMethodID)(env, built_cls, c_hook_name.as_ptr(), c_sig.as_ptr())
     };
     let backup_mid = unsafe {
-        (f.GetStaticMethodID.unwrap())(
+        (f.GetStaticMethodID)(
             env,
             built_cls,
             b"backup\0".as_ptr() as *const c_char,
@@ -1024,7 +1024,7 @@ unsafe fn install_art_hook(
         || backup_mid.is_null()
         || unsafe { clear_exception(env) }
     {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, built_cls) };
+        unsafe { (f.DeleteLocalRef)(env, built_cls) };
         log_e!("install_art_hook: failed to resolve generated members");
         return None;
     }
@@ -1039,25 +1039,25 @@ unsafe fn install_art_hook(
         )
     }?;
     let init_arg = jvalue { l: target_method };
-    let hooker_obj = unsafe { (f.NewObjectA.unwrap())(env, hooker_class, hooker_ctor, &init_arg) };
+    let hooker_obj = unsafe { (f.NewObjectA)(env, hooker_class, hooker_ctor, &init_arg) };
     if hooker_obj.is_null() || unsafe { clear_exception(env) } {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, built_cls) };
+        unsafe { (f.DeleteLocalRef)(env, built_cls) };
         return None;
     }
-    unsafe { (f.SetStaticObjectField.unwrap())(env, built_cls, hooker_fid, hooker_obj) };
+    unsafe { (f.SetStaticObjectField)(env, built_cls, hooker_fid, hooker_obj) };
 
-    let reflected_hook = unsafe { (f.ToReflectedMethod.unwrap())(env, built_cls, hook_mid, 1) };
-    let reflected_backup = unsafe { (f.ToReflectedMethod.unwrap())(env, built_cls, backup_mid, 1) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, built_cls) };
+    let reflected_hook = unsafe { (f.ToReflectedMethod)(env, built_cls, hook_mid, JNI_TRUE) };
+    let reflected_backup = unsafe { (f.ToReflectedMethod)(env, built_cls, backup_mid, JNI_TRUE) };
+    unsafe { (f.DeleteLocalRef)(env, built_cls) };
     if reflected_hook.is_null() || reflected_backup.is_null() || unsafe { clear_exception(env) } {
         unsafe {
             if !reflected_hook.is_null() {
-                (f.DeleteLocalRef.unwrap())(env, reflected_hook);
+                (f.DeleteLocalRef)(env, reflected_hook);
             }
             if !reflected_backup.is_null() {
-                (f.DeleteLocalRef.unwrap())(env, reflected_backup);
+                (f.DeleteLocalRef)(env, reflected_backup);
             }
-            (f.DeleteLocalRef.unwrap())(env, hooker_obj);
+            (f.DeleteLocalRef)(env, hooker_obj);
         }
         return None;
     }
@@ -1065,7 +1065,7 @@ unsafe fn install_art_hook(
     // Mark backup accessible and wire it directly onto `KaitNativeHooker.backup` for zero-JNI dispatch.
     let acc_arg = jvalue { z: JNI_TRUE };
     unsafe {
-        (f.CallVoidMethodA.unwrap())(
+        (f.CallVoidMethodA)(
             env,
             reflected_backup,
             cache.mid_exec_set_accessible.0,
@@ -1076,11 +1076,11 @@ unsafe fn install_art_hook(
 
     // Install the ROM-native ART hook (zero Dobby, zero memfd, selective JIT caller deopt).
     let ok = unsafe { commit_art_hook(env, ops, target_method, reflected_hook, reflected_backup) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, reflected_hook) };
+    unsafe { (f.DeleteLocalRef)(env, reflected_hook) };
     if !ok {
         unsafe {
-            (f.DeleteLocalRef.unwrap())(env, reflected_backup);
-            (f.DeleteLocalRef.unwrap())(env, hooker_obj);
+            (f.DeleteLocalRef)(env, reflected_backup);
+            (f.DeleteLocalRef)(env, hooker_obj);
         }
         return None;
     }
@@ -1089,14 +1089,14 @@ unsafe fn install_art_hook(
     if let Some(fid_backup) =
         unsafe { get_fid(env, hooker_class, b"backup\0", b"Ljava/lang/reflect/Method;\0") }
     {
-        unsafe { (f.SetObjectField.unwrap())(env, hooker_obj, fid_backup, reflected_backup) };
+        unsafe { (f.SetObjectField)(env, hooker_obj, fid_backup, reflected_backup) };
     }
 
-    let global_backup = unsafe { (f.NewGlobalRef.unwrap())(env, reflected_backup) };
-    let global_hooker = unsafe { (f.NewGlobalRef.unwrap())(env, hooker_obj) };
+    let global_backup = unsafe { (f.NewGlobalRef)(env, reflected_backup) };
+    let global_hooker = unsafe { (f.NewGlobalRef)(env, hooker_obj) };
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, reflected_backup);
-        (f.DeleteLocalRef.unwrap())(env, hooker_obj);
+        (f.DeleteLocalRef)(env, reflected_backup);
+        (f.DeleteLocalRef)(env, hooker_obj);
     }
     if global_backup.is_null() || global_hooker.is_null() {
         return None;
@@ -1127,18 +1127,18 @@ unsafe extern "C" fn jni_hook_method(
         return JNI_FALSE;
     }
     let f = unsafe { jni_fn(env) };
-    let cb_global = unsafe { (f.NewGlobalRef.unwrap())(env, callback) };
+    let cb_global = unsafe { (f.NewGlobalRef)(env, callback) };
     if cb_global.is_null() {
         return JNI_FALSE;
     }
     let Some((hooker_ref, snap)) = registry().add_callback(
         key,
-        use_modern_api != 0,
+        use_modern_api,
         priority,
         GlobalObj::from_raw(cb_global),
         || unsafe { install_art_hook(env, hook_method, hooker) },
     ) else {
-        unsafe { (f.DeleteGlobalRef.unwrap())(env, cb_global) };
+        unsafe { (f.DeleteGlobalRef)(env, cb_global) };
         return JNI_FALSE;
     };
     unsafe { publish_snapshot(env, hooker_ref.as_raw(), &snap) };
@@ -1163,15 +1163,15 @@ unsafe extern "C" fn jni_unhook_method(
     }
     let f = unsafe { jni_fn(env) };
     let Some((removed, hooker_ref, snap)) =
-        registry().remove_callback(key, use_modern_api != 0, |stored| {
-            unsafe { (f.IsSameObject.unwrap())(env, stored.as_raw(), callback) == JNI_TRUE }
+        registry().remove_callback(key, use_modern_api, |stored| {
+            unsafe { (f.IsSameObject)(env, stored.as_raw(), callback) == JNI_TRUE }
         })
     else {
         return JNI_FALSE;
     };
     unsafe {
         publish_snapshot(env, hooker_ref.as_raw(), &snap);
-        (f.DeleteGlobalRef.unwrap())(env, removed.as_raw());
+        (f.DeleteGlobalRef)(env, removed.as_raw());
     }
     JNI_TRUE
 }
@@ -1194,23 +1194,23 @@ unsafe extern "C" fn jni_replace_callback(
         return JNI_FALSE;
     }
     let f = unsafe { jni_fn(env) };
-    let new_global = unsafe { (f.NewGlobalRef.unwrap())(env, new_callback) };
+    let new_global = unsafe { (f.NewGlobalRef)(env, new_callback) };
     if new_global.is_null() {
         return JNI_FALSE;
     }
     let Some((old_global, hooker_ref, snap)) = registry().replace_callback(
         key,
-        use_modern_api != 0,
-        |stored| unsafe { (f.IsSameObject.unwrap())(env, stored.as_raw(), old_callback) == JNI_TRUE },
+        use_modern_api,
+        |stored| unsafe { (f.IsSameObject)(env, stored.as_raw(), old_callback) == JNI_TRUE },
         GlobalObj::from_raw(new_global),
         new_priority,
     ) else {
-        unsafe { (f.DeleteGlobalRef.unwrap())(env, new_global) };
+        unsafe { (f.DeleteGlobalRef)(env, new_global) };
         return JNI_FALSE;
     };
     unsafe {
         publish_snapshot(env, hooker_ref.as_raw(), &snap);
-        (f.DeleteGlobalRef.unwrap())(env, old_global.as_raw());
+        (f.DeleteGlobalRef)(env, old_global.as_raw());
     }
     JNI_TRUE
 }
@@ -1245,7 +1245,7 @@ unsafe extern "C" fn jni_invoke_original_method(
     let cache = jni_cache();
     let call_args = [jvalue { l: thiz }, jvalue { l: args }];
     unsafe {
-        (f.CallObjectMethodA.unwrap())(
+        (f.CallObjectMethodA)(
             env,
             method_to_invoke,
             cache.mid_method_invoke.0,
@@ -1259,10 +1259,10 @@ unsafe extern "C" fn jni_allocate_object(env: *mut JNIEnv, _cls: jclass, target_
     let cache = jni_cache();
     const ACC_ABSTRACT: jint = 0x0400;
     let invalid = target_cls.is_null()
-        || unsafe { (f.CallBooleanMethodA.unwrap())(env, target_cls, cache.mid_class_is_interface.0, ptr::null()) } == JNI_TRUE
-        || unsafe { (f.CallBooleanMethodA.unwrap())(env, target_cls, cache.mid_class_is_array.0, ptr::null()) } == JNI_TRUE
-        || unsafe { (f.CallBooleanMethodA.unwrap())(env, target_cls, cache.mid_class_is_primitive.0, ptr::null()) } == JNI_TRUE
-        || (unsafe { (f.CallIntMethodA.unwrap())(env, target_cls, cache.mid_class_get_modifiers.0, ptr::null()) } & ACC_ABSTRACT) != 0;
+        || unsafe { (f.CallBooleanMethodA)(env, target_cls, cache.mid_class_is_interface.0, ptr::null()) } == JNI_TRUE
+        || unsafe { (f.CallBooleanMethodA)(env, target_cls, cache.mid_class_is_array.0, ptr::null()) } == JNI_TRUE
+        || unsafe { (f.CallBooleanMethodA)(env, target_cls, cache.mid_class_is_primitive.0, ptr::null()) } == JNI_TRUE
+        || (unsafe { (f.CallIntMethodA)(env, target_cls, cache.mid_class_get_modifiers.0, ptr::null()) } & ACC_ABSTRACT) != 0;
     if invalid {
         unsafe {
             throw_new(
@@ -1273,36 +1273,36 @@ unsafe extern "C" fn jni_allocate_object(env: *mut JNIEnv, _cls: jclass, target_
         }
         return ptr::null_mut();
     }
-    unsafe { (f.AllocObject.unwrap())(env, target_cls) }
+    unsafe { (f.AllocObject)(env, target_cls) }
 }
 
 unsafe fn pretty_name(env: *mut JNIEnv, cls: jclass) -> String {
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
     let jname = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, cls, cache.mid_class_get_type_name.0, ptr::null())
+        (f.CallObjectMethodA)(env, cls, cache.mid_class_get_type_name.0, ptr::null())
     } as jstring;
     if jname.is_null() {
         unsafe { clear_exception(env) };
         return "?".to_owned();
     }
     let s = unsafe { jstring_to_string(env, jname) }.unwrap_or_else(|| "?".to_owned());
-    unsafe { (f.DeleteLocalRef.unwrap())(env, jname) };
+    unsafe { (f.DeleteLocalRef)(env, jname) };
     s
 }
 
 unsafe fn wrapper_of(env: *mut JNIEnv, val: jobject) -> Option<&'static PrimitiveWrapper> {
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
-    let vcls = unsafe { (f.GetObjectClass.unwrap())(env, val) };
+    let vcls = unsafe { (f.GetObjectClass)(env, val) };
     let mut found = None;
     for w in &cache.wrappers {
-        if unsafe { (f.IsSameObject.unwrap())(env, vcls, w.clazz.0) == JNI_TRUE } {
+        if unsafe { (f.IsSameObject)(env, vcls, w.clazz.0) == JNI_TRUE } {
             found = Some(w);
             break;
         }
     }
-    unsafe { (f.DeleteLocalRef.unwrap())(env, vcls) };
+    unsafe { (f.DeleteLocalRef)(env, vcls) };
     found
 }
 
@@ -1319,19 +1319,19 @@ unsafe fn unbox_widened(
     let f = unsafe { jni_fn(env) };
     if from.shorty == 'Z' {
         return jvalue {
-            z: unsafe { (f.CallBooleanMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) },
+            z: unsafe { (f.CallBooleanMethodA)(env, val, from.unbox.0, ptr::null()) },
         };
     }
     let mut integral: i64 = 0;
     let mut floating: f64 = 0.0;
     match from.shorty {
-        'B' => integral = unsafe { (f.CallByteMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) } as i64,
-        'C' => integral = unsafe { (f.CallCharMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) } as i64,
-        'S' => integral = unsafe { (f.CallShortMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) } as i64,
-        'I' => integral = unsafe { (f.CallIntMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) } as i64,
-        'J' => integral = unsafe { (f.CallLongMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) },
-        'F' => floating = unsafe { (f.CallFloatMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) } as f64,
-        _ => floating = unsafe { (f.CallDoubleMethodA.unwrap())(env, val, from.unbox.0, ptr::null()) },
+        'B' => integral = unsafe { (f.CallByteMethodA)(env, val, from.unbox.0, ptr::null()) } as i64,
+        'C' => integral = unsafe { (f.CallCharMethodA)(env, val, from.unbox.0, ptr::null()) } as i64,
+        'S' => integral = unsafe { (f.CallShortMethodA)(env, val, from.unbox.0, ptr::null()) } as i64,
+        'I' => integral = unsafe { (f.CallIntMethodA)(env, val, from.unbox.0, ptr::null()) } as i64,
+        'J' => integral = unsafe { (f.CallLongMethodA)(env, val, from.unbox.0, ptr::null()) },
+        'F' => floating = unsafe { (f.CallFloatMethodA)(env, val, from.unbox.0, ptr::null()) } as f64,
+        _ => floating = unsafe { (f.CallDoubleMethodA)(env, val, from.unbox.0, ptr::null()) },
     }
     let is_fp = matches!(from.shorty, 'F' | 'D');
     match to {
@@ -1365,7 +1365,7 @@ unsafe extern "C" fn jni_invoke_original(
         if let Some(backup) = registry().backup_of(key) {
             let call_args = [jvalue { l: thiz }, jvalue { l: args }];
             return unsafe {
-                (f.CallObjectMethodA.unwrap())(
+                (f.CallObjectMethodA)(
                     env,
                     backup.as_raw(),
                     cache.mid_method_invoke.0,
@@ -1375,20 +1375,20 @@ unsafe extern "C" fn jni_invoke_original(
         }
     }
 
-    if is_static != 0 {
+    if is_static {
         thiz = ptr::null_mut();
     } else if thiz.is_null() {
         unsafe { throw_new(env, b"java/lang/NullPointerException\0", "null receiver") };
         return ptr::null_mut();
-    } else if unsafe { (f.IsInstanceOf.unwrap())(env, thiz, declaring_class) } != JNI_TRUE {
-        let actual = unsafe { (f.GetObjectClass.unwrap())(env, thiz) };
+    } else if unsafe { (f.IsInstanceOf)(env, thiz, declaring_class) } != JNI_TRUE {
+        let actual = unsafe { (f.GetObjectClass)(env, thiz) };
         let msg = format!(
             "Expected receiver of type {}, but got {}",
             unsafe { pretty_name(env, declaring_class) },
             unsafe { pretty_name(env, actual) }
         );
         unsafe {
-            (f.DeleteLocalRef.unwrap())(env, actual);
+            (f.DeleteLocalRef)(env, actual);
             throw_new(env, b"java/lang/IllegalArgumentException\0", &msg);
         }
         return ptr::null_mut();
@@ -1397,12 +1397,12 @@ unsafe extern "C" fn jni_invoke_original(
     let param_len = if parameter_types.is_null() {
         0usize
     } else {
-        unsafe { (f.GetArrayLength.unwrap())(env, parameter_types) as usize }
+        unsafe { (f.GetArrayLength)(env, parameter_types) as usize }
     };
     let args_len = if args.is_null() {
         0usize
     } else {
-        unsafe { (f.GetArrayLength.unwrap())(env, args) as usize }
+        unsafe { (f.GetArrayLength)(env, args) as usize }
     };
     if args_len != param_len {
         let msg = format!("Wrong number of arguments; expected {param_len}, got {args_len}");
@@ -1412,7 +1412,7 @@ unsafe extern "C" fn jni_invoke_original(
     let shorty_len = if shorty.is_null() {
         0usize
     } else {
-        unsafe { (f.GetArrayLength.unwrap())(env, shorty) as usize }
+        unsafe { (f.GetArrayLength)(env, shorty) as usize }
     };
     if !validate_shorty_len(param_len, shorty_len) {
         unsafe {
@@ -1427,28 +1427,28 @@ unsafe extern "C" fn jni_invoke_original(
 
     let mut shorty_chars: SmallVec<[jchar; 16]> = SmallVec::from_elem(0, shorty_len);
     unsafe {
-        (f.GetCharArrayRegion.unwrap())(env, shorty, 0, shorty_len as jsize, shorty_chars.as_mut_ptr());
+        (f.GetCharArrayRegion)(env, shorty, 0, shorty_len as jsize, shorty_chars.as_mut_ptr());
     }
-    if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+    if unsafe { (f.ExceptionCheck)(env) } {
         return ptr::null_mut();
     }
 
     let mut jvals: SmallVec<[jvalue; 8]> = SmallVec::with_capacity(param_len);
     for i in 0..param_len {
-        let elem = unsafe { (f.GetObjectArrayElement.unwrap())(env, args, i as jsize) };
-        if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+        let elem = unsafe { (f.GetObjectArrayElement)(env, args, i as jsize) };
+        if unsafe { (f.ExceptionCheck)(env) } {
             return ptr::null_mut();
         }
         let declared = char::from_u32(shorty_chars[i + 1] as u32).unwrap_or('?');
         if declared == 'L' {
             if !elem.is_null() {
                 let param_cls =
-                    unsafe { (f.GetObjectArrayElement.unwrap())(env, parameter_types, i as jsize) } as jclass;
-                let ok = unsafe { (f.IsInstanceOf.unwrap())(env, elem, param_cls) == JNI_TRUE };
-                unsafe { (f.DeleteLocalRef.unwrap())(env, param_cls) };
+                    unsafe { (f.GetObjectArrayElement)(env, parameter_types, i as jsize) } as jclass;
+                let ok = unsafe { (f.IsInstanceOf)(env, elem, param_cls) == JNI_TRUE };
+                unsafe { (f.DeleteLocalRef)(env, param_cls) };
                 if !ok {
                     unsafe {
-                        (f.DeleteLocalRef.unwrap())(env, elem);
+                        (f.DeleteLocalRef)(env, elem);
                         throw_new(env, b"java/lang/IllegalArgumentException\0", "argument type mismatch");
                     }
                     return ptr::null_mut();
@@ -1465,39 +1465,39 @@ unsafe extern "C" fn jni_invoke_original(
         }
         let Some(w) = (unsafe { wrapper_of(env, elem) }) else {
             unsafe {
-                (f.DeleteLocalRef.unwrap())(env, elem);
+                (f.DeleteLocalRef)(env, elem);
                 throw_new(env, b"java/lang/IllegalArgumentException\0", "argument type mismatch");
             }
             return ptr::null_mut();
         };
         if !widens(w.shorty, declared) {
             unsafe {
-                (f.DeleteLocalRef.unwrap())(env, elem);
+                (f.DeleteLocalRef)(env, elem);
                 throw_new(env, b"java/lang/IllegalArgumentException\0", "argument type mismatch");
             }
             return ptr::null_mut();
         }
         let v = unsafe { unbox_widened(env, w, declared, elem) };
-        unsafe { (f.DeleteLocalRef.unwrap())(env, elem) };
-        if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+        unsafe { (f.DeleteLocalRef)(env, elem) };
+        if unsafe { (f.ExceptionCheck)(env) } {
             return ptr::null_mut();
         }
         jvals.push(v);
     }
 
-    let target = unsafe { (f.FromReflectedMethod.unwrap())(env, executable) };
+    let target = unsafe { (f.FromReflectedMethod)(env, executable) };
     let args_ptr = if jvals.is_empty() { ptr::null() } else { jvals.as_ptr() };
     let returns = char::from_u32(shorty_chars[0] as u32).unwrap_or('V');
     let mut ret_val = jvalue { j: 0 };
 
     macro_rules! dispatch {
         ($static_fn:ident, $nonvirt_fn:ident, $virt_fn:ident, $field:ident) => {{
-            ret_val.$field = if is_static != 0 {
-                unsafe { (f.$static_fn.unwrap())(env, declaring_class, target, args_ptr) }
-            } else if non_virtual != 0 {
-                unsafe { (f.$nonvirt_fn.unwrap())(env, thiz, declaring_class, target, args_ptr) }
+            ret_val.$field = if is_static {
+                unsafe { (f.$static_fn)(env, declaring_class, target, args_ptr) }
+            } else if non_virtual {
+                unsafe { (f.$nonvirt_fn)(env, thiz, declaring_class, target, args_ptr) }
             } else {
-                unsafe { (f.$virt_fn.unwrap())(env, thiz, target, args_ptr) }
+                unsafe { (f.$virt_fn)(env, thiz, target, args_ptr) }
             };
         }};
     }
@@ -1513,24 +1513,24 @@ unsafe extern "C" fn jni_invoke_original(
         'Z' => dispatch!(CallStaticBooleanMethodA, CallNonvirtualBooleanMethodA, CallBooleanMethodA, z),
         'L' => dispatch!(CallStaticObjectMethodA, CallNonvirtualObjectMethodA, CallObjectMethodA, l),
         _ => {
-            if is_static != 0 {
-                unsafe { (f.CallStaticVoidMethodA.unwrap())(env, declaring_class, target, args_ptr) };
-            } else if non_virtual != 0 {
-                unsafe { (f.CallNonvirtualVoidMethodA.unwrap())(env, thiz, declaring_class, target, args_ptr) };
+            if is_static {
+                unsafe { (f.CallStaticVoidMethodA)(env, declaring_class, target, args_ptr) };
+            } else if non_virtual {
+                unsafe { (f.CallNonvirtualVoidMethodA)(env, thiz, declaring_class, target, args_ptr) };
             } else {
-                unsafe { (f.CallVoidMethodA.unwrap())(env, thiz, target, args_ptr) };
+                unsafe { (f.CallVoidMethodA)(env, thiz, target, args_ptr) };
             }
         }
     }
 
-    let thrown = unsafe { (f.ExceptionOccurred.unwrap())(env) };
+    let thrown = unsafe { (f.ExceptionOccurred)(env) };
     if !thrown.is_null() {
-        unsafe { (f.ExceptionClear.unwrap())(env) };
+        unsafe { (f.ExceptionClear)(env) };
         let ite_arg = jvalue { l: thrown };
-        let ite = unsafe { (f.NewObjectA.unwrap())(env, cache.cls_ite.0, cache.mid_ite_init.0, &ite_arg) };
-        unsafe { (f.DeleteLocalRef.unwrap())(env, thrown) };
+        let ite = unsafe { (f.NewObjectA)(env, cache.cls_ite.0, cache.mid_ite_init.0, &ite_arg) };
+        unsafe { (f.DeleteLocalRef)(env, thrown) };
         if !ite.is_null() {
-            unsafe { (f.Throw.unwrap())(env, ite as jthrowable) };
+            unsafe { (f.Throw)(env, ite as jthrowable) };
         }
         return ptr::null_mut();
     }
@@ -1542,14 +1542,14 @@ unsafe extern "C" fn jni_invoke_original(
         return ptr::null_mut();
     }
     if let Some(w) = wrapper_for(returns) {
-        return unsafe { (f.CallStaticObjectMethodA.unwrap())(env, w.clazz.0, w.box_mid.0, &ret_val) };
+        return unsafe { (f.CallStaticObjectMethodA)(env, w.clazz.0, w.box_mid.0, &ret_val) };
     }
     ptr::null_mut()
 }
 
 unsafe extern "C" fn jni_instance_of(env: *mut JNIEnv, _cls: jclass, obj: jobject, expected: jclass) -> jboolean {
     let f = unsafe { jni_fn(env) };
-    unsafe { (f.IsInstanceOf.unwrap())(env, obj, expected) }
+    unsafe { (f.IsInstanceOf)(env, obj, expected) }
 }
 
 unsafe extern "C" fn jni_set_trusted(env: *mut JNIEnv, _cls: jclass, cookie: jobject) -> jboolean {
@@ -1584,28 +1584,28 @@ unsafe extern "C" fn jni_callback_snapshot(
     };
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
-    let res = unsafe { (f.NewObjectArray.unwrap())(env, 2, cache.cls_object_array.0, ptr::null_mut()) };
+    let res = unsafe { (f.NewObjectArray)(env, 2, cache.cls_object_array.0, ptr::null_mut()) };
     let modern = unsafe {
-        (f.NewObjectArray.unwrap())(env, snap.modern.len() as jsize, callback_class, ptr::null_mut())
+        (f.NewObjectArray)(env, snap.modern.len() as jsize, callback_class, ptr::null_mut())
     };
     let legacy = unsafe {
-        (f.NewObjectArray.unwrap())(env, snap.legacy.len() as jsize, cache.cls_object.0, ptr::null_mut())
+        (f.NewObjectArray)(env, snap.legacy.len() as jsize, cache.cls_object.0, ptr::null_mut())
     };
     if res.is_null() || modern.is_null() || legacy.is_null() {
         unsafe { clear_exception(env) };
         return ptr::null_mut();
     }
     for (i, &cb) in snap.modern.iter().enumerate() {
-        unsafe { (f.SetObjectArrayElement.unwrap())(env, modern, i as jsize, cb.as_raw()) };
+        unsafe { (f.SetObjectArrayElement)(env, modern, i as jsize, cb.as_raw()) };
     }
     for (i, &cb) in snap.legacy.iter().enumerate() {
-        unsafe { (f.SetObjectArrayElement.unwrap())(env, legacy, i as jsize, cb.as_raw()) };
+        unsafe { (f.SetObjectArrayElement)(env, legacy, i as jsize, cb.as_raw()) };
     }
     unsafe {
-        (f.SetObjectArrayElement.unwrap())(env, res, 0, modern);
-        (f.SetObjectArrayElement.unwrap())(env, res, 1, legacy);
-        (f.DeleteLocalRef.unwrap())(env, modern);
-        (f.DeleteLocalRef.unwrap())(env, legacy);
+        (f.SetObjectArrayElement)(env, res, 0, modern);
+        (f.SetObjectArrayElement)(env, res, 1, legacy);
+        (f.DeleteLocalRef)(env, modern);
+        (f.DeleteLocalRef)(env, legacy);
     }
     res
 }
@@ -1628,11 +1628,11 @@ unsafe extern "C" fn jni_legacy_api_prefixes(env: *mut JNIEnv, _cls: jclass) -> 
     let Some(str_cls) = (unsafe { find_global_class(env, b"java/lang/String\0") }) else {
         return ptr::null_mut();
     };
-    let val = unsafe { (f.NewStringUTF.unwrap())(env, b"de.robv.android.xposed.\0".as_ptr() as *const c_char) };
-    let arr = unsafe { (f.NewObjectArray.unwrap())(env, 1, str_cls, val) };
+    let val = unsafe { (f.NewStringUTF)(env, b"de.robv.android.xposed.\0".as_ptr() as *const c_char) };
+    let arr = unsafe { (f.NewObjectArray)(env, 1, str_cls, val) };
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, val);
-        (f.DeleteGlobalRef.unwrap())(env, str_cls);
+        (f.DeleteLocalRef)(env, val);
+        (f.DeleteGlobalRef)(env, str_cls);
     }
     arr
 }
@@ -1682,8 +1682,8 @@ unsafe extern "C" fn jni_init_xresources_native(env: *mut JNIEnv, _cls: jclass) 
         log_e!("initXResourcesNative: XResources class not found");
         return JNI_FALSE;
     }
-    let cls_xres = unsafe { (f.NewGlobalRef.unwrap())(env, local_xres) } as jclass;
-    unsafe { (f.DeleteLocalRef.unwrap())(env, local_xres) };
+    let cls_xres = unsafe { (f.NewGlobalRef)(env, local_xres) } as jclass;
+    unsafe { (f.DeleteLocalRef)(env, local_xres) };
 
     let Some(mid_res) = (unsafe {
         get_static_mid(
@@ -1754,16 +1754,16 @@ unsafe extern "C" fn jni_build_dummy_class_loader(
     let (ptr_buf, len) = pin_dex_buffer(dex_bytes);
     let f = unsafe { jni_fn(env) };
     let cache = jni_cache();
-    let direct_buf = unsafe { (f.NewDirectByteBuffer.unwrap())(env, ptr_buf, len) };
+    let direct_buf = unsafe { (f.NewDirectByteBuffer)(env, ptr_buf, len) };
     if direct_buf.is_null() {
         unsafe { clear_exception(env) };
         return ptr::null_mut();
     }
     let args = [jvalue { l: direct_buf }, jvalue { l: parent }];
     let loader = unsafe {
-        (f.NewObjectA.unwrap())(env, cache.cls_in_mem_cl.0, cache.mid_in_mem_cl_init.0, args.as_ptr())
+        (f.NewObjectA)(env, cache.cls_in_mem_cl.0, cache.mid_in_mem_cl_init.0, args.as_ptr())
     };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, direct_buf) };
+    unsafe { (f.DeleteLocalRef)(env, direct_buf) };
     if unsafe { clear_exception(env) } {
         return ptr::null_mut();
     }
@@ -1819,22 +1819,22 @@ unsafe extern "C" fn jni_rewrite_xml_references_native(
                     let mut u16_len: usize = 0;
                     let u16_ptr = unsafe { (xml.attr_name_utf16)(parser, name_id, &mut u16_len) };
                     if !u16_ptr.is_null() && u16_len > 0 {
-                        let jstr = unsafe { (f.NewString.unwrap())(env, u16_ptr, u16_len as jsize) };
-                        if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+                        let jstr = unsafe { (f.NewString)(env, u16_ptr, u16_len as jsize) };
+                        if unsafe { (f.ExceptionCheck)(env) } {
                             unsafe { (xml.restart)(parser) };
                             return;
                         }
                         let args = [jvalue { l: jstr }, jvalue { l: orig_res }];
                         let new_attr_id = unsafe {
-                            (f.CallStaticIntMethodA.unwrap())(
+                            (f.CallStaticIntMethodA)(
                                 env,
                                 xml.cls_xresources.0,
                                 xml.mid_translate_attr_id.0,
                                 args.as_ptr(),
                             )
                         };
-                        unsafe { (f.DeleteLocalRef.unwrap())(env, jstr) };
-                        if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+                        unsafe { (f.DeleteLocalRef)(env, jstr) };
+                        if unsafe { (f.ExceptionCheck)(env) } {
                             unsafe { (xml.restart)(parser) };
                             return;
                         }
@@ -1856,14 +1856,14 @@ unsafe extern "C" fn jni_rewrite_xml_references_native(
                 jvalue { l: rep_res },
             ];
             let new_val = unsafe {
-                (f.CallStaticIntMethodA.unwrap())(
+                (f.CallStaticIntMethodA)(
                     env,
                     xml.cls_xresources.0,
                     xml.mid_translate_res_id.0,
                     args.as_ptr(),
                 )
             } as u32;
-            if unsafe { (f.ExceptionCheck.unwrap())(env) } != 0 {
+            if unsafe { (f.ExceptionCheck)(env) } {
                 unsafe { (xml.restart)(parser) };
                 return;
             }
@@ -2057,9 +2057,9 @@ unsafe fn register_natives_on(
         return false;
     }
     let rc = unsafe {
-        (f.RegisterNatives.unwrap())(env, cls, methods.as_ptr(), methods.len() as jint)
+        (f.RegisterNatives)(env, cls, methods.as_ptr(), methods.len() as jint)
     };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, cls) };
+    unsafe { (f.DeleteLocalRef)(env, cls) };
     if rc != 0 || unsafe { clear_exception(env) } {
         log_e!("register_natives failed for {class_name} (rc={rc})");
         return false;
@@ -2196,12 +2196,12 @@ pub unsafe extern "C" fn yasvara_kait_attach(
 
     // 1. Claim the one-shot ROM-native ART operations table via JavaVM::GetEnv.
     let mut vm: *mut JavaVM = ptr::null_mut();
-    if unsafe { (f.GetJavaVM.unwrap())(env, &mut vm) } != JNI_OK || vm.is_null() {
+    if unsafe { (f.GetJavaVM)(env, &mut vm) } != JNI_OK || vm.is_null() {
         log_e!("GetJavaVM failed");
         return JNI_FALSE;
     }
     let mut raw_ops: *mut c_void = ptr::null_mut();
-    let get_env_fn = unsafe { (**vm).GetEnv.unwrap() };
+    let get_env_fn = unsafe { (**vm).v1_2.GetEnv };
     if unsafe { get_env_fn(vm, &mut raw_ops, KAIT_OPS_MAGIC) } != JNI_OK || raw_ops.is_null() {
         log_e!("ROM ART KaitOps unavailable");
         return JNI_FALSE;
@@ -2226,28 +2226,28 @@ pub unsafe extern "C" fn yasvara_kait_attach(
             b"()Ljava/lang/ClassLoader;\0",
         )
     }) else {
-        unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_cl) };
+        unsafe { (f.DeleteGlobalRef)(env, cls_cl) };
         return JNI_FALSE;
     };
-    let system_cl = unsafe { (f.CallStaticObjectMethodA.unwrap())(env, cls_cl, mid_get_sys, ptr::null()) };
+    let system_cl = unsafe { (f.CallStaticObjectMethodA)(env, cls_cl, mid_get_sys, ptr::null()) };
     let mid_get_parent =
         unsafe { get_mid(env, cls_cl, b"getParent\0", b"()Ljava/lang/ClassLoader;\0") };
-    unsafe { (f.DeleteGlobalRef.unwrap())(env, cls_cl) };
+    unsafe { (f.DeleteGlobalRef)(env, cls_cl) };
     if system_cl.is_null() || mid_get_parent.is_none() || unsafe { clear_exception(env) } {
         log_e!("cannot obtain system ClassLoader");
         return JNI_FALSE;
     }
     let parent_cl = unsafe {
-        (f.CallObjectMethodA.unwrap())(env, system_cl, mid_get_parent.unwrap(), ptr::null())
+        (f.CallObjectMethodA)(env, system_cl, mid_get_parent.unwrap(), ptr::null())
     };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, system_cl) };
+    unsafe { (f.DeleteLocalRef)(env, system_cl) };
     if parent_cl.is_null() || unsafe { clear_exception(env) } {
         log_e!("cannot obtain boot ClassLoader");
         return JNI_FALSE;
     }
 
     let Some(cls_dcl) = (unsafe { find_global_class(env, b"dalvik/system/PathClassLoader\0") }) else {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, parent_cl) };
+        unsafe { (f.DeleteLocalRef)(env, parent_cl) };
         return JNI_FALSE;
     };
     let Some(mid_dcl_init) = (unsafe {
@@ -2259,25 +2259,25 @@ pub unsafe extern "C" fn yasvara_kait_attach(
         )
     }) else {
         unsafe {
-            (f.DeleteGlobalRef.unwrap())(env, cls_dcl);
-            (f.DeleteLocalRef.unwrap())(env, parent_cl);
+            (f.DeleteGlobalRef)(env, cls_dcl);
+            (f.DeleteLocalRef)(env, parent_cl);
         }
         return JNI_FALSE;
     };
-    let jpath = unsafe { (f.NewStringUTF.unwrap())(env, FRAMEWORK_JAR.as_ptr() as *const c_char) };
+    let jpath = unsafe { (f.NewStringUTF)(env, FRAMEWORK_JAR.as_ptr() as *const c_char) };
     let dcl_args = [jvalue { l: jpath }, jvalue { l: parent_cl }];
-    let loader = unsafe { (f.NewObjectA.unwrap())(env, cls_dcl, mid_dcl_init, dcl_args.as_ptr()) };
+    let loader = unsafe { (f.NewObjectA)(env, cls_dcl, mid_dcl_init, dcl_args.as_ptr()) };
     unsafe {
-        (f.DeleteLocalRef.unwrap())(env, jpath);
-        (f.DeleteLocalRef.unwrap())(env, parent_cl);
-        (f.DeleteGlobalRef.unwrap())(env, cls_dcl);
+        (f.DeleteLocalRef)(env, jpath);
+        (f.DeleteLocalRef)(env, parent_cl);
+        (f.DeleteGlobalRef)(env, cls_dcl);
     }
     if loader.is_null() || unsafe { clear_exception(env) } {
         log_e!("cannot open /system_ext/framework/yasvara-kait.jar");
         return JNI_FALSE;
     }
-    let global_loader = unsafe { (f.NewGlobalRef.unwrap())(env, loader) };
-    unsafe { (f.DeleteLocalRef.unwrap())(env, loader) };
+    let global_loader = unsafe { (f.NewGlobalRef)(env, loader) };
+    unsafe { (f.DeleteLocalRef)(env, loader) };
     if global_loader.is_null() {
         return JNI_FALSE;
     }
@@ -2306,7 +2306,7 @@ pub unsafe extern "C" fn yasvara_kait_attach(
             b"(ZLjava/lang/String;Ljava/lang/String;)V\0",
         )
     }) else {
-        unsafe { (f.DeleteLocalRef.unwrap())(env, entry_cls) };
+        unsafe { (f.DeleteLocalRef)(env, entry_cls) };
         log_e!("forkCommon method not found on {ENTRY_CLASS}");
         return JNI_FALSE;
     };
@@ -2316,8 +2316,8 @@ pub unsafe extern "C" fn yasvara_kait_attach(
         jvalue { l: app_data_dir },
     ];
     unsafe {
-        (f.CallStaticVoidMethodA.unwrap())(env, entry_cls, mid_fork, call_args.as_ptr());
-        (f.DeleteLocalRef.unwrap())(env, entry_cls);
+        (f.CallStaticVoidMethodA)(env, entry_cls, mid_fork, call_args.as_ptr());
+        (f.DeleteLocalRef)(env, entry_cls);
     }
     if unsafe { clear_exception(env) } {
         log_w!("forkCommon threw an exception");
