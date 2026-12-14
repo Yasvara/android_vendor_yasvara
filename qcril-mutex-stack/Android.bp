@@ -1,0 +1,30 @@
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libqcrilNrQtiMutex_yasvara",
+    stem: "libqcrilNrQtiMutex",
+    overrides: ["libqcrilNrQtiMutex"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "cpp/QtiMutex.cpp",
+    ],
+    local_include_dirs: ["include"],
+    shared_libs: [
+        "libcutils",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+    lto: {
+        thin: true,
+    },
+}
