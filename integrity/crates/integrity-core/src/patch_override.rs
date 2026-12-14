@@ -22,9 +22,9 @@ pub fn global_patch_override(json: &str) -> Option<String> {
     Some(String::from(val))
 }
 
-/// Resolves the validated patch override date (`YYYY-MM-DD` or `YYYY-MM`) for any package in
-/// `caller_packages`, falling back to `"*"` if present.
-pub fn resolve_patch_override_for_packages(
+/// Resolves the validated per-package patch override date (`YYYY-MM-DD` or `YYYY-MM`) for any
+/// package in `caller_packages`, without falling back to the global `"*"` wildcard.
+pub fn resolve_exact_patch_override_for_packages(
     json: &str,
     caller_packages: &[&str],
 ) -> Option<String> {
@@ -41,9 +41,19 @@ pub fn resolve_patch_override_for_packages(
             }
         }
     }
-    let star = map.get("*")?.trim();
-    parse_patch_date(star)?;
-    Some(String::from(star))
+    None
+}
+
+/// Resolves the validated patch override date (`YYYY-MM-DD` or `YYYY-MM`) for any package in
+/// `caller_packages`, falling back to `"*"` if present.
+pub fn resolve_patch_override_for_packages(
+    json: &str,
+    caller_packages: &[&str],
+) -> Option<String> {
+    if let Some(exact) = resolve_exact_patch_override_for_packages(json, caller_packages) {
+        return Some(exact);
+    }
+    global_patch_override(json)
 }
 
 #[cfg(test)]
@@ -65,6 +75,14 @@ mod tests {
         assert_eq!(
             resolve_patch_override_for_packages(json, &["com.bad"]).as_deref(),
             Some("2026-08-05")
+        );
+        assert_eq!(
+            resolve_exact_patch_override_for_packages(json, &["com.bca"]).as_deref(),
+            Some("2026-09-05")
+        );
+        assert_eq!(
+            resolve_exact_patch_override_for_packages(json, &["com.google.android.gms"]),
+            None
         );
     }
 }

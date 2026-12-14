@@ -174,11 +174,18 @@ impl PolicySnapshot {
         self.targets.iter().any(|pkg| aaid_has_package(aaid, pkg.as_bytes()))
     }
 
-    pub fn resolve_patch_override(&self, caller_packages: &[&str]) -> Option<&str> {
+    pub fn resolve_exact_patch_override(&self, caller_packages: &[&str]) -> Option<&str> {
         for &pkg in caller_packages {
             if let Ok(idx) = self.patch_overrides.binary_search_by(|(k, _)| k.as_str().cmp(pkg)) {
                 return Some(self.patch_overrides[idx].1.as_str());
             }
+        }
+        None
+    }
+
+    pub fn resolve_patch_override(&self, caller_packages: &[&str]) -> Option<&str> {
+        if let Some(exact) = self.resolve_exact_patch_override(caller_packages) {
+            return Some(exact);
         }
         if !self.global_patch_override.is_empty() {
             Some(self.global_patch_override.as_str())
