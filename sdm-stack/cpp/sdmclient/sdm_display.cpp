@@ -1282,6 +1282,22 @@ DisplayError SDMDisplay::SetPowerMode(SDMPowerMode mode, bool teardown) {
 
   PostPowerMode();
 
+  if (mode == SDMPowerMode::POWER_MODE_ON && mi_sdm_display_) {
+    uint32_t deferred_cfg = 0;
+    if (mi_sdm_display_->TakeDeferredConfig(&deferred_cfg)) {
+      SDMVsyncPeriodChangeConstraints constraints = {};
+      constraints.desiredTimeNanos = 0;
+      constraints.seamlessRequired = false;
+      SDMVsyncPeriodChangeTimeline timeline = {};
+      DisplayError cfg_err = SetActiveConfigWithConstraints(deferred_cfg, &constraints, &timeline);
+      DLOGI("Replayed deferred config %u on POWER_MODE_ON (err=%d, refreshRequired=%d)",
+            deferred_cfg, cfg_err, timeline.refreshRequired);
+      if (cfg_err == kErrorNone && callbacks_) {
+        callbacks_->OnRefresh(id_);
+      }
+    }
+  }
+
   return kErrorNone;
 }
 

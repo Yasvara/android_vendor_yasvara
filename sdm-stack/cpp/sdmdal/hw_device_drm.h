@@ -380,6 +380,7 @@ class HWDeviceDRM : public HWInterface {
   bool reset_output_fence_offset_ = false;
   uint64_t bit_clk_rate_ = 0;
   bool update_mode_ = false;
+  bool mode_commit_skipped_ = false;
   HWPowerState pending_power_state_ = kPowerStateNone;
   uint32_t video_mode_index_ = 0;
   uint32_t cmd_mode_index_ = 0;

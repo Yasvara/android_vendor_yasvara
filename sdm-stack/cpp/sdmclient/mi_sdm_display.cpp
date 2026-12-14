@@ -202,12 +202,34 @@ void MiSDMDisplay::SetTeMultiples(uint32_t config_id) {
   }
 }
 
-bool MiSDMDisplay::ForbidFpsSwitch(uint32_t /*config*/,
+bool MiSDMDisplay::ForbidFpsSwitch(uint32_t config,
                                    const SDMVsyncPeriodChangeConstraints * /*constraints*/,
-                                   SDMVsyncPeriodChangeTimeline * /*out_timeline*/) {
+                                   SDMVsyncPeriodChangeTimeline *out_timeline) {
   if (!sdm_display_ || !support_video_mode_30hz_aod_) return false;
   int pm = static_cast<int>(sdm_display_->current_power_mode_);
-  return (pm >= 0 && pm < 4 && pm != static_cast<int>(SDMPowerMode::POWER_MODE_ON));
+  if (pm >= 0 && pm < 4 && pm != static_cast<int>(SDMPowerMode::POWER_MODE_ON)) {
+    // Defer the requested config instead of silently dropping it, so when
+    // SetPowerMode(POWER_MODE_ON) completes, SDM applies SurfaceFlinger's
+    // target refresh rate and avoids permanent SF/SDM desync.
+    deferred_config_ = config;
+    has_deferred_config_ = true;
+    if (out_timeline) {
+      out_timeline->newVsyncAppliedTimeNanos = 0;
+      out_timeline->refreshRequired = false;
+      out_timeline->refreshTimeNanos = 0;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool MiSDMDisplay::TakeDeferredConfig(uint32_t *out_config) {
+  if (!has_deferred_config_) return false;
+  has_deferred_config_ = false;
+  if (out_config) {
+    *out_config = deferred_config_;
+  }
+  return true;
 }
 
 void MiSDMDisplay::updateActiveConfigByResolution(uint32_t *x_pixels, uint32_t *y_pixels) {

@@ -39,6 +39,7 @@ class MiSDMDisplay {
   void SetTeMultiples(uint32_t config_id);
   bool ForbidFpsSwitch(uint32_t config, const SDMVsyncPeriodChangeConstraints *constraints,
                        SDMVsyncPeriodChangeTimeline *out_timeline);
+  bool TakeDeferredConfig(uint32_t *out_config);
   void updateActiveConfigByResolution(uint32_t *x_pixels, uint32_t *y_pixels);
   DisplayError SetDisplayDppsProp(uint32_t prop_id, uint32_t unused, uint32_t prop_val);
   DisplayError SetDisplayedHistogramSamplingEnabled(bool enable);
@@ -56,6 +57,8 @@ class MiSDMDisplay {
 
  private:
   bool support_video_mode_30hz_aod_ = false;
+  bool has_deferred_config_ = false;
+  uint32_t deferred_config_ = 0;
   std::map<uint32_t, MiDisplayConfigVariableInfo> mi_variable_config_map_;
   uint32_t te_multiples_ = 1;
   android::sp<DisplayFeatureIntf> display_feature_intf_;

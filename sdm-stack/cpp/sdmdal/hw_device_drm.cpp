@@ -2430,6 +2430,7 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
   }
 
   // Set CRTC mode, only if display config changes
+  bool need_crtc_mode = first_cycle_ || vrefresh_ || update_mode_;
   if (first_cycle_ || (!active_state_toggled && (vrefresh_ || update_mode_))) {
     drmModeModeInfo mode_copy = current_mode->mode;
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_MODE, token_.crtc_id, &mode_copy);
@@ -2437,7 +2438,14 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
                               current_mode->curr_compression_mode);
     if (!validate) {
       update_mode_ = false;
+      mode_commit_skipped_ = false;
     }
+  } else if (!validate && active_state_toggled && need_crtc_mode) {
+    // CRTC_SET_MODE was skipped because active state toggled OFF->ON on this cycle.
+    // Preserve pending vrefresh_/update_mode_ so Commit() does not discard it and the
+    // next frame applies CRTC_SET_MODE to DRM.
+    mode_commit_skipped_ = true;
+    update_mode_ = true;
   }
 
   if (!validate && (hw_layers_info->common_info->set_idle_time_ms >= 0)) {
@@ -2681,7 +2689,7 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
 
   hw_layers_info->sync_handle = release_fence;
 
-  if (vrefresh_) {
+  if (vrefresh_ && !mode_commit_skipped_) {
     // Update current mode index if refresh rate is changed
     drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
     for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
