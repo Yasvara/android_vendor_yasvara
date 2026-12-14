@@ -51,6 +51,8 @@ class MiHwDeviceDrm {
   bool IsResetMafrDayTime();
   DisplayError changeFpsinPoweMode(sde_drm::DRMPowerMode power_mode);
   uint32_t getModeIndexByFps(int fps);
+  bool IsVideoMode30HzAodSupported() const { return support_video_mode_30hz_aod_; }
+  void ClearVideoAodForDeferredPowerOn();
   bool ShouldSwitchTo30HzAod(uint32_t *target_mode_index);
   bool updateQOSDatabyPowerOn();
   bool updateQOSDatabySetupAtomic();

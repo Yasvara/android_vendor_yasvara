@@ -764,10 +764,42 @@ void MiHwDeviceDrm::updateQOSDataCached(const HWQosData &qos_data) {
   }
 }
 
+void MiHwDeviceDrm::ClearVideoAodForDeferredPowerOn() {
+  video_aod_state_ = 0;
+  if (!support_video_mode_30hz_aod_ || !hw_device_) {
+    return;
+  }
+  const auto &modes = hw_device_->connector_info_.modes;
+  uint32_t cur = hw_device_->current_mode_index_;
+  if (cur < modes.size() && modes[cur].mode.vrefresh == 30) {
+    uint32_t target_idx = saved_mode_index_;
+    if (hw_device_->vrefresh_ != 0 && hw_device_->vrefresh_ != 30) {
+      uint32_t req_idx = getModeIndexByFps(static_cast<int>(hw_device_->vrefresh_));
+      if (req_idx < modes.size()) {
+        target_idx = req_idx;
+      }
+    }
+    if (target_idx >= modes.size() || modes[target_idx].mode.vrefresh == 30) {
+      target_idx = getModeIndexByFps(120);
+    }
+    if (target_idx < modes.size()) {
+      DLOGW("Deferred PowerOn exiting 30Hz AOD mode: %u -> %u", cur, target_idx);
+      hw_device_->current_mode_index_ = target_idx;
+      hw_device_->update_mode_ = true;
+    }
+  }
+}
+
 void MiHwDeviceDrm::changeFpsbyVideoAOD() {
   has_gxzw_anim_ = (mi_layer_flags_.gxzw_anim != 0);
   if (!support_video_mode_30hz_aod_ || !hw_device_) {
     return;
+  }
+  if (video_aod_state_ != 0 &&
+      hw_device_->last_power_mode_ == sde_drm::DRMPowerMode::ON &&
+      hw_device_->pending_power_state_ != kPowerStateDoze &&
+      hw_device_->pending_power_state_ != kPowerStateDozeSuspend) {
+    video_aod_state_ = 0;
   }
   const auto &modes = hw_device_->connector_info_.modes;
   if (video_aod_state_ == 0) {

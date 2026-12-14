@@ -1143,20 +1143,24 @@ void HWDeviceDRM::PopulateHWPanelInfo() {
   }
   drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
   if (hw_panel_info_.dynamic_fps) {
-    uint32_t min_fps = current_mode.vrefresh;
+    const bool hide_30hz_aod =
+        mi_hw_device_drm_ && mi_hw_device_drm_->IsVideoMode30HzAodSupported();
+    uint32_t min_fps = (hide_30hz_aod && current_mode.vrefresh == 30) ? UINT32_MAX
+                                                                     : current_mode.vrefresh;
     uint32_t max_fps = current_mode.vrefresh;
     for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
       if ((current_mode.vdisplay == connector_info_.modes[mode_index].mode.vdisplay) &&
           (current_mode.hdisplay == connector_info_.modes[mode_index].mode.hdisplay)) {
-        if (min_fps > connector_info_.modes[mode_index].mode.vrefresh)  {
-          min_fps = connector_info_.modes[mode_index].mode.vrefresh;
+        uint32_t vref = connector_info_.modes[mode_index].mode.vrefresh;
+        if (!(hide_30hz_aod && vref == 30) && min_fps > vref) {
+          min_fps = vref;
         }
-        if (max_fps < connector_info_.modes[mode_index].mode.vrefresh)  {
-          max_fps = connector_info_.modes[mode_index].mode.vrefresh;
+        if (max_fps < vref) {
+          max_fps = vref;
         }
       }
     }
-    hw_panel_info_.min_fps = min_fps;
+    hw_panel_info_.min_fps = (min_fps == UINT32_MAX) ? current_mode.vrefresh : min_fps;
     hw_panel_info_.max_fps = max_fps;
   } else {
     hw_panel_info_.min_fps = current_mode.vrefresh;
@@ -2414,6 +2418,10 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
     DRMPowerMode power_mode;
     drm_atomic_intf_->Perform(DRMOps::CRTC_SET_ACTIVE, token_.crtc_id, 1);
     if (GetDRMPowerMode(pending_power_state_, &power_mode) == kErrorNone) {
+      if (power_mode == DRMPowerMode::ON && mi_hw_device_drm_) {
+        mi_hw_device_drm_->ClearVideoAodForDeferredPowerOn();
+        current_mode = &connector_info_.modes[current_mode_index_];
+      }
       drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_POWER_MODE, token_.conn_id, power_mode);
       active_state_toggled =
           ((last_power_mode_ == DRMPowerMode::OFF) && (power_mode != DRMPowerMode::OFF));
@@ -3059,6 +3067,11 @@ DisplayError HWDeviceDRM::SetRefreshRate(uint32_t refresh_rate) {
   if (bit_clk_rate_) {
     // bit rate update pending.
     // Defer any refresh rate setting.
+    return kErrorNotSupported;
+  }
+
+  if (refresh_rate == 30 && mi_hw_device_drm_ &&
+      mi_hw_device_drm_->IsVideoMode30HzAodSupported()) {
     return kErrorNotSupported;
   }
 
