@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room C++20/C OSS replacement for proprietary qcrild_libqcrilnrutils.so.
+// Exports exact C ABI parity for ril_nano_time and record_stream_* utilities
+// with AArch64 NEON-accelerated stream buffer compaction.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "qcrild_libqcrilnrutils_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "qcrild_libqcrilnrutils",
+    overrides: ["qcrild_libqcrilnrutils"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "qcril_utils.cpp",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}

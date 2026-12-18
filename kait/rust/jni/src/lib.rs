@@ -24,6 +24,7 @@ const RESOURCES_HOOK_CLASS: &str = "org.yasvara.kait.nativebridge.ResourcesHook"
 const NATIVE_API_CLASS: &str = "org.yasvara.kait.nativebridge.NativeAPI";
 const HOOK_SNAPSHOT_CLASS: &str = "org.yasvara.kait.impl.hooks.HookSnapshot";
 const HOOK_RECORD_CLASS: &str = "org.yasvara.kait.impl.hooks.KaitHookRecord";
+const HOOKER_CLASS: &str = "org.yasvara.kait.impl.hooks.KaitNativeHooker";
 const XRESOURCES_CLASS: &str = "android.content.res.XResources";
 
 const KAIT_OPS_MAGIC: jint = 0x594B_4149; // 'YKAI'
@@ -133,9 +134,11 @@ struct CachedJni {
     cls_ite: SendPtr<_jobject>,
     cls_hook_snapshot: SendPtr<_jobject>,
     cls_hook_record: SendPtr<_jobject>,
+    cls_hooker: SendPtr<_jobject>,
     mid_cl_load_class: SendPtr<_jmethodID>,
     mid_method_invoke: SendPtr<_jmethodID>,
     mid_exec_get_name: SendPtr<_jmethodID>,
+    mid_exec_get_modifiers: SendPtr<_jmethodID>,
     mid_exec_set_accessible: SendPtr<_jmethodID>,
     mid_class_get_name: SendPtr<_jmethodID>,
     mid_class_get_type_name: SendPtr<_jmethodID>,
@@ -150,6 +153,9 @@ struct CachedJni {
     mid_in_mem_cl_init: SendPtr<_jmethodID>,
     mid_ite_init: SendPtr<_jmethodID>,
     mid_snapshot_init: SendPtr<_jmethodID>,
+    hooker_ctor: SendPtr<_jmethodID>,
+    fid_hooker_snapshot: SendPtr<_jfieldID>,
+    fid_backup: SendPtr<_jfieldID>,
     wrappers: [PrimitiveWrapper; 8],
 }
 
@@ -416,6 +422,7 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
         )
     }?;
     let mid_exec_get_name = unsafe { get_mid(env, cls_exec, b"getName\0", b"()Ljava/lang/String;\0") }?;
+    let mid_exec_get_modifiers = unsafe { get_mid(env, cls_exec, b"getModifiers\0", b"()I\0") }?;
     let mid_exec_set_accessible = unsafe { get_mid(env, cls_acc, b"setAccessible\0", b"(Z)V\0") }?;
     unsafe {
         (f.DeleteGlobalRef)(env, cls_method);
@@ -489,12 +496,37 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
 
     let cls_hook_snapshot = load_fw_global(HOOK_SNAPSHOT_CLASS)?;
     let cls_hook_record = load_fw_global(HOOK_RECORD_CLASS)?;
+    let cls_hooker = load_fw_global(HOOKER_CLASS)?;
     let mid_snapshot_init = unsafe {
         get_mid(
             env,
             cls_hook_snapshot,
             b"<init>\0",
             b"([Lorg/yasvara/kait/impl/hooks/KaitHookRecord;[Ljava/lang/Object;)V\0",
+        )
+    }?;
+    let hooker_ctor = unsafe {
+        get_mid(
+            env,
+            cls_hooker,
+            b"<init>\0",
+            b"(Ljava/lang/reflect/Executable;)V\0",
+        )
+    }?;
+    let fid_hooker_snapshot = unsafe {
+        get_fid(
+            env,
+            cls_hooker,
+            b"snapshot\0",
+            b"Lorg/yasvara/kait/impl/hooks/HookSnapshot;\0",
+        )
+    }?;
+    let fid_backup = unsafe {
+        get_fid(
+            env,
+            cls_hooker,
+            b"backup\0",
+            b"Ljava/lang/reflect/Method;\0",
         )
     }?;
 
@@ -538,9 +570,11 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
         cls_ite: SendPtr(cls_ite),
         cls_hook_snapshot: SendPtr(cls_hook_snapshot),
         cls_hook_record: SendPtr(cls_hook_record),
+        cls_hooker: SendPtr(cls_hooker),
         mid_cl_load_class: SendPtr(mid_cl_load_class),
         mid_method_invoke: SendPtr(mid_method_invoke),
         mid_exec_get_name: SendPtr(mid_exec_get_name),
+        mid_exec_get_modifiers: SendPtr(mid_exec_get_modifiers),
         mid_exec_set_accessible: SendPtr(mid_exec_set_accessible),
         mid_class_get_name: SendPtr(mid_class_get_name),
         mid_class_get_type_name: SendPtr(mid_class_get_type_name),
@@ -555,6 +589,9 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
         mid_in_mem_cl_init: SendPtr(mid_in_mem_cl_init),
         mid_ite_init: SendPtr(mid_ite_init),
         mid_snapshot_init: SendPtr(mid_snapshot_init),
+        hooker_ctor: SendPtr(hooker_ctor),
+        fid_hooker_snapshot: SendPtr(fid_hooker_snapshot),
+        fid_backup: SendPtr(fid_backup),
         wrappers,
     });
     Some(())
@@ -691,19 +728,8 @@ unsafe fn publish_snapshot(
     if snapshot_obj.is_null() || unsafe { clear_exception(env) } {
         return;
     }
-    let h_cls = unsafe { (f.GetObjectClass)(env, hooker_obj) };
-    if let Some(fid) = unsafe {
-        get_fid(
-            env,
-            h_cls,
-            b"snapshot\0",
-            b"Lorg/yasvara/kait/impl/hooks/HookSnapshot;\0",
-        )
-    } {
-        unsafe { (f.SetObjectField)(env, hooker_obj, fid, snapshot_obj) };
-    }
     unsafe {
-        (f.DeleteLocalRef)(env, h_cls);
+        (f.SetObjectField)(env, hooker_obj, cache.fid_hooker_snapshot.0, snapshot_obj);
         (f.DeleteLocalRef)(env, snapshot_obj);
     }
 }
@@ -878,11 +904,8 @@ unsafe fn install_art_hook(
     }
     let shorty = unsafe { CStr::from_ptr(shorty_buf.as_ptr()) }.to_str().ok()?;
 
-    // Read modifiers via Java Executable.getModifiers() to know static & constructor status cleanly.
-    let target_cls = unsafe { (f.GetObjectClass)(env, target_method) };
-    let mid_get_mod = unsafe { get_mid(env, target_cls, b"getModifiers\0", b"()I\0") }?;
-    let mods = unsafe { (f.CallIntMethodA)(env, target_method, mid_get_mod, ptr::null()) };
-    unsafe { (f.DeleteLocalRef)(env, target_cls) };
+    // Read modifiers via cached Executable.getModifiers() to know static & constructor status cleanly.
+    let mods = unsafe { (f.CallIntMethodA)(env, target_method, cache.mid_exec_get_modifiers.0, ptr::null()) };
     if unsafe { clear_exception(env) } {
         return None;
     }
@@ -1030,14 +1053,20 @@ unsafe fn install_art_hook(
     }
 
     // Instantiate `KaitNativeHooker(target_method)` and store it into static field `h`.
-    let hooker_ctor = unsafe {
-        get_mid(
-            env,
-            hooker_class,
-            b"<init>\0",
-            b"(Ljava/lang/reflect/Executable;)V\0",
-        )
-    }?;
+    let is_default_hooker =
+        unsafe { (f.IsSameObject)(env, hooker_class, cache.cls_hooker.0) } == JNI_TRUE;
+    let hooker_ctor = if is_default_hooker {
+        cache.hooker_ctor.0
+    } else {
+        unsafe {
+            get_mid(
+                env,
+                hooker_class,
+                b"<init>\0",
+                b"(Ljava/lang/reflect/Executable;)V\0",
+            )
+        }?
+    };
     let init_arg = jvalue { l: target_method };
     let hooker_obj = unsafe { (f.NewObjectA)(env, hooker_class, hooker_ctor, &init_arg) };
     if hooker_obj.is_null() || unsafe { clear_exception(env) } {
@@ -1086,7 +1115,9 @@ unsafe fn install_art_hook(
     }
 
     // Store backup Method directly onto KaitNativeHooker.backup (avoids JNI round-trip on hot path).
-    if let Some(fid_backup) =
+    if is_default_hooker {
+        unsafe { (f.SetObjectField)(env, hooker_obj, cache.fid_backup.0, reflected_backup) };
+    } else if let Some(fid_backup) =
         unsafe { get_fid(env, hooker_class, b"backup\0", b"Ljava/lang/reflect/Method;\0") }
     {
         unsafe { (f.SetObjectField)(env, hooker_obj, fid_backup, reflected_backup) };
@@ -1910,6 +1941,7 @@ struct NativeModState {
 unsafe impl Send for NativeModState {}
 
 static NATIVE_MODS: OnceLock<Mutex<NativeModState>> = OnceLock::new();
+static NATIVE_MODS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ORIG_DLOPEN: OnceLock<usize> = OnceLock::new();
 static ORIG_DLOPEN_EXT: OnceLock<usize> = OnceLock::new();
 
@@ -1925,7 +1957,7 @@ fn native_mods() -> &'static Mutex<NativeModState> {
 }
 
 fn on_library_opened(name: *const c_char, handle: *mut c_void) {
-    if name.is_null() || handle.is_null() {
+    if !NATIVE_MODS_ACTIVE.load(Ordering::Acquire) || name.is_null() || handle.is_null() {
         return;
     }
     let Ok(lib_name) = unsafe { CStr::from_ptr(name) }.to_str() else {
@@ -1934,6 +1966,7 @@ fn on_library_opened(name: *const c_char, handle: *mut c_void) {
     let mut guard = native_mods().lock();
     let matched = guard.libs.iter().any(|suffix| lib_name.ends_with(suffix));
     if matched {
+        guard.libs.retain(|suffix| !lib_name.ends_with(suffix));
         let init_sym = unsafe { libc::dlsym(handle, b"native_init\0".as_ptr() as *const c_char) };
         if !init_sym.is_null() && !guard.api_page.is_null() {
             let init_fn: NativeInitFn = unsafe { std::mem::transmute(init_sym) };
@@ -1942,6 +1975,12 @@ fn on_library_opened(name: *const c_char, handle: *mut c_void) {
                 guard.callbacks.push(cb);
             }
         }
+        if guard.libs.is_empty() && guard.callbacks.is_empty() {
+            NATIVE_MODS_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+    if guard.callbacks.is_empty() {
+        return;
     }
     let cbs = guard.callbacks.clone();
     drop(guard);
@@ -2040,6 +2079,7 @@ unsafe extern "C" fn jni_record_native_entrypoint(
     if !guard.libs.iter().any(|s| s == &lib_name) {
         guard.libs.push(lib_name);
     }
+    NATIVE_MODS_ACTIVE.store(true, Ordering::Release);
 }
 
 // --- JNI Registration ---

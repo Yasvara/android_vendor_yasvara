@@ -1907,7 +1907,6 @@ DisplayError DisplayBuiltIn::SetRefreshRate(uint32_t refresh_rate, bool final_ra
   rr_state_.idle_timeout_ms = UINT32(idle_time_ms_);
   rr_state_.enhance_idle_time = enhance_idle_time_ ? 1u : 0u;
   rr_state_.handle_idle_timeout = handle_idle_timeout_ ? 1u : 0u;
-  rr_state_.idle_armed_since_ms = GetTimeInMs(idle_timer_start_);
 
   struct timespec now = {};
   clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
@@ -1964,7 +1963,6 @@ bool DisplayBuiltIn::CanLowerFps(bool idle_screen) {
   rr_state_.enhance_idle_time = enhance_idle_time_ ? 1u : 0u;
   rr_state_.handle_idle_timeout = handle_idle_timeout_ ? 1u : 0u;
   rr_state_.idle_timeout_ms = UINT32(idle_time_ms_);
-  rr_state_.idle_armed_since_ms = GetTimeInMs(idle_timer_start_);
   struct timespec now = {};
   clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
   const bool can_lower = yas_rr_can_lower_fps(&rr_state_, GetTimeInMs(now), idle_screen ? 1u : 0u) != 0;

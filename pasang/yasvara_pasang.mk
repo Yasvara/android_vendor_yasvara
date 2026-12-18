@@ -7,6 +7,7 @@
 
 PRODUCT_PACKAGES += \
     pasangd \
+    pasangd_recovery \
     pulih \
     pulih_twrp_link \
     pulih_fox_link \

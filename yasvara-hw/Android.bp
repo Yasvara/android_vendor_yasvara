@@ -1,0 +1,164 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// SoC-agnostic hardware optimization crate & C/C++ FFI library (`yasvara_hw`).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "yasvara_hw_rust_defaults",
+    edition: "2021",
+    lto: {
+        thin: true,
+    },
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
+    target: {
+        android_arm64: {
+            flags: [
+                "-C", "target-cpu=cortex-a720",
+                "-C", "target-feature=+neon,+crc,+lse,+dotprod,+fp16,+i8mm,+bf16,+aes,+sha2,+sha3,-sve,-sve2",
+            ],
+        },
+    },
+    lints: "vendor",
+    clippy_lints: "vendor",
+}
+
+cc_defaults {
+    name: "yasvara_hw_cc_defaults",
+    lto: {
+        thin: true,
+    },
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+    target: {
+        android_arm64: {
+            cflags: [
+                "-march=armv9-a+crypto+sha3+dotprod+fp16+i8mm+bf16+nosve+nosve2",
+                "-mcpu=cortex-a720+nosve+nosve2",
+            ],
+        },
+    },
+}
+
+cc_library_headers {
+    name: "libyasvara_hw_headers",
+    export_include_dirs: ["include"],
+    vendor_available: true,
+    product_available: true,
+    recovery_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+rust_library_rlib {
+    name: "libyasvara_hw",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_hw",
+    srcs: ["rust/src/lib.rs"],
+    host_supported: true,
+    target: {
+        android: {
+            no_stdlibs: true,
+            stdlibs: [
+                "libcompiler_builtins.rust_sysroot",
+                "libcore.rust_sysroot",
+                "liballoc.rust_sysroot",
+            ],
+        },
+        host: {
+            features: ["std"],
+        },
+    },
+    vendor_available: true,
+    product_available: true,
+    recovery_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+rust_ffi_static {
+    name: "libyasvara_hw_ffi",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_hw",
+    srcs: ["rust/src/lib.rs"],
+    features: [
+        "ffi",
+        "standalone",
+    ],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+    export_include_dirs: ["include"],
+    vendor_available: true,
+    product_available: true,
+    recovery_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+cc_library_static {
+    name: "libyasvara_hw_c",
+    defaults: ["yasvara_hw_cc_defaults"],
+    export_include_dirs: ["include"],
+    static_libs: ["libyasvara_hw_ffi"],
+    vendor_available: true,
+    product_available: true,
+    recovery_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+cc_binary {
+    name: "yasvara_hw_abi_check",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    stl: "none",
+    srcs: ["tests/abi_check.c"],
+    static_libs: ["libyasvara_hw_ffi"],
+}
+
+rust_binary {
+    name: "yasvara_hw_rlib_smoke",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_hw_rlib_smoke",
+    srcs: ["rust/src/bin/rlib_smoke.rs"],
+    prefer_rlib: true,
+    rustlibs: ["libyasvara_hw"],
+}
+
+rust_test_host {
+    name: "yasvara_hw_test",
+    crate_name: "yasvara_hw",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

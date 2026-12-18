@@ -1,0 +1,12 @@
+#
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+service vendor.qti.hardware.alarm-service /vendor/bin/hw/vendor.qti.hardware.alarm-service
+    interface aidl vendor.qti.hardware.alarm.IAlarm/default
+    class hal
+    user system
+    group system
+    oneshot
+    disabled

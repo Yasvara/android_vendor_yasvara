@@ -13,7 +13,10 @@ use std::sync::Mutex;
 use pasang_core::cow_ota::{run_ota, OtaEnvironment, OtaProgress};
 use pasang_core::crypto::hex_encode;
 use pasang_core::ffi::build_slot_info_json;
-use pasang_core::overlay::{clean_overlays, inspect_overlays, DEFAULT_OVERLAY_ROOT, DEFAULT_PROC_MOUNTS};
+use pasang_core::overlay::{
+    audit_overlay_mismatches, clean_overlays, default_lower_roots, inspect_overlays,
+    remove_overlay_file, DEFAULT_OVERLAY_ROOT, DEFAULT_PROC_MOUNTS,
+};
 use pasang_core::payload::parse_payload;
 use pasang_core::slot::{
     write_recovery_theme_atomic, BootControlOps, OtaOptions, RecoveryThemeSeed,
@@ -27,7 +30,7 @@ USAGE:
   pasang inspect <ota.zip|payload.bin>
   pasang plan [--no-alias] [--allow-dev-key] <ota.zip|payload.bin>
   pasang apply [--clean-overlay] [--keep-overlay] [--fast-verify] [--allow-dev-key] [--no-alias] [--dry-run] <ota.zip|payload.bin>
-  pasang overlay status | clean
+  pasang overlay status | check | clean | rm <partition>/<rel_path>
   pasang theme write <argb_hex> <oled_black:0|1> [locale]
 "#;
 
@@ -265,11 +268,33 @@ fn main() {
                 println!("{}", st.to_json());
                 0
             }
+            Some("check") => {
+                let lowers = default_lower_roots();
+                let rep = audit_overlay_mismatches(Path::new(DEFAULT_OVERLAY_ROOT), &lowers);
+                println!("{}", rep.to_json());
+                if rep.has_vintf_conflicts() { 1 } else { 0 }
+            }
             Some("clean") => {
                 let rep = clean_overlays(Path::new(DEFAULT_OVERLAY_ROOT), None);
                 println!("{}", rep.to_json());
                 if rep.errors.is_empty() { 0 } else { 1 }
             }
+            Some("rm") => match args.get(2) {
+                Some(spec) => match remove_overlay_file(Path::new(DEFAULT_OVERLAY_ROOT), spec) {
+                    Ok(rep) => {
+                        println!("{}", rep.to_json());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                },
+                None => {
+                    eprintln!("usage: pasang overlay rm <partition>/<rel_path>");
+                    2
+                }
+            },
             Some(other) => {
                 eprintln!("Unknown overlay subcommand: {other}");
                 2

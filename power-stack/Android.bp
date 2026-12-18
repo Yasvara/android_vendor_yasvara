@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara SM8735 (onyx / POCO F7) Power HAL + ADPF/WALT Engine.
+// Replaces android.hardware.power-service.lineage-libperfmgr + libperfmgr +
+// powerhint.json + libpowermode-ext-onyx with a `#![no_std]` Rust core
+// (NEON + hardware CRC32C, 0 SVE/SVE2, 0 heap allocations in hotpath) and a
+// thin C++ AIDL V7 service with persistent pre-opened sysfs FDs.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_power_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_power",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_power_test",
+    crate_name: "yasvara_power",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "android.hardware.power-service.yasvara",
+    defaults: [
+        "yasvara_hw_cc_defaults",
+        "android.hardware.power-ndk_shared",
+    ],
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["init/android.hardware.power-service.yasvara.rc"],
+    vintf_fragments: ["vintf/android.hardware.power-service.yasvara.xml"],
+    srcs: [
+        "cpp/SysfsPool.cpp",
+        "cpp/PowerService.cpp",
+        "cpp/service.cpp",
+    ],
+    header_libs: [
+        "generated_kernel_headers",
+    ],
+    static_libs: [
+        "libyasvara_power_rs",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-fno-exceptions",
+    ],
+}

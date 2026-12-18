@@ -73,16 +73,127 @@ pub fn send_frame_nowait(fd: RawFd, buf: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Lightweight hardware CRC32C hasher on AArch64 (`+crc`), with a fast splitmix64/FNV-1a
+/// fallback on host/non-CRC targets. Used for internal UID/PID/FD maps instead of SipHash.
+#[derive(Clone, Copy, Default)]
+pub struct FastBuildHasher;
+
+pub struct FastHasher {
+    state: u64,
+}
+
+pub type FastMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+
+impl std::hash::BuildHasher for FastBuildHasher {
+    type Hasher = FastHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher { state: 0x9e37_79b9_7f4a_7c15 }
+    }
+}
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.state ^ (self.state >> 32)
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            // SAFETY: `target_feature = "crc"` is statically guaranteed by the `cfg` gate;
+            // `__crc32cw` is pure register arithmetic.
+            let c = unsafe { core::arch::aarch64::__crc32cw(self.state as u32, i) };
+            self.state = (c as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            self.write_u64(i as u64);
+        }
+    }
+
+    #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.write_u32(i as u32);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            // SAFETY: `target_feature = "crc"` is statically guaranteed by the `cfg` gate;
+            // `__crc32cd` is pure register arithmetic.
+            let c = unsafe { core::arch::aarch64::__crc32cd(self.state as u32, i) };
+            self.state = (c as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            let mut z = self.state.wrapping_add(i).wrapping_add(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            self.state = z ^ (z >> 31);
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32cw};
+            let mut crc = self.state as u32;
+            let mut chunks = bytes.chunks_exact(8);
+            // SAFETY: `target_feature = "crc"` is statically guaranteed by the `cfg` gate.
+            unsafe {
+                for ch in &mut chunks {
+                    let w = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+                    crc = __crc32cd(crc, w);
+                }
+                let mut rem = chunks.remainder();
+                if rem.len() >= 4 {
+                    let w = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+                    crc = __crc32cw(crc, w);
+                    rem = &rem[4..];
+                }
+                for &b in rem {
+                    crc = __crc32cb(crc, b);
+                }
+            }
+            self.state = (crc as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            let mut h = self.state ^ 0xcbf2_9ce4_8422_2325;
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            self.state = h;
+        }
+    }
+}
+
+#[repr(C, align(8))]
+struct CmsgBuf([u8; 64]);
+
 /// Sends `buf` with `fds` attached (SCM_RIGHTS); returns the bytes written.
 pub fn send_with_fds(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> {
     let mut iov = libc::iovec { iov_base: buf.as_ptr() as *mut libc::c_void, iov_len: buf.len() };
     let space = unsafe { libc::CMSG_SPACE((fds.len() * mem::size_of::<RawFd>()) as u32) } as usize;
-    let mut cbuf = vec![0u8; space.max(1)];
+    let mut stack_cbuf = CmsgBuf([0u8; 64]);
+    let mut heap_cbuf = Vec::new();
+    let cbuf_ptr = if space <= stack_cbuf.0.len() {
+        stack_cbuf.0.as_mut_ptr()
+    } else {
+        heap_cbuf.resize(space, 0);
+        heap_cbuf.as_mut_ptr()
+    };
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     if !fds.is_empty() {
-        msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_control = cbuf_ptr as *mut libc::c_void;
         msg.msg_controllen = space as _;
         unsafe {
             let c = libc::CMSG_FIRSTHDR(&msg);
@@ -109,11 +220,18 @@ pub fn send_with_fds(fd: RawFd, buf: &[u8], fds: &[RawFd]) -> io::Result<usize> 
 pub fn recv_with_fds(fd: RawFd, buf: &mut [u8], max_fds: usize) -> io::Result<(usize, Vec<RawFd>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: buf.len() };
     let space = unsafe { libc::CMSG_SPACE((max_fds * mem::size_of::<RawFd>()) as u32) } as usize;
-    let mut cbuf = vec![0u8; space];
+    let mut stack_cbuf = CmsgBuf([0u8; 64]);
+    let mut heap_cbuf = Vec::new();
+    let cbuf_ptr = if space <= stack_cbuf.0.len() {
+        stack_cbuf.0.as_mut_ptr()
+    } else {
+        heap_cbuf.resize(space, 0);
+        heap_cbuf.as_mut_ptr()
+    };
     let mut msg: libc::msghdr = unsafe { mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_control = cbuf_ptr as *mut libc::c_void;
     msg.msg_controllen = space as _;
     let n = loop {
         match cvt_s(unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) }) {

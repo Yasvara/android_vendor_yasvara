@@ -584,7 +584,7 @@ fn pump(master: RawFd, conn: RawFd) -> i32 {
 
     let mut code = 1;
     let mut stdin_open = true;
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32768];
     loop {
         let mut fds = [
             libc::pollfd { fd: if stdin_open { 0 } else { -1 }, events: libc::POLLIN, revents: 0 },
@@ -615,7 +615,7 @@ fn pump(master: RawFd, conn: RawFd) -> i32 {
                 stdin_open = false;
             }
         }
-        if fds[1].revents & libc::POLLIN != 0 && !copy_out(master, &mut buf) {
+        if fds[1].revents & libc::POLLIN != 0 && !copy_out_ready(master, &mut buf) {
             // EIO: the shell closed its end. Wait for the status frame below.
         }
         if fds[2].revents != 0 {
@@ -624,7 +624,7 @@ fn pump(master: RawFd, conn: RawFd) -> i32 {
                 _ => {}
             }
             // Whatever the shell wrote last is still in the pty buffer.
-            while copy_out(master, &mut buf) {}
+            while copy_out_poll(master, &mut buf) {}
             break;
         }
     }
@@ -649,18 +649,24 @@ fn send_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-/// Copies one read of the pty master to stdout. False when there was nothing (EOF/EIO/EAGAIN).
-fn copy_out(master: RawFd, buf: &mut [u8]) -> bool {
-    let mut p = libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 };
-    if unsafe { libc::poll(&mut p, 1, 0) } <= 0 {
-        return false;
-    }
+/// Copies one read of the pty master to stdout when `POLLIN` was already signaled.
+/// False on EOF/EIO/EAGAIN.
+fn copy_out_ready(master: RawFd, buf: &mut [u8]) -> bool {
     let n = unsafe { libc::read(master, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
     if n <= 0 {
         return false;
     }
     let _ = send_all_fd(1, &buf[..n as usize]);
     true
+}
+
+/// Non-blocking drain step after `KIND_EXIT`: polls with timeout 0 before reading.
+fn copy_out_poll(master: RawFd, buf: &mut [u8]) -> bool {
+    let mut p = libc::pollfd { fd: master, events: libc::POLLIN, revents: 0 };
+    if unsafe { libc::poll(&mut p, 1, 0) } <= 0 {
+        return false;
+    }
+    copy_out_ready(master, buf)
 }
 
 #[cfg(test)]

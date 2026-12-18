@@ -1,0 +1,9 @@
+service vendor-qti-media-c2audio-hal-1-0 /vendor/bin/hw/vendor.qti.media.c2audio@1.0-service
+    interface aidl android.hardware.media.c2.IComponentStore/default2
+    class hal
+    user mediacodec
+    group mediadrm camera drmrpc system
+    ioprio rt 4
+    oneshot
+    disabled
+    task_profiles ProcessCapacityHigh

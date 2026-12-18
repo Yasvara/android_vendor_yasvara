@@ -389,17 +389,15 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
   const bool unified = (disp->draw_method != sdm::kDrawDefault);
   std::shared_ptr<sdm::Fence> fallback_fence;
   if (unified && disp->type != sdm::kVirtual) {
-    // All planes on the same CRTC share the same K-1 output_fence (signals at V_K on
-    // video-mode panels when buffer K-1 finishes scanout). Use the latest commit's release
-    // fence as the fallback for newly added / GPU->SDE-transitioning layers so buffers are
-    // never released prematurely (-1 or stale signaled fence) while DPU is still scanning out.
-    fallback_fence = disp->last_commit_release_fence ? disp->last_commit_release_fence
-                                                     : disp->cached_retire_fence;
+    // All planes on the same CRTC share the same K-1 output_fence. Use only the latest
+    // commit's release fence as the fallback for newly added / GPU->SDE-transitioning layers —
+    // never fall back to cached_retire_fence (retire fence signals at present start V_K,
+    // not scanout end V_{K+1}).
+    fallback_fence = disp->last_commit_release_fence;
   }
   for (sdm::Layer *l : stack->layers) {
     if (!l) continue;
-    if (l->flags.solid_fill || l->composition == sdm::kCompositionGPU ||
-        l->composition == sdm::kCompositionNone) {
+    if (l->flags.solid_fill || l->composition == sdm::kCompositionNone) {
       l->input_buffer.release_fence.reset();
       continue;
     }
@@ -410,7 +408,10 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
         break;
       }
     }
-    if (!f && fallback_fence) {
+    // Only use CRTC fallback_fence for SDE-composed layers; GPU-composed layers still
+    // inherit any cached slot.fence from Frame K-1 (SDE -> GPU transition) without
+    // picking up a speculative fallback fence.
+    if (!f && fallback_fence && l->composition != sdm::kCompositionGPU) {
       f = fallback_fence;
     }
     l->input_buffer.release_fence = std::move(f);
@@ -430,8 +431,6 @@ void YasResourceProxy::SpecFenceApplyStartFences(DispEntry *disp, sdm::LayerStac
 void YasResourceProxy::SpecFenceCacheReleaseFences(
     DispEntry *disp, const std::map<uint32_t, sdm::HWLayersInfo> &info) {
   if (!disp) return;
-  const bool unified_non_virt =
-      (disp->draw_method != sdm::kDrawDefault) && (disp->type != sdm::kVirtual);
   std::shared_ptr<sdm::Fence> latest_fence;
   for (const auto &kv : info) {
     if (kv.second.sync_handle) {
@@ -448,6 +447,10 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
   }
   if (latest_fence) {
     disp->last_commit_release_fence = latest_fence;
+  } else {
+    // Commit dropped/failed with no new release fences; clear stale fence so subsequent
+    // frames never inherit an already-signaled release fence from an earlier commit.
+    disp->last_commit_release_fence.reset();
   }
 
   for (auto &slot : disp->release_fences) {
@@ -468,14 +471,9 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
       if (updated) break;
     }
     if (!updated) {
-      // Refresh GPU-composed/off-SDE active slots with the latest CRTC release fence in
-      // unified draw so a stale, already-signaled fence from >=3 commits ago is never
-      // handed back when the layer (e.g. StatusBar) returns to SDE composition.
-      if (unified_non_virt) {
-        slot.fence = disp->last_commit_release_fence;
-      } else {
-        slot.fence.reset();
-      }
+      // Layer was GPU-composed or off-SDE in this commit; clear its cached SDE fence
+      // so Frame K+1 does not stall a non-SDE layer on a CRTC release fence.
+      slot.fence.reset();
     }
   }
 }
@@ -483,11 +481,17 @@ void YasResourceProxy::SpecFenceCacheReleaseFences(
 void YasResourceProxy::SpecFencePostCommit(DispEntry *disp, sdm::DispLayerStack *dls) {
   if (!disp || !dls) return;
   if (disp->draw_method == sdm::kDrawDefault) {
+    // HWC2/Composer3 attaches presentDisplay(K)'s release fences to B_{K-1}.
+    // On video-mode panels, Commit K's kernel output_fence signals at V_{K+1} (offset=2),
+    // so we MUST retrieve Commit K-1's cached release fence BEFORE overwriting with Commit K's
+    // to prevent a circular kgsl <-> sde_crtc deadlock on Commit K+1.
+    if (dls->stack) {
+      SpecFenceGetReleaseFences(disp, dls->stack);
+    }
     SpecFenceCacheReleaseFences(disp, dls->info);
     disp->cached_retire_fence = dls->stack_info.common_info.retire_fence;
     if (dls->stack) {
       dls->stack->retire_fence = disp->cached_retire_fence;
-      SpecFenceGetReleaseFences(disp, dls->stack);
     }
   } else {
     if (disp->type != sdm::kVirtual) {

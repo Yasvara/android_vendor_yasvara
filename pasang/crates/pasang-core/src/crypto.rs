@@ -36,19 +36,8 @@ pub fn register_platform_sha256(
     PLATFORM_SHA256_FINAL.store(final_fn as *mut (), Ordering::Release);
 }
 
-const SHA256_K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
-
-/// Streaming FIPS-180-4 SHA-256 hasher (automatically accelerates via BoringSSL `sha256-ce`
-/// on Android when platform hooks are registered; pure-Rust fallback with zero external crates!).
+/// Streaming FIPS-180-4 SHA-256 hasher (uses BoringSSL `sha256-ce` when platform hooks
+/// are registered, otherwise `yasvara_hw` ARMv8 SHA-256 CE hardware acceleration).
 #[derive(Clone)]
 pub struct Sha256 {
     hw_ctx: Option<[u64; 32]>,
@@ -93,53 +82,7 @@ impl Sha256 {
 
     #[inline]
     fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+        yasvara_hw::hw_crypto::sha256_compress_block(state, block);
     }
 
     pub fn update(&mut self, mut data: &[u8]) {
@@ -232,9 +175,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         unsafe { f(data.as_ptr(), data.len(), out.as_mut_ptr()) };
         return out;
     }
-    let mut h = Sha256::new();
-    h.update(data);
-    h.finalize()
+    yasvara_hw::hw_crypto::sha256(data)
 }
 
 pub fn sha256_prefix16(data: &[u8]) -> [u8; 16] {
@@ -274,13 +215,10 @@ pub fn sha256_reader_exact(r: &mut impl Read, mut len: u64) -> Result<[u8; 32], 
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    s
+    let mut buf = vec![0u8; bytes.len() * 2];
+    yasvara_hw::simd::hex_encode_neon(bytes, &mut buf);
+    // SAFETY: `hex_encode_neon` writes strictly lowercase ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
@@ -288,32 +226,17 @@ pub fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
     if b.len() % 2 != 0 {
         return Err(format!("odd hex length: {}", b.len()));
     }
-    let val = |c: u8| -> Result<u8, String> {
-        match c {
-            b'0'..=b'9' => Ok(c - b'0'),
-            b'a'..=b'f' => Ok(c - b'a' + 10),
-            b'A'..=b'F' => Ok(c - b'A' + 10),
-            _ => Err(format!("invalid hex char: 0x{c:02x}")),
-        }
-    };
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks_exact(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
+    let mut out = vec![0u8; b.len() / 2];
+    yasvara_hw::simd::hex_decode_neon(b, &mut out)
+        .ok_or_else(|| "invalid hex input".to_string())?;
     Ok(out)
 }
 
-/// IEEE 802.3 CRC32 (matches zlib/PNG/Ethernet) for compact POD headers.
+/// IEEE 802.3 CRC32 (polynomial `0xEDB8_8320`, matches zlib/PNG/Ethernet) for compact POD headers,
+/// delegated to `yasvara_hw::simd::crc32_hw`.
+#[inline]
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
+    yasvara_hw::simd::crc32_hw(0, data)
 }
 
 /// C callback type for platform RSA-2048/4096 OTA payload metadata verification

@@ -18,6 +18,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <log/log.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -51,9 +52,26 @@ constexpr const char *kCaliJsonPath = "/mnt/vendor/persist/sensors/lightSensorCa
 constexpr const char *kAlsRawSuidType = "ambient_light_raw";
 
 std::atomic<bool> g_running{true};
+int g_wake_pipe[2] = {-1, -1};
+
+void WakeMainLoop() {
+  if (g_wake_pipe[1] >= 0) {
+    const uint8_t b = 1;
+    const ssize_t rc = write(g_wake_pipe[1], &b, sizeof(b));
+    (void)rc;
+  }
+}
+
+void DrainWakePipe() {
+  if (g_wake_pipe[0] < 0) return;
+  uint8_t buf[16];
+  while (read(g_wake_pipe[0], buf, sizeof(buf)) > 0) {
+  }
+}
 
 void HandleSignal(int) {
   g_running.store(false, std::memory_order_release);
+  WakeMainLoop();
 }
 
 uint64_t MonotonicMs() {
@@ -163,7 +181,7 @@ class PersistentQshClient {
           if (resp != 0) ALOGW("QSH resp status=%u", resp);
         },
         [](int err) { ALOGE("QSH error callback err=%d", err); },
-        nullptr);
+        [](const uint8_t *, size_t, uint64_t) {});
     ALOGI("Connected to ADSP %s SUID=0x%016llx:%016llx", kAlsRawSuidType,
           static_cast<unsigned long long>(suid_.high), static_cast<unsigned long long>(suid_.low));
     return true;
@@ -185,17 +203,30 @@ class PersistentQshClient {
 };
 
 // ============================================================================
-// Persistent sysfs backlight reader (zero open/close per sample)
+// Persistent sysfs backlight reader (zero open/close per sample, lazy retry)
 // ============================================================================
 class BacklightReader {
  public:
-  BacklightReader() : fd_(open(kBacklightPath, O_RDONLY | O_CLOEXEC)) {}
+  BacklightReader() : fd_(open(kBacklightPath, O_RDONLY | O_CLOEXEC)) {
+    if (fd_ < 0) {
+      last_open_ms_ = MonotonicMs();
+    }
+  }
   ~BacklightReader() {
     if (fd_ >= 0) close(fd_);
   }
 
+  int Fd() {
+    std::lock_guard<std::mutex> lk(mu_);
+    TryOpenLocked();
+    return fd_;
+  }
+
+  // Returns brightness DBV (>= 0.0f), or -1.0f if the backlight sysfs node is unavailable.
   float ReadDbv() {
-    if (fd_ < 0) return 0.0f;
+    std::lock_guard<std::mutex> lk(mu_);
+    TryOpenLocked();
+    if (fd_ < 0) return -1.0f;
     char buf[32];
     ssize_t n = pread(fd_, buf, sizeof(buf) - 1, 0);
     if (n <= 0) return 0.0f;
@@ -204,7 +235,19 @@ class BacklightReader {
   }
 
  private:
+  void TryOpenLocked() {
+    if (fd_ >= 0) return;
+    const uint64_t now = MonotonicMs();
+    if (last_open_ms_ != 0 && now >= last_open_ms_ && (now - last_open_ms_) < 2000) {
+      return;
+    }
+    last_open_ms_ = now;
+    fd_ = open(kBacklightPath, O_RDONLY | O_CLOEXEC);
+  }
+
+  std::mutex mu_;
   int fd_ = -1;
+  uint64_t last_open_ms_ = 0;
 };
 
 void LoadCalibration() {
@@ -236,7 +279,44 @@ class AlsEventCallback final : public BnEventQueueCallback {
     queue_ = std::move(queue);
   }
 
+  void Shutdown() {
+    shutting_down_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> cb_lk(cb_mu_);
+    {
+      std::lock_guard<std::mutex> lk(queue_mu_);
+      queue_.reset();
+    }
+    qsh_ = nullptr;
+    bl_ = nullptr;
+  }
+
+  bool IsPaused() const { return raw_paused_.load(std::memory_order_acquire); }
+
+  bool ResumeIfPaused() {
+    std::lock_guard<std::mutex> lk(queue_mu_);
+    if (!raw_paused_.load(std::memory_order_acquire) || !queue_) {
+      return false;
+    }
+    needs_reset_.store(true, std::memory_order_release);
+    auto st = queue_->enableSensor(raw_handle_, 200 * 1000 /* 5 Hz initial */, 0);
+    if (!st.isOk()) {
+      ALOGW("Failed to resume raw ALS sensor; will retry");
+      return false;
+    }
+    current_period_ms_ = 200;
+    raw_paused_.store(false, std::memory_order_release);
+    return true;
+  }
+
   ndk::ScopedAStatus onEvent(const Event &e) override {
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      return ndk::ScopedAStatus::ok();
+    }
+    std::lock_guard<std::mutex> cb_lk(cb_mu_);
+    if (shutting_down_.load(std::memory_order_acquire) || !qsh_ || !bl_) {
+      return ndk::ScopedAStatus::ok();
+    }
+
     if (e.sensorHandle == back_handle_) {
       if (e.payload.getTag() == EventPayload::Tag::scalar) {
         last_back_lux_.store(e.payload.get<EventPayload::Tag::scalar>(), std::memory_order_relaxed);
@@ -264,8 +344,10 @@ class AlsEventCallback final : public BnEventQueueCallback {
     }
 
     const uint64_t now_ms = MonotonicMs();
-    const float dbv = bl_->ReadDbv();
-    const uint8_t screen_on = (dbv > 0.0f) ? 1u : 0u;
+    const float raw_dbv = bl_->ReadDbv();
+    // Treat unavailable backlight sysfs (-1.0f) as screen-on with 0 DBV so ALS never stalls.
+    const uint8_t screen_on = (raw_dbv < 0.0f || raw_dbv > 0.0f) ? 1u : 0u;
+    const float dbv = (raw_dbv > 0.0f) ? raw_dbv : 0.0f;
 
     // Gate rear ALS when screen is off to eliminate idle wakeups
     if (back_handle_ >= 0) {
@@ -297,6 +379,10 @@ class AlsEventCallback final : public BnEventQueueCallback {
     sample.timestamp_ms = now_ms;
     sample.screen_on = screen_on;
 
+    if (needs_reset_.exchange(false, std::memory_order_acq_rel)) {
+      yas_als_reset();
+    }
+
     YasAlsOutput out = {};
     if (yas_als_process(&sample, &out) == 0) {
       if (out.should_emit && screen_on) {
@@ -307,13 +393,28 @@ class AlsEventCallback final : public BnEventQueueCallback {
           emit_log_count_++;
         }
       }
-      // Adaptive sampling rate (50ms -> 200ms -> 500ms active, 1000ms screen-off)
-      const uint32_t target_ms = (out.suggested_period_ms > 0) ? out.suggested_period_ms : 1000u;
-      if (target_ms != current_period_ms_) {
+      // Adaptive sampling rate (50ms -> 200ms -> 500ms active; stop sensor when screen is off)
+      const uint32_t target_ms = out.suggested_period_ms;
+      if (target_ms == 0) {
+        bool paused_now = false;
+        {
+          std::lock_guard<std::mutex> lk(queue_mu_);
+          if (queue_ && !raw_paused_.load(std::memory_order_relaxed)) {
+            queue_->disableSensor(raw_handle_);
+            current_period_ms_ = 0;
+            raw_paused_.store(true, std::memory_order_release);
+            paused_now = true;
+          }
+        }
+        if (paused_now) {
+          WakeMainLoop();
+        }
+      } else if (target_ms != current_period_ms_) {
         std::lock_guard<std::mutex> lk(queue_mu_);
         if (queue_) {
           queue_->enableSensor(raw_handle_, static_cast<int32_t>(target_ms * 1000u), 0);
           current_period_ms_ = target_ms;
+          raw_paused_.store(false, std::memory_order_release);
         }
       }
     }
@@ -323,6 +424,8 @@ class AlsEventCallback final : public BnEventQueueCallback {
  private:
   PersistentQshClient *qsh_;
   BacklightReader *bl_;
+  std::mutex cb_mu_;
+  std::atomic<bool> shutting_down_{false};
   std::mutex queue_mu_;
   std::shared_ptr<IEventQueue> queue_;
   int32_t raw_handle_;
@@ -330,6 +433,8 @@ class AlsEventCallback final : public BnEventQueueCallback {
   uint32_t current_period_ms_ = 200;
   uint32_t emit_log_count_ = 0;
   bool back_enabled_ = false;
+  std::atomic<bool> raw_paused_{false};
+  std::atomic<bool> needs_reset_{false};
   std::atomic<float> last_back_lux_{-1.0f};
   std::atomic<uint64_t> last_back_ts_{0};
 };
@@ -337,6 +442,10 @@ class AlsEventCallback final : public BnEventQueueCallback {
 }  // namespace
 
 int main() {
+  if (pipe2(g_wake_pipe, O_NONBLOCK | O_CLOEXEC) != 0) {
+    g_wake_pipe[0] = -1;
+    g_wake_pipe[1] = -1;
+  }
   signal(SIGTERM, HandleSignal);
   signal(SIGINT, HandleSignal);
 
@@ -398,10 +507,63 @@ int main() {
 
   ALOGI("yasvara-alsd active (raw=0x%x, back=0x%x, zero-CWB Spec 0)", raw_handle, back_handle);
   while (g_running.load(std::memory_order_acquire)) {
-    pause();
+    if (!cb->IsPaused()) {
+      if (g_wake_pipe[0] >= 0) {
+        struct pollfd pfd = {g_wake_pipe[0], POLLIN, 0};
+        (void)poll(&pfd, 1, -1);
+        DrainWakePipe();
+      } else {
+        usleep(500 * 1000);
+      }
+      continue;
+    }
+
+    const float dbv_now = bl.ReadDbv();
+    if (dbv_now < 0.0f || dbv_now > 0.0f) {
+      if (cb->ResumeIfPaused()) {
+        continue;
+      }
+    }
+
+    const uint64_t t0 = MonotonicMs();
+    struct pollfd pfds[2] = {};
+    nfds_t nfds = 0;
+    if (g_wake_pipe[0] >= 0) {
+      pfds[nfds++] = {g_wake_pipe[0], POLLIN, 0};
+    }
+    const int bl_fd = bl.Fd();
+    if (bl_fd >= 0) {
+      pfds[nfds++] = {bl_fd, POLLPRI, 0};
+    }
+    if (nfds > 0) {
+      (void)poll(pfds, nfds, 500);
+      if (g_wake_pipe[0] >= 0 && (pfds[0].revents & POLLIN)) {
+        DrainWakePipe();
+      }
+    } else {
+      usleep(500 * 1000);
+    }
+
+    if (!g_running.load(std::memory_order_acquire)) break;
+
+    const float dbv_after = bl.ReadDbv();
+    if (dbv_after < 0.0f || dbv_after > 0.0f) {
+      cb->ResumeIfPaused();
+      continue;
+    }
+
+    // Guard against sysfs drivers where POLLPRI/POLLERR returns immediately without blocking
+    const uint64_t elapsed = MonotonicMs() - t0;
+    if (elapsed < 100) {
+      usleep(static_cast<useconds_t>((500 - elapsed) * 1000));
+    }
   }
 
   queue->disableSensor(raw_handle);
   if (back_handle >= 0) queue->disableSensor(back_handle);
+  // Drain any in-flight Binder onEvent() before stack-allocated qsh/bl unwind.
+  cb->Shutdown();
+  if (g_wake_pipe[0] >= 0) close(g_wake_pipe[0]);
+  if (g_wake_pipe[1] >= 0) close(g_wake_pipe[1]);
   return 0;
 }

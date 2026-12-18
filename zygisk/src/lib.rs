@@ -20,7 +20,9 @@ use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::Mutex;
 
-use yasvara_root_proto::mounts::{ZygiskSet, SCOPE_ALL_NON_DENYLIST};
+use yasvara_root_proto::mounts::{
+    SCOPE_ALL_NON_DENYLIST, SET_VERSION, ZGF_ENABLED, ZGF_SAFE_BYPASS, ZYGISK_MAGIC,
+};
 
 use crate::abi::{
     ApiTable, AppSpecializeArgs, AppSpecializeArgsV1, JniEnvPtr, JniNativeMethod, ModuleAbi,
@@ -416,6 +418,128 @@ unsafe fn dispatch_post(abi: &ModuleAbi, is_system_server: bool, args_ptr: *cons
     }
 }
 
+struct ZygiskModuleView<'a> {
+    id: &'a str,
+    mod_dir: &'a str,
+    lib64_path: &'a str,
+    scope_mode: u8,
+    scope_uids_le: &'a [u8],
+}
+
+impl<'a> ZygiskModuleView<'a> {
+    #[inline]
+    fn scope_contains(&self, target: u32) -> bool {
+        let count = self.scope_uids_le.len() / 4;
+        let mut lo = 0usize;
+        let mut hi = count;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let off = mid * 4;
+            let val = u32::from_le_bytes([
+                self.scope_uids_le[off],
+                self.scope_uids_le[off + 1],
+                self.scope_uids_le[off + 2],
+                self.scope_uids_le[off + 3],
+            ]);
+            match val.cmp(&target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+}
+
+struct ZygiskSetView<'a> {
+    enabled: bool,
+    safe_bypass: bool,
+    modules: Vec<ZygiskModuleView<'a>>,
+}
+
+impl<'a> ZygiskSetView<'a> {
+    #[inline]
+    fn read_u32(buf: &[u8], at: &mut usize) -> Option<u32> {
+        let end = at.checked_add(4)?;
+        if end > buf.len() {
+            return None;
+        }
+        let v = u32::from_le_bytes([buf[*at], buf[*at + 1], buf[*at + 2], buf[*at + 3]]);
+        *at = end;
+        Some(v)
+    }
+
+    #[inline]
+    fn read_str<'b>(buf: &'b [u8], at: &mut usize, max_len: usize) -> Option<&'b str> {
+        let len = Self::read_u32(buf, at)? as usize;
+        if len > max_len {
+            return None;
+        }
+        let end = at.checked_add(len)?;
+        if end > buf.len() {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf[*at..end]).ok()?;
+        *at = end;
+        Some(s)
+    }
+
+    /// Zero-copy parser for `zygisk.set` binary blobs: borrows all strings and sorted
+    /// UID arrays directly from `buf` and skips `denylist_uids` without allocation.
+    fn parse(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() < 20 || buf[0..4] != ZYGISK_MAGIC {
+            return None;
+        }
+        let mut at = 4usize;
+        if Self::read_u32(buf, &mut at)? != SET_VERSION {
+            return None;
+        }
+        let flags = Self::read_u32(buf, &mut at)?;
+        let dc = Self::read_u32(buf, &mut at)? as usize;
+        if dc > 65536 {
+            return None;
+        }
+        let deny_end = at.checked_add(dc.checked_mul(4)?)?;
+        if deny_end > buf.len() {
+            return None;
+        }
+        at = deny_end;
+
+        let mc = Self::read_u32(buf, &mut at)? as usize;
+        if mc > 256 {
+            return None;
+        }
+        let mut modules = Vec::with_capacity(mc);
+        for _ in 0..mc {
+            let id = Self::read_str(buf, &mut at, 128)?;
+            let mod_dir = Self::read_str(buf, &mut at, 1024)?;
+            let lib64_path = Self::read_str(buf, &mut at, 1024)?;
+            let _lib32_path = Self::read_str(buf, &mut at, 1024)?;
+            if at >= buf.len() {
+                return None;
+            }
+            let scope_mode = buf[at];
+            at += 1;
+            let sc = Self::read_u32(buf, &mut at)? as usize;
+            if sc > 65536 {
+                return None;
+            }
+            let scope_end = at.checked_add(sc.checked_mul(4)?)?;
+            if scope_end > buf.len() {
+                return None;
+            }
+            let scope_uids_le = &buf[at..scope_end];
+            at = scope_end;
+            modules.push(ZygiskModuleView { id, mod_dir, lib64_path, scope_mode, scope_uids_le });
+        }
+        Some(Self {
+            enabled: (flags & ZGF_ENABLED) != 0,
+            safe_bypass: (flags & ZGF_SAFE_BYPASS) != 0,
+            modules,
+        })
+    }
+}
+
 /// Phase 1 entrypoint called by `Zygote.cpp` `SpecializeCommon` before UID/SELinux drop.
 /// Returns `ZYGISK_OUT_*` flags (e.g., `ZYGISK_OUT_FORCE_UNMOUNT`).
 #[no_mangle]
@@ -435,7 +559,7 @@ pub unsafe extern "C" fn yasvara_zygisk_pre(
         return 0;
     }
     let slice = std::slice::from_raw_parts(zygisk_set_bytes, zygisk_set_len);
-    let Ok(set) = ZygiskSet::decode(slice) else { return 0 };
+    let Some(set) = ZygiskSetView::parse(slice) else { return 0 };
     if !set.enabled || set.safe_bypass {
         return 0;
     }
@@ -460,26 +584,24 @@ pub unsafe extern "C" fn yasvara_zygisk_pre(
     loaded.clear();
 
     for (mod_index, entry) in set.modules.iter().enumerate() {
-        let lib_path = &entry.lib64_path; // arm64-only
+        let lib_path = entry.lib64_path; // arm64-only
         if lib_path.is_empty() {
             continue;
         }
         // Scope check: skip modules not targeting this process.
         if !is_system_server && entry.scope_mode != SCOPE_ALL_NON_DENYLIST {
-            if entry.scope_uids.binary_search(&uid).is_err()
-                && entry.scope_uids.binary_search(&app_id).is_err()
-            {
+            if !entry.scope_contains(uid) && !entry.scope_contains(app_id) {
                 continue;
             }
         }
         if is_system_server
             && entry.scope_mode != SCOPE_ALL_NON_DENYLIST
-            && entry.scope_uids.binary_search(&1000).is_err()
+            && !entry.scope_contains(1000)
         {
             continue;
         }
 
-        let Ok(c_dir) = CString::new(entry.mod_dir.as_str()) else { continue };
+        let Ok(c_dir) = CString::new(entry.mod_dir) else { continue };
         let mod_dir_fd = libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
         let shared = if !shared_fds.is_null() && mod_index < shared_fd_count {
             *shared_fds.add(mod_index)
@@ -491,7 +613,7 @@ pub unsafe extern "C" fn yasvara_zygisk_pre(
         let handle = if shared >= 0 {
             dlopen_fd(shared)
         } else {
-            dlopen_private_copy(lib_path.as_str())
+            dlopen_private_copy(lib_path)
         };
         if handle.is_null() {
             if mod_dir_fd >= 0 {
@@ -499,8 +621,7 @@ pub unsafe extern "C" fn yasvara_zygisk_pre(
             }
             continue;
         }
-        let entry_sym = CString::new("zygisk_module_entry").unwrap();
-        let raw_entry = libc::dlsym(handle, entry_sym.as_ptr());
+        let raw_entry = libc::dlsym(handle, c"zygisk_module_entry".as_ptr());
         if raw_entry.is_null() {
             libc::dlclose(handle);
             if mod_dir_fd >= 0 {
@@ -510,7 +631,7 @@ pub unsafe extern "C" fn yasvara_zygisk_pre(
         }
 
         let mut boxed = Box::new(LoadedModule {
-            id: entry.id.clone(),
+            id: entry.id.to_owned(),
             dl_handle: handle as usize,
             mod_dir_fd,
             state_flags,
@@ -653,5 +774,51 @@ mod tests {
             assert_eq!(HOOK_CALLS.load(Ordering::SeqCst), 1);
             assert_eq!(m.fn_ptr as usize, 0x1234_5678);
         }
+    }
+
+    #[test]
+    fn zero_copy_zygisk_set_view_matches_proto_encode() {
+        use yasvara_root_proto::mounts::{ZygiskModuleEntry, ZygiskSet, SCOPE_EXPLICIT_ONLY};
+        let set = ZygiskSet {
+            enabled: true,
+            safe_bypass: false,
+            has_system_server_modules: true,
+            denylist_uids: vec![10500, 10200],
+            modules: vec![
+                ZygiskModuleEntry {
+                    id: "all_apps".into(),
+                    mod_dir: "/data/misc/yasvara_root/modules/all_apps".into(),
+                    lib64_path: "/data/misc/yasvara_root/modules/all_apps/zygisk/arm64-v8a.so".into(),
+                    lib32_path: String::new(),
+                    scope_mode: SCOPE_ALL_NON_DENYLIST,
+                    scope_uids: vec![],
+                },
+                ZygiskModuleEntry {
+                    id: "scoped".into(),
+                    mod_dir: "/data/misc/yasvara_root/modules/scoped".into(),
+                    lib64_path: "/data/misc/yasvara_root/modules/scoped/zygisk/arm64-v8a.so".into(),
+                    lib32_path: String::new(),
+                    scope_mode: SCOPE_EXPLICIT_ONLY,
+                    scope_uids: vec![10300, 1000, 10222],
+                },
+            ],
+        };
+        let encoded = set.encode();
+        let view = ZygiskSetView::parse(&encoded).expect("valid encoded zygisk.set");
+        assert!(view.enabled);
+        assert!(!view.safe_bypass);
+        assert_eq!(view.modules.len(), 2);
+        assert_eq!(view.modules[0].id, "all_apps");
+        assert_eq!(view.modules[0].scope_mode, SCOPE_ALL_NON_DENYLIST);
+        assert_eq!(view.modules[1].id, "scoped");
+        assert_eq!(view.modules[1].mod_dir, "/data/misc/yasvara_root/modules/scoped");
+        assert!(view.modules[1].scope_contains(1000));
+        assert!(view.modules[1].scope_contains(10222));
+        assert!(view.modules[1].scope_contains(10300));
+        assert!(!view.modules[1].scope_contains(10999));
+
+        // Truncated or bad magic must fail cleanly.
+        assert!(ZygiskSetView::parse(&encoded[..encoded.len() - 1]).is_none());
+        assert!(ZygiskSetView::parse(b"NOPE0000000000000000").is_none());
     }
 }

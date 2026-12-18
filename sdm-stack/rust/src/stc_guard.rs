@@ -51,7 +51,7 @@ fn pcc_diag_valid(v: f32) -> bool {
     v.is_finite() && (0.05..=4.0).contains(&v)
 }
 
-/// Fast `#![no_std]` FNV-1a 64-bit hash for 3D-LUT payload bytes.
+/// Fast `#![no_std]` FNV-1a 64-bit scalar fallback hash for 3D-LUT payload bytes.
 pub fn fnv1a_64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
@@ -59,6 +59,83 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(0x100000001b3);
     }
     h
+}
+
+/// ARM64 hardware CRC32C 64-bit hash (2-lane 16-byte unrolled `__crc32cd`) for 3D-LUT change
+/// detection. Processes 8 bytes per instruction instead of 1 byte per FNV-1a step (~8× faster).
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[inline]
+fn crc32c_64_aarch64(bytes: &[u8]) -> u64 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd, __crc32ch, __crc32cw};
+
+    let mut lo: u32 = 0xffff_ffff;
+    let mut hi: u32 = 0x9e37_79b9;
+    let mut chunks = bytes.chunks_exact(16);
+
+    // SAFETY: `target_feature = "crc"` is guaranteed by the enclosing `#[cfg]`.
+    unsafe {
+        for chunk in &mut chunks {
+            let w0 = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let w1 = u64::from_le_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            lo = __crc32cd(lo, w0);
+            hi = __crc32cd(hi, w1);
+        }
+
+        let mut rem = chunks.remainder();
+        if rem.len() >= 8 {
+            let w = u64::from_le_bytes([
+                rem[0], rem[1], rem[2], rem[3], rem[4], rem[5], rem[6], rem[7],
+            ]);
+            lo = __crc32cd(lo, w);
+            rem = &rem[8..];
+        }
+        if rem.len() >= 4 {
+            let w = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+            hi = __crc32cw(hi, w);
+            rem = &rem[4..];
+        }
+        if rem.len() >= 2 {
+            let w = u16::from_le_bytes([rem[0], rem[1]]);
+            lo = __crc32ch(lo, w);
+            rem = &rem[2..];
+        }
+        if let Some(&b) = rem.first() {
+            hi = __crc32cb(hi, b);
+        }
+
+        let len_u64 = bytes.len() as u64;
+        lo = __crc32cd(lo, len_u64);
+        hi = __crc32cd(hi, len_u64.rotate_left(32));
+    }
+
+    let h = ((hi as u64) << 32) | (lo as u64);
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+#[inline]
+fn hash_lut_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        crc32c_64_aarch64(bytes)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        let h = fnv1a_64(bytes);
+        if h == 0 {
+            1
+        } else {
+            h
+        }
+    }
 }
 
 impl YasStcLutGuard {
@@ -145,7 +222,8 @@ pub unsafe extern "C" fn yas_stc_guard_set_calibration(
     (*guard).set_calibration_mode(in_calibration);
 }
 
-/// Computes FNV-1a 64-bit hash of a raw LUT payload buffer (0 if null or empty).
+/// Computes a 64-bit hash of a raw 3D-LUT payload buffer (0 if null or empty).
+/// Uses ARM64 hardware `__crc32cd` when compiled with `+crc`, with scalar FNV-1a fallback.
 ///
 /// # Safety
 /// If `data` is non-null, it must be valid for reads of `len` bytes.
@@ -156,7 +234,7 @@ pub unsafe extern "C" fn yas_stc_hash_lut(data: *const u8, len: usize) -> u64 {
     }
     // SAFETY: caller guarantees `data` is readable for `len` bytes.
     let slice = core::slice::from_raw_parts(data, len);
-    fnv1a_64(slice)
+    hash_lut_bytes(slice)
 }
 
 /// Evaluates whether the STC DSPP payload returned by `ProcessOps` is coherent or hit
@@ -272,6 +350,31 @@ mod tests {
             is_native_mode: 0,
         });
         assert_eq!(a, YAS_STC_ACTION_COMMIT);
+    }
+
+    #[test]
+    fn test_yas_stc_hash_lut_properties() {
+        unsafe {
+            assert_eq!(yas_stc_hash_lut(core::ptr::null(), 16), 0);
+            assert_eq!(yas_stc_hash_lut([1u8; 4].as_ptr(), 0), 0);
+        }
+
+        let mut lut = [0u8; 131];
+        for (idx, b) in lut.iter_mut().enumerate() {
+            *b = (idx as u8).wrapping_mul(31).wrapping_add(7);
+        }
+        let h1 = unsafe { yas_stc_hash_lut(lut.as_ptr(), lut.len()) };
+        let h2 = unsafe { yas_stc_hash_lut(lut.as_ptr(), lut.len()) };
+        assert_ne!(h1, 0);
+        assert_eq!(h1, h2);
+
+        for &pos in &[0usize, 15, 64, 130] {
+            lut[pos] ^= 0x01;
+            let h_mod = unsafe { yas_stc_hash_lut(lut.as_ptr(), lut.len()) };
+            assert_ne!(h_mod, h1);
+            assert_ne!(h_mod, 0);
+            lut[pos] ^= 0x01;
+        }
     }
 }
 

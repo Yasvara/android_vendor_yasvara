@@ -14,7 +14,11 @@ package {
 
 rust_defaults {
     name: "yasvara_theme_opt_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
     edition: "2021",
+    lto: {
+        thin: true,
+    },
     flags: [
         "-C", "opt-level=3",
         "-C", "codegen-units=1",
@@ -57,6 +61,7 @@ rust_test_host {
 // Compile-time & link-time ABI verification against `yasvara_kaca_ffi.h`.
 cc_binary {
     name: "yasvara_kaca_abi_check",
+    defaults: ["yasvara_hw_cc_defaults"],
     srcs: ["kaca/tests/abi_check.cpp"],
     static_libs: ["libyasvara_kaca_rs"],
     cflags: [
@@ -74,7 +79,10 @@ rust_defaults {
     defaults: ["yasvara_theme_opt_defaults"],
     crate_name: "yasvara_theme_core",
     srcs: ["core/src/lib.rs"],
-    rustlibs: ["libyasvara_kaca_rlib"],
+    rustlibs: [
+        "libyasvara_hw",
+        "libyasvara_kaca_rlib",
+    ],
 }
 
 rust_library {
@@ -88,7 +96,10 @@ rust_test_host {
     crate_name: "yasvara_theme_core",
     srcs: ["core/src/lib.rs"],
     edition: "2021",
-    rustlibs: ["libyasvara_kaca_rlib"],
+    rustlibs: [
+        "libyasvara_hw",
+        "libyasvara_kaca_rlib",
+    ],
     test_suites: ["general-tests"],
 }
 

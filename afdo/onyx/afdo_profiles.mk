@@ -158,5 +158,4 @@ PRODUCT_AFDO_PROFILES += \
     vendor.qti.hardware.display.config-V1-ndk://vendor/yasvara/afdo/onyx:vendor.qti.hardware.display.config-V1-ndk \
     vendor.qti.hardware.display.config-V12-ndk://vendor/yasvara/afdo/onyx:vendor.qti.hardware.display.config-V12-ndk \
     vendor.qti.hardware.display.snapalloc-impl://vendor/yasvara/afdo/onyx:vendor.qti.hardware.display.snapalloc-impl \
-    vendor.qti.hardware.vibratorOL.impl://vendor/yasvara/afdo/onyx:vendor.qti.hardware.vibratorOL.impl \
     wpa_supplicant://vendor/yasvara/afdo/onyx:wpa_supplicant

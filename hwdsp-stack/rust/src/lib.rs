@@ -104,6 +104,24 @@ pub unsafe extern "C" fn yasvara_hwdsp_set_volume_q4(ctx: *mut YasvaraHwDsp, vol
     }
 }
 
+/// Sets active route pregain in Q4 dB (`preg_q4`, clamped to `-576..=576`).
+/// Returns 1 if changed, 0 otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_hwdsp_set_pregain(ctx: *mut YasvaraHwDsp, preg_q4: i32) -> i32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    let clamped = preg_q4.clamp(-576, 576);
+    let p = (*ctx).inner.active_profile_mut();
+    if p.pregain != clamped {
+        p.pregain = clamped;
+        (*ctx).inner.revision = (*ctx).inner.revision.wrapping_add(1);
+        1
+    } else {
+        0
+    }
+}
+
 /// Builds a 36-byte live batch packet updating only `VOL` (`0x1072A`) for zero-overhead volume ramps.
 #[no_mangle]
 pub unsafe extern "C" fn yasvara_hwdsp_build_volume_pkt(
@@ -120,8 +138,29 @@ pub unsafe extern "C" fn yasvara_hwdsp_build_volume_pkt(
     b.finish()
 }
 
-/// Applies either a UTF-8 KV configuration string (`enable=1;beb=112;...`) or a
-/// binary `YDSP` raw QDSP override packet (`[magic:u32, param_id:u32, count:u32, vals:i32[]]`).
+/// Strips an optional Android `effect_param_t` wire header prepended by
+/// `AidlConversionVendorExtension::setParameter()`:
+/// `[status: i32, psize: u32, vsize: u32, param_data: align4(psize), value: vsize]`.
+#[inline]
+fn strip_effect_param_header(bytes: &[u8]) -> &[u8] {
+    if bytes.len() >= 16 {
+        let maybe_magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        if maybe_magic != YDSP_BINARY_MAGIC {
+            let psize = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            let vsize = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+            let aligned_psize = (psize + 3) & !3;
+            let hdr_len = 12usize.saturating_add(aligned_psize);
+            if psize <= 64 && vsize > 0 && hdr_len.saturating_add(vsize) <= bytes.len() {
+                return &bytes[hdr_len..hdr_len + vsize];
+            }
+        }
+    }
+    bytes
+}
+
+/// Applies either a UTF-8 KV configuration string (`enable=1;beb=112;...`), an
+/// `effect_param_t`-wrapped payload from `AidlConversionVendorExtension::setParameter()`,
+/// or a binary `YDSP` raw QDSP override packet (`[magic:u32, param_id:u32, count:u32, vals:i32[]]`).
 /// Returns number of applied parameters, or negative on error.
 #[no_mangle]
 pub unsafe extern "C" fn yasvara_hwdsp_apply_payload(
@@ -132,7 +171,8 @@ pub unsafe extern "C" fn yasvara_hwdsp_apply_payload(
     if ctx.is_null() || data.is_null() || len == 0 {
         return -1;
     }
-    let bytes = slice::from_raw_parts(data, len);
+    let raw_bytes = slice::from_raw_parts(data, len);
+    let bytes = strip_effect_param_header(raw_bytes);
 
     // 1. Check binary YDSP raw QDSP packet: [magic=YDSP, param_id, count, vals...]
     if bytes.len() >= 16 {
@@ -196,6 +236,30 @@ pub unsafe extern "C" fn yasvara_hwdsp_build_commit_pkt(
     (*ctx).inner.build_commit_packet(buf)
 }
 
+/// Returns the CRC-32C state fingerprint of the active route & commit-relevant DSP state.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_hwdsp_state_fingerprint(ctx: *const YasvaraHwDsp) -> u32 {
+    if ctx.is_null() {
+        return 0;
+    }
+    (*ctx).inner.state_fingerprint()
+}
+
+/// Builds the live SPF/AR batch commit packet only if the state fingerprint changed since
+/// the previous dirty-checked commit. Returns 0 if unchanged (redundant commit skipped) or on error.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_hwdsp_build_commit_pkt_if_dirty(
+    ctx: *mut YasvaraHwDsp,
+    out: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if ctx.is_null() || out.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let buf = slice::from_raw_parts_mut(out, out_cap);
+    (*ctx).inner.build_commit_packet_if_dirty(buf)
+}
+
 /// Converts a finalized live batch packet in `buf` into a `gef_store_ar_cacheparam`
 /// packet in-place. Returns the new total byte length, or 0 on error.
 #[no_mangle]
@@ -243,7 +307,7 @@ pub unsafe extern "C" fn yasvara_hwdsp_dump_state(
     let mut w = BufWriter { buf, pos: 0 };
     let _ = write!(
         w,
-        "enable={};route={};preset={};rev={};vol={};aoon={};aron={};bmde={};beon={};beb={};bef={};vbm={};svm={};hvm={};deon={};dea={};dvle={};dvla={};geq_en={};preg={};pstg={}",
+        "enable={};route={};preset={};rev={};vol={};aoon={};aron={};bmde={};beon={};beb={};bef={};vbm={};svm={};hvm={};dsb={};deon={};dea={};ded={};dvle={};dvla={};dvli={};dvlo={};dvlc={};dvme={};ieon={};iea={};rsse={};ceon={};geq_en={};preg={};pstg={}",
         s.enabled as u8,
         s.route.name(),
         p.preset.name(),
@@ -258,10 +322,20 @@ pub unsafe extern "C" fn yasvara_hwdsp_dump_state(
         p.vb_mode,
         p.spk_virt_mode,
         p.hp_virt_mode,
+        p.dsb,
         p.de_enable,
         p.de_amount,
+        p.de_ducking,
         p.dvle_enable,
         p.dvle_amount,
+        p.dvli,
+        p.dvlo,
+        p.dvlc,
+        p.dvme_enable,
+        p.ie_enable,
+        p.ie_amount,
+        p.rss_enable,
+        p.ceq_enable,
         p.geq_enable,
         p.pregain,
         p.postgain,
@@ -273,6 +347,22 @@ pub unsafe extern "C" fn yasvara_hwdsp_dump_state(
 mod tests {
     use super::*;
     use crate::qdsp::{AR_BUF_CAP, MODULE_ID_DAP};
+
+    #[test]
+    fn dump_state_includes_dvme_key() {
+        let mut ctx = YasvaraHwDsp {
+            inner: HwDspState::new(),
+        };
+        let mut buf = [0u8; 512];
+        let n0 = unsafe { yasvara_hwdsp_dump_state(&ctx, buf.as_mut_ptr(), buf.len()) };
+        let s0 = core::str::from_utf8(&buf[..n0]).unwrap();
+        assert!(s0.contains("dvme=0;"), "missing dvme=0 in dump: {s0}");
+
+        ctx.inner.active_profile_mut().dvme_enable = 1;
+        let n1 = unsafe { yasvara_hwdsp_dump_state(&ctx, buf.as_mut_ptr(), buf.len()) };
+        let s1 = core::str::from_utf8(&buf[..n1]).unwrap();
+        assert!(s1.contains("dvme=1;"), "missing dvme=1 in dump: {s1}");
+    }
 
     #[test]
     fn enable_packet_matches_gef_wire_format() {
@@ -437,7 +527,135 @@ mod tests {
         let p = ctx.inner.active_profile();
         assert_eq!(p.preset, state::Preset::Full);
         assert_eq!(p.aob_enable, 1);
+        assert_eq!(p.be_enable, 0);
+        assert_eq!(p.dvli, -256);
+        assert_eq!(p.dvlo, -256);
+        assert_eq!(p.dvlc, 0);
+
+        // Verify Voice, Cinema/Movie, Dynamic, Music presets have zero-pump leveler defaults
+        for (kv, expected) in [
+            (&b"preset=Voice"[..], state::Preset::Voice),
+            (&b"preset=Movie"[..], state::Preset::Cinema),
+            (&b"preset=Dynamic"[..], state::Preset::Dynamic),
+            (&b"preset=Music"[..], state::Preset::Music),
+            (&b"preset=Custom"[..], state::Preset::Custom),
+            (&b"preset=Coop"[..], state::Preset::Coop),
+            (&b"preset=Flat"[..], state::Preset::Flat),
+        ] {
+            assert_eq!(
+                unsafe { yasvara_hwdsp_apply_payload(&mut ctx, kv.as_ptr(), kv.len()) },
+                1
+            );
+            let p = ctx.inner.active_profile();
+            assert_eq!(p.preset, expected);
+            assert_eq!(p.be_enable, 0);
+            assert_eq!(p.dvle_amount, 0);
+            assert_eq!(p.dvli, -256);
+            assert_eq!(p.dvlo, -256);
+            assert_eq!(p.dvlc, 0);
+        }
+    }
+
+    #[test]
+    fn effect_param_t_header_stripped_before_kv_parse() {
+        let mut ctx = YasvaraHwDsp {
+            inner: HwDspState::new(),
+        };
+        // First set dvle=1 so we verify the wrapped payload actually flips preset=coop and dvle=0
+        let init_kv = b"dvle=1;dvla=4";
+        assert_eq!(
+            unsafe { yasvara_hwdsp_apply_payload(&mut ctx, init_kv.as_ptr(), init_kv.len()) },
+            2
+        );
+        assert_eq!(ctx.inner.active_profile().dvle_enable, 1);
+
+        // Real 16-byte Android effect_param_t header:
+        // [status=0: i32][psize=4: u32][vsize=18: u32][param_id=0x59445350: u32] + "preset=coop;dvle=0"
+        let kv = b"preset=coop;dvle=0";
+        let mut wire = [0u8; 16 + 18];
+        wire[0..4].copy_from_slice(&0i32.to_le_bytes());
+        wire[4..8].copy_from_slice(&4u32.to_le_bytes());
+        wire[8..12].copy_from_slice(&(kv.len() as u32).to_le_bytes());
+        wire[12..16].copy_from_slice(&0x5944_5350u32.to_le_bytes());
+        wire[16..].copy_from_slice(kv);
+
+        let applied = unsafe { yasvara_hwdsp_apply_payload(&mut ctx, wire.as_ptr(), wire.len()) };
+        assert_eq!(applied, 2);
+        let p = ctx.inner.active_profile();
+        assert_eq!(p.dvle_enable, 0);
+        assert_eq!(p.vb_mode, 0);
+        assert_eq!(p.spk_virt_mode, 0);
+
+        // Also verify non-4-byte-aligned psize (psize=5 -> align4(5)=8 -> 20-byte header)
+        let kv2 = b"preset=Dynamic";
+        let mut wire2 = [0u8; 20 + 14];
+        wire2[0..4].copy_from_slice(&0i32.to_le_bytes());
+        wire2[4..8].copy_from_slice(&5u32.to_le_bytes());
+        wire2[8..12].copy_from_slice(&(kv2.len() as u32).to_le_bytes());
+        wire2[20..].copy_from_slice(kv2);
+        let applied2 =
+            unsafe { yasvara_hwdsp_apply_payload(&mut ctx, wire2.as_ptr(), wire2.len()) };
+        assert_eq!(applied2, 1);
+        assert_eq!(ctx.inner.active_profile().preset, state::Preset::Dynamic);
+        assert_eq!(ctx.inner.active_profile().mi_dvle, 1);
+    }
+
+    #[test]
+    fn extended_kv_pregain_ffi_and_crc_commit_skip() {
+        let mut ctx = YasvaraHwDsp {
+            inner: HwDspState::new(),
+        };
+        let mut buf = [0u8; AR_BUF_CAP];
+
+        // First dirty commit emits full packet; second without changes skips (returns 0)
+        let n1 = unsafe {
+            yasvara_hwdsp_build_commit_pkt_if_dirty(&mut ctx, buf.as_mut_ptr(), buf.len())
+        };
+        assert!(n1 > 600);
+        let fp1 = unsafe { yasvara_hwdsp_state_fingerprint(&ctx) };
+        let n2 = unsafe {
+            yasvara_hwdsp_build_commit_pkt_if_dirty(&mut ctx, buf.as_mut_ptr(), buf.len())
+        };
+        assert_eq!(n2, 0);
+
+        // Pregain FFI changes state -> fingerprint changes -> dirty commit emits again
+        assert_eq!(unsafe { yasvara_hwdsp_set_pregain(&mut ctx, -48) }, 1);
+        assert_eq!(unsafe { yasvara_hwdsp_set_pregain(&mut ctx, -48) }, 0);
+        assert_eq!(ctx.inner.active_profile().pregain, -48);
+        let fp2 = unsafe { yasvara_hwdsp_state_fingerprint(&ctx) };
+        assert_ne!(fp1, fp2);
+        let n3 = unsafe {
+            yasvara_hwdsp_build_commit_pkt_if_dirty(&mut ctx, buf.as_mut_ptr(), buf.len())
+        };
+        assert!(n3 > 600);
+
+        // All individual KV keys
+        let kv = b"dvle=1;dvla=2;dvli=-288;dvlo=-240;dvlc=1;preg=-32;deon=1;dea=7;ded=4;beon=1;vbon=0;svon=0;dsb=48;ieon=1;iea=10;mi=1;rsse=1;ceon=0";
+        let applied = unsafe { yasvara_hwdsp_apply_payload(&mut ctx, kv.as_ptr(), kv.len()) };
+        assert_eq!(applied, 18);
+        let p = ctx.inner.active_profile();
+        assert_eq!(p.dvle_enable, 1);
+        assert_eq!(p.dvle_amount, 2);
+        assert_eq!(p.dvli, -288);
+        assert_eq!(p.dvlo, -240);
+        assert_eq!(p.dvlc, 1);
+        assert_eq!(p.pregain, -32);
+        assert_eq!(p.de_enable, 1);
+        assert_eq!(p.de_amount, 7);
+        assert_eq!(p.de_ducking, 4);
         assert_eq!(p.be_enable, 1);
+        assert_eq!(p.vb_mode, 0);
+        assert_eq!(p.spk_virt_mode, 0);
+        assert_eq!(p.dsb, 48);
+        assert_eq!(p.ie_enable, 1);
+        assert_eq!(p.ie_amount, 10);
+        assert_eq!(p.mi_dvle, 1);
+        assert_eq!(p.mi_ieq, 1);
+        assert_eq!(p.mi_de, 1);
+        assert_eq!(p.mi_sc, 1);
+        assert_eq!(p.mi_av, 1);
+        assert_eq!(p.rss_enable, 1);
+        assert_eq!(p.ceq_enable, 0);
     }
 
     #[test]
@@ -457,6 +675,22 @@ mod tests {
         let mut found_arsa = false;
         let mut found_arbs = false;
         let mut found_ceon = false;
+        let mut found_preg = false;
+        let mut found_dvli = false;
+        let mut found_dvlo = false;
+        let mut found_dvlc = false;
+        let mut found_ded = false;
+        let mut found_dsb = false;
+        let mut found_hvrc = false;
+        let mut found_ieon = false;
+        let mut found_iea = false;
+        let mut found_mdle = false;
+        let mut found_miee = false;
+        let mut found_mdee = false;
+        let mut found_msce = false;
+        let mut found_mave = false;
+        let mut found_mvbe = false;
+        let mut found_rsse = false;
         while off + 12 <= n {
             let mod_id = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
             let pid = u32::from_le_bytes(buf[off + 4..off + 8].try_into().unwrap());
@@ -473,6 +707,11 @@ mod tests {
                     assert_eq!(i32_at(1), 2);  // 2 output channels
                     assert_eq!(i32_at(2), 16384);
                     found_dom = true;
+                }
+                qdsp::param::PREG => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), 0);
+                    found_preg = true;
                 }
                 qdsp::param::AOBS => {
                     assert_eq!(sz, 62 * 4);
@@ -494,6 +733,10 @@ mod tests {
                     assert_eq!(i32_at(1), 47); // first band freq
                     found_arbs = true;
                 }
+                qdsp::param::BEON => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), 0); // stock dax-default.xml disables bass enhancer
+                }
                 qdsp::param::VBHG => {
                     assert_eq!(sz, 3 * 4); // 3 subgains, not 4 harmgains
                     assert_eq!(i32_at(0), -32);
@@ -506,6 +749,72 @@ mod tests {
                     assert_eq!(sz, 4);
                     assert_eq!(i32_at(0), 16);
                 }
+                qdsp::param::HVRC => {
+                    assert_eq!(sz, 8 * 4);
+                    assert_eq!(i32_at(0), 103);
+                    found_hvrc = true;
+                }
+                qdsp::param::DSB => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), 0);
+                    found_dsb = true;
+                }
+                qdsp::param::DED => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), 0);
+                    found_ded = true;
+                }
+                qdsp::param::DVLI => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), -256);
+                    found_dvli = true;
+                }
+                qdsp::param::DVLO => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), -256);
+                    found_dvlo = true;
+                }
+                qdsp::param::DVLC => {
+                    assert_eq!(sz, 4);
+                    assert_eq!(i32_at(0), 0);
+                    found_dvlc = true;
+                }
+                qdsp::param::IEON => {
+                    assert_eq!(sz, 4);
+                    found_ieon = true;
+                }
+                qdsp::param::IEA => {
+                    assert_eq!(sz, 4);
+                    found_iea = true;
+                }
+                qdsp::param::MDLE => {
+                    assert_eq!(sz, 4);
+                    found_mdle = true;
+                }
+                qdsp::param::MIEE => {
+                    assert_eq!(sz, 4);
+                    found_miee = true;
+                }
+                qdsp::param::MDEE => {
+                    assert_eq!(sz, 4);
+                    found_mdee = true;
+                }
+                qdsp::param::MSCE => {
+                    assert_eq!(sz, 4);
+                    found_msce = true;
+                }
+                qdsp::param::MAVE => {
+                    assert_eq!(sz, 4);
+                    found_mave = true;
+                }
+                qdsp::param::MVBE => {
+                    assert_eq!(sz, 4);
+                    found_mvbe = true;
+                }
+                qdsp::param::RSSE => {
+                    assert_eq!(sz, 4);
+                    found_rsse = true;
+                }
                 qdsp::param::CEON => {
                     assert_eq!(sz, 4);
                     assert_eq!(i32_at(0), 0); // disabled because CEQT is not emitted
@@ -516,7 +825,29 @@ mod tests {
             off += 12 + sz;
         }
         assert_eq!(off, n);
-        assert!(found_dom && found_aobs && found_arsa && found_arbs && found_ceon);
+        assert!(
+            found_dom
+                && found_preg
+                && found_aobs
+                && found_arsa
+                && found_arbs
+                && found_hvrc
+                && found_dsb
+                && found_ded
+                && found_dvli
+                && found_dvlo
+                && found_dvlc
+                && found_ieon
+                && found_iea
+                && found_mdle
+                && found_miee
+                && found_mdee
+                && found_msce
+                && found_mave
+                && found_mvbe
+                && found_rsse
+                && found_ceon
+        );
         let _ = &mut ctx;
     }
 }

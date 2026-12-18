@@ -13,9 +13,14 @@ pub mod hardware;
 pub mod input;
 pub mod ipc;
 pub mod kernel;
+pub mod m3e_ui;
+pub mod mtp;
+pub mod ops;
+pub mod otg;
 pub mod super_mount;
 pub mod ui;
 pub mod wifi;
+pub mod worker;
 
 use pasang_core::meta::{BootCanary, PulihLock, RecoveryTheme};
 use pasang_core::slot::RecoveryThemeSeed;
@@ -36,7 +41,23 @@ pub struct BootContext {
     pub enter_fastbootd: bool,
 }
 
-/// Check Android BCB (`/dev/block/by-name/misc` first 32 bytes) for `"boot-fastboot"`.
+/// Resolves the Android `misc` BCB block device path across QCOM (`/dev/block/bootdevice/by-name/misc`)
+/// and generic AOSP (`/dev/block/by-name/misc`) recovery ramdisks.
+pub fn resolve_misc_block_path() -> &'static Path {
+    const CANDIDATES: &[&str] = &[
+        "/dev/block/bootdevice/by-name/misc",
+        "/dev/block/by-name/misc",
+    ];
+    for p in CANDIDATES {
+        let path = Path::new(p);
+        if path.exists() {
+            return path;
+        }
+    }
+    Path::new("/dev/block/bootdevice/by-name/misc")
+}
+
+/// Check Android BCB (`misc` first 32 bytes) for `"boot-fastboot"`.
 pub fn bcb_requests_fastboot(misc_path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(misc_path) else {
         return false;
@@ -100,7 +121,7 @@ impl BootContext {
             .ok()
             .and_then(|b| PulihLock::from_bytes(&b).ok());
         let enter_fastbootd = args.iter().any(|a| a == "--fastboot")
-            || bcb_requests_fastboot(Path::new("/dev/block/by-name/misc"));
+            || bcb_requests_fastboot(resolve_misc_block_path());
         Self {
             theme,
             canary,

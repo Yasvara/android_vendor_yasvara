@@ -10,13 +10,7 @@ package {
 
 rust_defaults {
     name: "padat_opt_defaults",
-    edition: "2021",
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
+    defaults: ["yasvara_hw_rust_defaults"],
 }
 
 rust_defaults {
@@ -59,6 +53,7 @@ rust_binary {
 // Thin C++ lazy AIDL daemon (`/system_ext/bin/padatd`).
 cc_binary {
     name: "padatd",
+    defaults: ["yasvara_hw_cc_defaults"],
     system_ext_specific: true,
     srcs: ["daemon/main.cpp"],
     local_include_dirs: ["daemon/include"],
@@ -72,11 +67,5 @@ cc_binary {
         "libbinder",
         "liblog",
         "libutils",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

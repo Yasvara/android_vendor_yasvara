@@ -1909,12 +1909,22 @@ DisplayError DisplayBase::PerformHwCommit(std::map<uint32_t, HWLayersInfo> &hw_l
     if (error != kErrorNone) {
       DLOGE("Commit IOCTL failed %d", error);
       CleanupOnError();
+      if (disp_layer_stack_ && disp_layer_stack_->stack) {
+        for (auto &layer : disp_layer_stack_->stack->layers) {
+          layer->input_buffer.release_fence = nullptr;
+        }
+        disp_layer_stack_->stack->retire_fence = nullptr;
+      }
       DLOGI("Triggering flush to release fences");
       DisplayError flush_err = FlushLocked(nullptr);
       if (flush_err != kErrorNone) {
         DLOGE("flush_err: %d", flush_err);
         return flush_err;
       }
+      if (speed_touch) {
+        TurboSchedStub::getInstance().releaseHwcSchedToken();
+      }
+      return error;
     }
   }
 
@@ -2091,6 +2101,7 @@ DisplayError DisplayBase::FlushLocked(LayerStack *layer_stack) {
   for (auto& info : disp_layer_stack_->info) {
     info.second.hw_layers.clear();
   }
+  disp_layer_stack_->stack_info.common_info.retire_fence = nullptr;
   disp_layer_stack_->stack = layer_stack;
   error = dpu_core_mux_->Flush(disp_layer_stack_->info);
   if (error == kErrorNone) {

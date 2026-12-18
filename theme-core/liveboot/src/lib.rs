@@ -213,20 +213,50 @@ pub fn classify_line(line: &[u8], is_kernel: bool) -> LogTone {
 }
 
 fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || hay.len() < needle.len() {
+    let nlen = needle.len();
+    if nlen == 0 || hay.len() < nlen {
         return false;
     }
-    for win in hay.windows(needle.len()) {
-        let mut matched = true;
-        for (a, b) in win.iter().zip(needle.iter()) {
-            if a.to_ascii_lowercase() != b.to_ascii_lowercase() {
-                matched = false;
-                break;
+    let first_lo = needle[0].to_ascii_lowercase();
+    let max_start = hay.len() - nlen;
+    let mut pos = 0usize;
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8};
+        let is_alpha = first_lo.is_ascii_lowercase();
+        // SAFETY: `target_feature = "neon"` is enabled on ARM64 builds (`+neon`),
+        // and the loop condition guarantees `pos + 16 <= max_start + 1 <= hay.len()`.
+        unsafe {
+            let vtarget = vdupq_n_u8(first_lo);
+            let vcase = vdupq_n_u8(0x20);
+            while pos + 16 <= max_start + 1 {
+                let chunk = vld1q_u8(hay.as_ptr().add(pos));
+                let norm = if is_alpha { vorrq_u8(chunk, vcase) } else { chunk };
+                let eq = vceqq_u8(norm, vtarget);
+                if vmaxvq_u8(eq) == 0 {
+                    pos += 16;
+                    continue;
+                }
+                for j in pos..pos + 16 {
+                    if hay[j].to_ascii_lowercase() == first_lo
+                        && hay[j..j + nlen].eq_ignore_ascii_case(needle)
+                    {
+                        return true;
+                    }
+                }
+                pos += 16;
             }
         }
-        if matched {
+    }
+
+    while pos <= max_start {
+        if hay[pos].to_ascii_lowercase() == first_lo
+            && hay[pos..pos + nlen].eq_ignore_ascii_case(needle)
+        {
             return true;
         }
+        pos += 1;
     }
     false
 }

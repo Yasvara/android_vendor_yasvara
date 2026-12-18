@@ -12,13 +12,7 @@ package {
 
 rust_defaults {
     name: "resik_opt_defaults",
-    edition: "2021",
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
+    defaults: ["yasvara_hw_rust_defaults"],
 }
 
 rust_defaults {
@@ -48,6 +42,7 @@ rust_test_host {
 // Thin C++ lazy AIDL daemon (`/system_ext/bin/resikd`) + multi-call CLI symlink (`/system_ext/bin/resik`).
 cc_binary {
     name: "resikd",
+    defaults: ["yasvara_hw_cc_defaults"],
     system_ext_specific: true,
     symlinks: ["resik"],
     srcs: ["daemon/main.cpp"],
@@ -63,5 +58,4 @@ cc_binary {
         "liblog",
         "libutils",
     ],
-    cflags: ["-Wall", "-Wextra", "-Werror", "-O3"],
 }

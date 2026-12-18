@@ -3,7 +3,6 @@
 
 #include "mi_display_base.h"
 
-#include <android/binder_manager.h>
 #include <cutils/properties.h>
 #include <drm_interface.h>
 #include <fcntl.h>
@@ -90,9 +89,6 @@ void MiDisplayBase::DualDpuInit() {
   char buf[PROPERTY_VALUE_MAX] = {};
   property_get("ro.vendor.display.dualDPU.support", buf, "unknown");
   dualdpu_support_ = (strcasecmp(buf, "nt72336") == 0);
-  if (framemaster_support_ && dualdpu_support_) {
-    fm_intf_ = new android::FrameMasterIntf();
-  }
 }
 
 void MiDisplayBase::qsync_timer_callback() {
@@ -434,20 +430,6 @@ void MiDisplayBase::GetPanelBrightness(int *brightness) {
   }
 }
 
-void MiDisplayBase::FrameMasterCallbackFunc(void *user_data, int p1, int p2, int p3,
-                                            const std::string &str) {
-  if (user_data) {
-    static_cast<MiDisplayBase *>(user_data)->HandleFrameMasterCallback(p1, p2, p3, str);
-  }
-}
-
-void MiDisplayBase::HandleFrameMasterCallback(int event_type, int value, int /*p3*/,
-                                              const std::string & /*str*/) {
-  if (event_type == 11) {
-    setDualDPUState(value);
-  }
-}
-
 void MiDisplayBase::setDualDPUState(int state) {
   dual_dpu_state_.store(state != 0, std::memory_order_release);
 }
@@ -455,16 +437,6 @@ void MiDisplayBase::setDualDPUState(int state) {
 bool MiDisplayBase::getDualDPUState() {
   if (!framemaster_support_ || !dualdpu_support_) {
     return false;
-  }
-  if (!fm_cb_registered_ && fm_intf_ != nullptr) {
-    AIBinder *b = AServiceManager_checkService("vendor.xiaomi.hardware.framemaster.IFrameMaster/default");
-    if (b != nullptr) {
-      auto cb = ndk::SharedRefBase::make<android::FrameMasterCallbackHandler>(
-          FrameMasterCallbackFunc, this);
-      fm_intf_->registerCallback(cb);
-      fm_cb_registered_ = true;
-      AIBinder_decStrong(b);
-    }
   }
   return dual_dpu_state_.load(std::memory_order_acquire);
 }

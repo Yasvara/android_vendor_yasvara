@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_fastrpc_daemon_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    compile_multilib: "64",
+    srcs: ["rpcd_main.cpp"],
+    cpp_std: "c++20",
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+    ],
+}
+
+cc_binary {
+    name: "adsprpcd_yasvara",
+    defaults: ["yasvara_fastrpc_daemon_defaults"],
+    stem: "adsprpcd",
+    vendor: true,
+    overrides: ["adsprpcd"],
+    init_rc: ["vendor.qti.adsprpc-guestos-service.rc"],
+    cflags: [
+        "-DRPCD_TAG=\"adsprpcd\"",
+        "-DRPCD_LISTENER_LIB=\"libadsp_default_listener.so\"",
+        "-DRPCD_LISTENER_SYM=\"adsp_default_listener_start\"",
+        "-DRPCD_DEV_NODE=\"/dev/fastrpc-adsp-secure\"",
+        "-DRPCD_DEV_FALLBACK=\"/dev/fastrpc-adsp\"",
+        "-DRPCD_DEV_LEGACY=\"/dev/adsprpc-smd\"",
+        "-DRPCD_RESTART_DELAY_MS=25",
+        "-DRPCD_ENABLE_WAKELOCK=0",
+    ],
+}
+
+cc_binary {
+    name: "cdsprpcd_yasvara",
+    defaults: ["yasvara_fastrpc_daemon_defaults"],
+    stem: "cdsprpcd",
+    vendor: true,
+    overrides: ["cdsprpcd"],
+    init_rc: ["vendor.qti.cdsprpc-service.rc"],
+    cflags: [
+        "-DRPCD_TAG=\"cdsprpcd\"",
+        "-DRPCD_LISTENER_LIB=\"libcdsp_default_listener.so\"",
+        "-DRPCD_LISTENER_SYM=\"adsp_default_listener_start\"",
+        "-DRPCD_DEV_NODE=\"/dev/fastrpc-cdsp\"",
+        "-DRPCD_DEV_FALLBACK=\"/dev/fastrpc-cdsp-secure\"",
+        "-DRPCD_DEV_LEGACY=\"\"",
+        "-DRPCD_RESTART_DELAY_MS=100",
+        "-DRPCD_ENABLE_WAKELOCK=0",
+    ],
+}
+
+cc_binary {
+    name: "sscrpcd_yasvara",
+    defaults: ["yasvara_fastrpc_daemon_defaults"],
+    stem: "sscrpcd",
+    vendor: true,
+    overrides: ["sscrpcd"],
+    init_rc: ["vendor.sensors.sscrpcd.rc"],
+    cflags: [
+        "-DRPCD_TAG=\"sscrpcd\"",
+        "-DRPCD_LISTENER_LIB=\"libadsp_default_listener.so\"",
+        "-DRPCD_LISTENER_SYM=\"adsp_default_listener_start\"",
+        "-DRPCD_DEV_NODE=\"/dev/fastrpc-adsp-secure\"",
+        "-DRPCD_DEV_FALLBACK=\"/dev/fastrpc-adsp\"",
+        "-DRPCD_DEV_LEGACY=\"/dev/adsprpc-smd\"",
+        "-DRPCD_RESTART_DELAY_MS=100",
+        "-DRPCD_ENABLE_WAKELOCK=1",
+    ],
+}

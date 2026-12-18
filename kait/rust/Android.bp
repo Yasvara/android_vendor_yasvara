@@ -9,9 +9,9 @@ package {
 
 rust_library {
     name: "libkait_dex",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "kait_dex",
     srcs: ["dex/src/lib.rs"],
-    edition: "2021",
     host_supported: true,
 }
 
@@ -24,9 +24,9 @@ rust_test_host {
 
 rust_library {
     name: "libkait_hook",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "kait_hook",
     srcs: ["hook/src/lib.rs"],
-    edition: "2021",
     host_supported: true,
     rustlibs: [
         "libhashbrown",
@@ -49,9 +49,9 @@ rust_test_host {
 
 rust_library {
     name: "libkait_elf",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "kait_elf",
     srcs: ["elf/src/lib.rs"],
-    edition: "2021",
     host_supported: true,
     rustlibs: [
         "liblibc",
@@ -70,9 +70,9 @@ rust_test_host {
 
 rust_library {
     name: "libkait_inline",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "kait_inline",
     srcs: ["inline/src/lib.rs"],
-    edition: "2021",
     host_supported: true,
     rustlibs: [
         "libhashbrown",
@@ -95,9 +95,9 @@ rust_test_host {
 
 rust_ffi_shared {
     name: "libyasvara_kait",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_kait",
     srcs: ["jni/src/lib.rs"],
-    edition: "2021",
     system_ext_specific: true,
     compile_multilib: "64",
     prefer_rlib: true,

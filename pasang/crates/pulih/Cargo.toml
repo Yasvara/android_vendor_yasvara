@@ -10,3 +10,5 @@ license = "Apache-2.0"
 [dependencies]
 pasang-core = { path = "../pasang-core" }
 pulih-gfx = { path = "../pulih-gfx" }
+pulih-sys = { path = "../pulih-sys" }
+pulih-hot = { path = "../pulih-hot" }

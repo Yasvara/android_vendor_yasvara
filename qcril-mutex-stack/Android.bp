@@ -4,6 +4,7 @@ package {
 
 cc_library_shared {
     name: "libqcrilNrQtiMutex_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libqcrilNrQtiMutex",
     overrides: ["libqcrilNrQtiMutex"],
     vendor: true,
@@ -15,16 +16,7 @@ cc_library_shared {
     shared_libs: [
         "libcutils",
     ],
-    cflags: [
-        "-O3",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-    ],
     ldflags: [
         "-Wl,--exclude-libs,ALL",
     ],
-    lto: {
-        thin: true,
-    },
 }

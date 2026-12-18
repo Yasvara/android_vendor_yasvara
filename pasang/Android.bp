@@ -10,20 +10,15 @@ package {
 
 rust_defaults {
     name: "pasang_opt_defaults",
-    edition: "2021",
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
+    defaults: ["yasvara_hw_rust_defaults"],
 }
 
 rust_defaults {
     name: "pasang_core_defaults",
-    defaults: ["pasang_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pasang_core",
     srcs: ["crates/pasang-core/src/lib.rs"],
+    rustlibs: ["libyasvara_hw"],
 }
 
 rust_library {
@@ -41,9 +36,7 @@ rust_ffi_static {
 
 rust_test_host {
     name: "pasang_core_test",
-    crate_name: "pasang_core",
-    srcs: ["crates/pasang-core/src/lib.rs"],
-    edition: "2021",
+    defaults: ["pasang_core_defaults"],
     test_suites: ["general-tests"],
 }
 
@@ -51,6 +44,7 @@ rust_test_host {
 // Single binary shares libzstd, liblzma, libbz, BoringSSL, and BootControlClient with zero duplication!
 cc_binary {
     name: "pasangd",
+    defaults: ["yasvara_hw_cc_defaults"],
     system_ext_specific: true,
     symlinks: ["pasang"],
     srcs: [
@@ -59,6 +53,9 @@ cc_binary {
     ],
     local_include_dirs: ["daemon/include"],
     init_rc: ["daemon/pasangd.rc"],
+    lto: {
+        thin: true,
+    },
     static_libs: [
         "libpasang_core_ffi",
         "yasvara.pasang-cpp",
@@ -88,6 +85,50 @@ cc_binary {
     ],
 }
 
+// Recovery-ramdisk multi-call Pasang binary (`/system/bin/pasangd` + `/system/bin/pasang` symlink)
+// so Pulih and recovery ADB shell have native CoW OTA, slot switching, and rawdump tools.
+cc_binary {
+    name: "pasangd_recovery",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "pasangd",
+    recovery: true,
+    symlinks: ["pasang"],
+    srcs: [
+        "daemon/main.cpp",
+        "daemon/boot_control_shim.cpp",
+    ],
+    local_include_dirs: ["daemon/include"],
+    lto: {
+        thin: true,
+    },
+    static_libs: [
+        "libpasang_core_ffi",
+        "libzstd",
+        "libbz",
+        "liblzma",
+    ],
+    shared_libs: [
+        "android.hardware.boot@1.0",
+        "android.hardware.boot@1.1",
+        "android.hardware.boot@1.2",
+        "android.hardware.boot-V1-ndk",
+        "libbase",
+        "libboot_control_client",
+        "libcrypto",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+        "libziparchive",
+    ],
+    cflags: [
+        "-DPASANG_RECOVERY_MODE",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O3",
+    ],
+}
+
 // Pulih 120 Hz Material You 2D Engine (`pulih-gfx`)
 rust_library {
     name: "libpulih_gfx",
@@ -96,6 +137,17 @@ rust_library {
     srcs: ["crates/pulih-gfx/src/lib.rs"],
     host_supported: true,
     recovery_available: true,
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
+            ],
+        },
+    },
 }
 
 rust_test_host {
@@ -106,25 +158,83 @@ rust_test_host {
     test_suites: ["general-tests"],
 }
 
-// Thin C++ QTI SDE / KMS triple-buffered DRM, evdev, haptics, dm-linear & BoringSSL HTTPS shim for Pulih
-cc_library_static {
-    name: "libpulih_drm_shim",
+// Pulih 100% Pure-Rust Linux Kernel UAPI (`pulih-sys`: DRM/KMS QTI SDE, evdev, haptics, dm-linear, SCM_RIGHTS, memfd, Vulkan/GLES probe)
+rust_library {
+    name: "libpulih_sys",
+    defaults: ["pasang_opt_defaults"],
+    crate_name: "pulih_sys",
+    srcs: ["crates/pulih-sys/src/lib.rs"],
+    host_supported: true,
     recovery_available: true,
-    srcs: ["crates/pulih/shim/pulih_drm_shim.cpp"],
-    shared_libs: [
-        "libdrm",
-        "libssl",
-        "libcrypto",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
+            ],
+        },
+    },
+    target: {
+        android: {
+            shared_libs: [
+                "libssl",
+                "libcrypto",
+            ],
+        },
+    },
+}
+
+// Pulih Dynamic Hot-Reload Protocol, Schema-Evolving StateBag & Live Design Tokens (`pulih-hot`)
+rust_library {
+    name: "libpulih_hot",
+    defaults: ["pasang_opt_defaults"],
+    crate_name: "pulih_hot",
+    srcs: ["crates/pulih-hot/src/lib.rs"],
+    host_supported: true,
+    recovery_available: true,
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
+            ],
+        },
+    },
+    rustlibs: [
+        "libpulih_sys",
     ],
 }
 
-// Pulih recovery library (shared by `pulih` binary and host `pulih_test`)
+// Pulih Immutable Micro-Supervisor (`pulih-host`: owns DRM 120 Hz + evdev + panic overlay for zero-flicker hot-reload)
+rust_binary {
+    name: "pulih-host",
+    defaults: ["pasang_opt_defaults"],
+    recovery: true,
+    srcs: ["crates/pulih-host/src/main.rs"],
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
+            ],
+        },
+    },
+    rustlibs: [
+        "libpulih_sys",
+        "libpulih_hot",
+    ],
+}
+
+// Pulih recovery library (100% Pure Rust, zero C++ shim!)
 rust_library {
     name: "libpulih",
     defaults: ["pasang_opt_defaults"],
@@ -132,20 +242,23 @@ rust_library {
     srcs: ["crates/pulih/src/lib.rs"],
     host_supported: true,
     recovery_available: true,
-    rustlibs: [
-        "libpasang_core",
-        "libpulih_gfx",
-    ],
-    target: {
-        android: {
-            static_libs: ["libpulih_drm_shim"],
-            shared_libs: [
-                "libdrm",
-                "libssl",
-                "libcrypto",
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
             ],
         },
     },
+    rustlibs: [
+        "libpasang_core",
+        "libpulih_gfx",
+        "libpulih_sys",
+        "libpulih_hot",
+    ],
 }
 
 // Pulih Full-Rust 120 Hz Material You Recovery binary (`/system/bin/pulih` in recovery ramdisk)
@@ -154,16 +267,23 @@ rust_binary {
     defaults: ["pasang_opt_defaults"],
     recovery: true,
     srcs: ["crates/pulih/src/main.rs"],
+    lto: {
+        thin: true,
+    },
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+crc,+neon,+lse,+rcpc,+dotprod,+fp16,+aes,+sha2,+sha3,+i8mm,+bf16",
+            ],
+        },
+    },
     rustlibs: [
         "libpasang_core",
         "libpulih",
         "libpulih_gfx",
-    ],
-    static_libs: ["libpulih_drm_shim"],
-    shared_libs: [
-        "libdrm",
-        "libssl",
-        "libcrypto",
+        "libpulih_sys",
+        "libpulih_hot",
     ],
 }
 
@@ -212,6 +332,8 @@ rust_test_host {
     rustlibs: [
         "libpasang_core",
         "libpulih_gfx",
+        "libpulih_sys",
+        "libpulih_hot",
     ],
     test_suites: ["general-tests"],
 }

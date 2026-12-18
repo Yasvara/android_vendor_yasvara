@@ -1657,7 +1657,9 @@ void DRMPlane::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
     case DRMOps::PLANE_SET_FB_ID: {
       uint32_t fb_id = va_arg(args, uint32_t);
       prop_id = prop_mgr_.GetPropertyId(DRMProperty::FB_ID);
-      AddCachedProperty(req, obj_id, prop_id, fb_id, true /* cache */, prop_cache_);
+      // Do not cache FB_ID: kernel IDR can reuse a freed numeric fb_id for a new
+      // framebuffer of different dimensions, causing stale FB vs SRC_RECT -ENOSPC (28).
+      AddCachedProperty(req, obj_id, prop_id, fb_id, false /* cache */, prop_cache_);
       DRM_LOGV("Plane %d: Setting fb_id %d", obj_id, fb_id);
     } break;
 

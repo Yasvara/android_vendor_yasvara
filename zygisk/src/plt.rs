@@ -20,8 +20,185 @@ enum HookSel {
 struct PltHookReq {
     sel: HookSel,
     symbol: String,
+    sym_hash: u32,
     new_func: usize,
     old_func_out: usize,
+}
+
+/// Hardware Castagnoli CRC32C on `aarch64` (`+crc`), FNV-1a 32-bit fallback on host.
+#[inline]
+fn sym_hash(bytes: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: `+crc` target feature is enabled at compile time.
+        unsafe { crc32c_aarch64(bytes) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: `crc` feature verified at runtime.
+            return unsafe { crc32c_aarch64(bytes) };
+        }
+        fnv1a_32(bytes)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32c_aarch64(bytes: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32cb, __crc32cd};
+    let mut crc = !0u32;
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i + 8 <= n {
+        let word = u64::from_le_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+            bytes[i + 4],
+            bytes[i + 5],
+            bytes[i + 6],
+            bytes[i + 7],
+        ]);
+        crc = __crc32cd(crc, word);
+        i += 8;
+    }
+    while i < n {
+        crc = __crc32cb(crc, bytes[i]);
+        i += 1;
+    }
+    !crc
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+#[inline]
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 16-byte NEON byte search on `aarch64` (`vld1q_u8` + `vceqq_u8` + `vshrn_n_u16::<4>`
+/// + `trailing_zeros() >> 2`), scalar fallback on host.
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let n = haystack.len();
+        let ptr = haystack.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: NEON (ASIMD) is mandatory on aarch64; `i + 16 <= n` guarantees valid reads.
+        unsafe {
+            let v_needle = vdupq_n_u8(needle);
+            while i + 16 <= n {
+                let chunk = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(chunk, v_needle);
+                let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                if mask != 0 {
+                    return Some(i + (mask.trailing_zeros() >> 2) as usize);
+                }
+                i += 16;
+            }
+        }
+        while i < n {
+            if haystack[i] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        haystack.iter().position(|&b| b == needle)
+    }
+}
+
+/// Returns the NUL-terminated symbol slice from `ptr` without calling libc `strlen`.
+/// On `aarch64`, uses 16-byte aligned NEON loads (safe against page boundaries).
+#[inline]
+unsafe fn cstr_bytes<'a>(ptr: *const u8) -> &'a [u8] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let addr = ptr as usize;
+        let misalign = addr & 15;
+        let mut cur = (addr & !15) as *const u8;
+        let zero = vdupq_n_u8(0);
+
+        let v = vld1q_u8(cur);
+        let eq = vceqq_u8(v, zero);
+        let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+        let mut mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+        mask >>= misalign * 4;
+        let len = if mask != 0 {
+            (mask.trailing_zeros() >> 2) as usize
+        } else {
+            cur = cur.add(16);
+            loop {
+                let v = vld1q_u8(cur);
+                let eq = vceqq_u8(v, zero);
+                let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+                if mask != 0 {
+                    break (cur as usize - addr) + (mask.trailing_zeros() >> 2) as usize;
+                }
+                cur = cur.add(16);
+            }
+        };
+        return std::slice::from_raw_parts(ptr, len);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut len = 0usize;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        std::slice::from_raw_parts(ptr, len)
+    }
+}
+
+/// 16-byte NEON byte-slice equality on `aarch64`, scalar slice equality on host.
+#[inline]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u8};
+        let n = a.len();
+        let mut i = 0usize;
+        // SAFETY: `a.len() == b.len() == n` and `i + 16 <= n`.
+        unsafe {
+            while i + 16 <= n {
+                let va = vld1q_u8(a.as_ptr().add(i));
+                let vb = vld1q_u8(b.as_ptr().add(i));
+                if vmaxvq_u8(veorq_u8(va, vb)) != 0 {
+                    return false;
+                }
+                i += 16;
+            }
+        }
+        return a[i..] == b[i..];
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a == b
+    }
 }
 
 #[derive(Clone)]
@@ -48,6 +225,7 @@ pub unsafe fn register(
     if let Ok(mut list) = PENDING_HOOKS.lock() {
         list.push(PltHookReq {
             sel: HookSel::DevIno { dev: dev as u64, ino: ino as u64 },
+            sym_hash: sym_hash(sym_str.as_bytes()),
             symbol: sym_str.to_string(),
             new_func: new_func as usize,
             old_func_out: old_func as usize,
@@ -70,6 +248,7 @@ pub unsafe fn register_regex(
     if let Ok(mut list) = PENDING_HOOKS.lock() {
         list.push(PltHookReq {
             sel: HookSel::Regex(re.to_string()),
+            sym_hash: sym_hash(sym.as_bytes()),
             symbol: sym.to_string(),
             new_func: new_func as usize,
             old_func_out: old_func as usize,
@@ -113,12 +292,28 @@ pub unsafe fn commit() -> bool {
             })
             .chain(excludes.iter().map(|e| e.regex.as_str())),
     );
-    let mut state = CommitCtx { hooks: &hooks, excludes: &excludes, maps: &maps, regexes: &regexes, applied: 0, backups_written: Vec::new() };
+    let mut state = CommitCtx {
+        hooks: &hooks,
+        excludes: &excludes,
+        maps: &maps,
+        regexes: &regexes,
+        applied: 0,
+        backups_written: Vec::new(),
+        pending_writes: Vec::new(),
+    };
     libc::dl_iterate_phdr(Some(phdr_cb), &mut state as *mut CommitCtx as *mut c_void);
+    state.flush_slots();
     // A library that is not loaded yet is not an error. Callers that treat false as fatal
     // would otherwise disable themselves. mprotect failures are counted, not fatal.
     let _ = state.applied;
     true
+}
+
+struct PendingSlotWrite {
+    page_addr: usize,
+    slot_addr: usize,
+    new_func: usize,
+    old_func_out: usize,
 }
 
 struct CommitCtx<'a> {
@@ -128,6 +323,7 @@ struct CommitCtx<'a> {
     regexes: &'a Regexes,
     applied: usize,
     backups_written: Vec<usize>,
+    pending_writes: Vec<PendingSlotWrite>,
 }
 
 struct MapEntry {
@@ -136,73 +332,204 @@ struct MapEntry {
     prot: i32,
     dev: u64,
     ino: u64,
-    path: String,
+    path_start: u32,
+    path_len: u32,
 }
 
 /// `/proc/self/maps`, read once per commit. Sorted by address (kernel order).
-pub(crate) struct Maps(Vec<MapEntry>);
+/// Keeps one raw byte buffer and slices paths by offset (zero `String` allocation per line).
+pub(crate) struct Maps {
+    raw: Vec<u8>,
+    entries: Vec<MapEntry>,
+}
+
+#[inline]
+fn parse_hex_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0usize;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as usize,
+            b'a'..=b'f' => (b - b'a' + 10) as usize,
+            b'A'..=b'F' => (b - b'A' + 10) as usize,
+            _ => return None,
+        };
+        val = val.checked_shl(4)?.checked_add(d)?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn parse_hex_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        val = val.checked_shl(4)?.checked_add(d)?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn parse_dec_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u64)?;
+    }
+    Some(val)
+}
+
+#[inline]
+fn skip_spaces(line: &[u8], mut i: usize) -> usize {
+    while i < line.len() && (line[i] == b' ' || line[i] == b'\t') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn next_field(line: &[u8], pos: &mut usize) -> Option<(usize, usize)> {
+    let start = skip_spaces(line, *pos);
+    if start >= line.len() {
+        *pos = line.len();
+        return None;
+    }
+    let end = match find_byte(&line[start..], b' ') {
+        Some(rel) => start + rel,
+        None => line.len(),
+    };
+    *pos = end;
+    Some((start, end))
+}
 
 impl Maps {
     fn read_self() -> Self {
-        Self::parse(&std::fs::read_to_string("/proc/self/maps").unwrap_or_default())
+        Self::parse_bytes(std::fs::read("/proc/self/maps").unwrap_or_default())
     }
 
+    #[cfg(test)]
     pub(crate) fn parse(text: &str) -> Self {
-        let mut out = Vec::new();
-        for line in text.lines() {
-            let mut it = line.split_ascii_whitespace();
-            let (Some(range), Some(perms), Some(_off), Some(dev), Some(ino)) =
-                (it.next(), it.next(), it.next(), it.next(), it.next())
+        Self::parse_bytes(text.as_bytes().to_vec())
+    }
+
+    pub(crate) fn parse_bytes(raw: Vec<u8>) -> Self {
+        let mut entries = Vec::with_capacity(raw.len() / 80);
+        let mut line_start = 0usize;
+        while line_start < raw.len() {
+            let line_end = match find_byte(&raw[line_start..], b'\n') {
+                Some(rel) => line_start + rel,
+                None => raw.len(),
+            };
+            let next_line = if line_end < raw.len() { line_end + 1 } else { raw.len() };
+            let mut end_trim = line_end;
+            if end_trim > line_start && raw[end_trim - 1] == b'\r' {
+                end_trim -= 1;
+            }
+            let line = &raw[line_start..end_trim];
+            let mut p = 0usize;
+
+            let (Some((r0, r1)), Some((p0, p1)), Some(_off), Some((d0, d1)), Some((i0, i1))) = (
+                next_field(line, &mut p),
+                next_field(line, &mut p),
+                next_field(line, &mut p),
+                next_field(line, &mut p),
+                next_field(line, &mut p),
+            ) else {
+                line_start = next_line;
+                continue;
+            };
+
+            let range = &line[r0..r1];
+            let Some(dash) = find_byte(range, b'-') else {
+                line_start = next_line;
+                continue;
+            };
+            let (Some(start), Some(end)) =
+                (parse_hex_usize(&range[..dash]), parse_hex_usize(&range[dash + 1..]))
             else {
+                line_start = next_line;
                 continue;
             };
-            let Some((a, b)) = range.split_once('-') else { continue };
-            let (Ok(start), Ok(end)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
-                continue;
-            };
-            let p = perms.as_bytes();
+
+            let perms = &line[p0..p1];
             let mut prot = 0;
-            if p.first() == Some(&b'r') {
+            if perms.first() == Some(&b'r') {
                 prot |= libc::PROT_READ;
             }
-            if p.get(1) == Some(&b'w') {
+            if perms.get(1) == Some(&b'w') {
                 prot |= libc::PROT_WRITE;
             }
-            if p.get(2) == Some(&b'x') {
+            if perms.get(2) == Some(&b'x') {
                 prot |= libc::PROT_EXEC;
             }
-            let (maj, min) = dev.split_once(':').unwrap_or(("0", "0"));
-            let maj = u32::from_str_radix(maj, 16).unwrap_or(0);
-            let min = u32::from_str_radix(min, 16).unwrap_or(0);
-            let ino: u64 = ino.parse().unwrap_or(0);
-            let path = if ino == 0 {
-                String::new()
-            } else {
-                let mut s = String::new();
-                for tok in it {
-                    if !s.is_empty() {
-                        s.push(' ');
-                    }
-                    s.push_str(tok);
-                }
-                s
+
+            let dev_bytes = &line[d0..d1];
+            let (maj, min) = match find_byte(dev_bytes, b':') {
+                Some(colon) => (
+                    parse_hex_u32(&dev_bytes[..colon]).unwrap_or(0),
+                    parse_hex_u32(&dev_bytes[colon + 1..]).unwrap_or(0),
+                ),
+                None => (0, 0),
             };
-            out.push(MapEntry {
+            let ino = parse_dec_u64(&line[i0..i1]).unwrap_or(0);
+
+            let (path_start, path_len) = if ino == 0 {
+                (0u32, 0u32)
+            } else {
+                let ps = skip_spaces(line, p);
+                let mut pe = line.len();
+                while pe > ps && (line[pe - 1] == b' ' || line[pe - 1] == b'\t') {
+                    pe -= 1;
+                }
+                if pe > ps {
+                    ((line_start + ps) as u32, (pe - ps) as u32)
+                } else {
+                    (0u32, 0u32)
+                }
+            };
+
+            entries.push(MapEntry {
                 start,
                 end,
                 prot,
                 dev: libc::makedev(maj, min) as u64,
                 ino,
-                path,
+                path_start,
+                path_len,
             });
+            line_start = next_line;
         }
-        Self(out)
+        Self { raw, entries }
+    }
+
+    #[inline]
+    fn path_bytes(&self, m: &MapEntry) -> &[u8] {
+        if m.path_len == 0 {
+            return &[];
+        }
+        let s = m.path_start as usize;
+        &self.raw[s..s + m.path_len as usize]
     }
 
     /// Protection of the mapping holding `addr`; `PROT_READ` (RELRO) when unknown.
     pub(crate) fn prot_at(&self, addr: usize) -> i32 {
-        let i = self.0.partition_point(|m| m.end <= addr);
-        match self.0.get(i) {
+        let i = self.entries.partition_point(|m| m.end <= addr);
+        match self.entries.get(i) {
             Some(m) if m.start <= addr && m.prot != 0 => m.prot,
             _ => libc::PROT_READ,
         }
@@ -210,13 +537,17 @@ impl Maps {
 
     /// File identity of a loaded object, from the mapping at its load base.
     pub(crate) fn dev_ino(&self, base: usize, path: &str) -> Option<(u64, u64)> {
-        let i = self.0.partition_point(|m| m.end <= base);
-        if let Some(m) = self.0.get(i) {
-            if m.start <= base && m.ino != 0 && m.path == path {
+        let path_b = path.as_bytes();
+        let i = self.entries.partition_point(|m| m.end <= base);
+        if let Some(m) = self.entries.get(i) {
+            if m.start <= base && m.ino != 0 && self.path_bytes(m) == path_b {
                 return Some((m.dev, m.ino));
             }
         }
-        self.0.iter().find(|m| m.ino != 0 && m.path == path).map(|m| (m.dev, m.ino))
+        self.entries
+            .iter()
+            .find(|m| m.ino != 0 && self.path_bytes(m) == path_b)
+            .map(|m| (m.dev, m.ino))
     }
 }
 
@@ -316,34 +647,58 @@ fn page_size() -> usize {
     *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE).max(4096) as usize })
 }
 
-/// Swaps one GOT slot and returns its previous value, restoring `restore` afterwards.
-unsafe fn patch_got_slot(slot_addr: usize, new_fn: usize, restore: i32) -> Option<usize> {
-    let page_size = page_size();
-    let page_start = slot_addr & !(page_size - 1);
-    if libc::mprotect(page_start as *mut c_void, page_size, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-        return None;
-    }
-    let slot = slot_addr as *mut usize;
-    let prev = std::ptr::read_volatile(slot);
-    std::ptr::write_volatile(slot, new_fn);
-    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
-    let _ = libc::mprotect(page_start as *mut c_void, page_size, restore);
-    Some(prev)
-}
-
 impl CommitCtx<'_> {
-    /// Patches `slot` for `h`. The module's backup receives the first original seen in this
-    /// commit (a symbol may sit in both JMPREL and RELA), whatever the backup held before.
-    unsafe fn hook_slot(&mut self, slot: usize, h: &PltHookReq) {
+    /// Queues `slot` for `h` to be patched in a single page-batched `mprotect` pass.
+    fn hook_slot(&mut self, slot: usize, h: &PltHookReq) {
         if h.new_func == 0 {
             return;
         }
-        let Some(prev) = patch_got_slot(slot, h.new_func, self.maps.prot_at(slot)) else { return };
-        self.applied += 1;
-        if h.old_func_out != 0 && !self.backups_written.contains(&h.old_func_out) {
-            self.backups_written.push(h.old_func_out);
-            *(h.old_func_out as *mut usize) = prev;
+        let ps = page_size();
+        self.pending_writes.push(PendingSlotWrite {
+            page_addr: slot & !(ps - 1),
+            slot_addr: slot,
+            new_func: h.new_func,
+            old_func_out: h.old_func_out,
+        });
+    }
+
+    /// Applies all queued GOT slot writes grouped by page (`page_addr = slot_addr & !(page_size - 1)`),
+    /// running `mprotect` `2 × unique_pages` times instead of `2 × slots` while preserving each page's
+    /// original permissions and storing the first original pointer seen per backup slot.
+    unsafe fn flush_slots(&mut self) {
+        if self.pending_writes.is_empty() {
+            return;
         }
+        // Stable sort groups writes by page while preserving per-slot registration/discovery order.
+        self.pending_writes.sort_by_key(|w| w.page_addr);
+        let ps = page_size();
+        let mut i = 0usize;
+        let n = self.pending_writes.len();
+        while i < n {
+            let page_addr = self.pending_writes[i].page_addr;
+            let mut j = i + 1;
+            while j < n && self.pending_writes[j].page_addr == page_addr {
+                j += 1;
+            }
+            let restore = self.maps.prot_at(page_addr);
+            if libc::mprotect(page_addr as *mut c_void, ps, libc::PROT_READ | libc::PROT_WRITE) == 0
+            {
+                for w in &self.pending_writes[i..j] {
+                    let slot = w.slot_addr as *mut usize;
+                    let prev = std::ptr::read_volatile(slot);
+                    std::ptr::write_volatile(slot, w.new_func);
+                    self.applied += 1;
+                    if w.old_func_out != 0 && !self.backups_written.contains(&w.old_func_out) {
+                        self.backups_written.push(w.old_func_out);
+                        *(w.old_func_out as *mut usize) = prev;
+                    }
+                }
+                std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                let _ = libc::mprotect(page_addr as *mut c_void, ps, restore);
+            }
+            i = j;
+        }
+        self.pending_writes.clear();
     }
 }
 
@@ -440,7 +795,8 @@ unsafe extern "C" fn phdr_cb(
 }
 
 /// Hooks one relocation when it is a GLOB_DAT / JUMP_SLOT for a requested symbol.
-/// Names compare as bytes: no UTF-8 pass per relocation.
+/// Uses aligned NEON NUL scan + pre-hashed CRC32C/FNV + 16B NEON equality to skip
+/// `CStr::from_ptr` / `strlen` on non-matching entries.
 #[inline]
 unsafe fn hook_reloc(
     ctx: &mut CommitCtx<'_>,
@@ -455,9 +811,10 @@ unsafe fn hook_reloc(
         return;
     }
     let sym = &*(symtab as *const elf_arch::Sym).add(elf_arch::rel_sym(info));
-    let name = CStr::from_ptr((strtab + sym.st_name as usize) as *const c_char).to_bytes();
+    let name = cstr_bytes((strtab + sym.st_name as usize) as *const u8);
+    let hash = sym_hash(name);
     for h in matching {
-        if h.symbol.as_bytes() == name {
+        if h.sym_hash == hash && bytes_eq(h.symbol.as_bytes(), name) {
             ctx.hook_slot(base.wrapping_add(offset as usize), h);
         }
     }
@@ -624,9 +981,9 @@ mod tests {
     fn maps_skips_path_alloc_for_anonymous_entries() {
         let anon_maps = "7a0000000000-7a0000001000 rw-p 00000000 00:00 0 [anon:dalvik-main space]\n";
         let m = Maps::parse(anon_maps);
-        assert_eq!(m.0.len(), 1);
-        assert_eq!(m.0[0].ino, 0);
-        assert!(m.0[0].path.is_empty());
+        assert_eq!(m.entries.len(), 1);
+        assert_eq!(m.entries[0].ino, 0);
+        assert!(m.path_bytes(&m.entries[0]).is_empty());
         assert_eq!(m.prot_at(0x7a0000000008), libc::PROT_READ | libc::PROT_WRITE);
     }
 
@@ -642,17 +999,38 @@ mod tests {
     }
 
     #[test]
+    fn find_byte_cstr_bytes_and_sym_hash_match() {
+        let buf = b"0123456789abcdef\nsecond_line_with_more_than_16_bytes\n";
+        assert_eq!(find_byte(buf, b'\n'), Some(16));
+        assert_eq!(find_byte(&buf[17..], b'\n'), Some(35));
+        assert_eq!(find_byte(buf, b'Z'), None);
+
+        let sym = b"android_dlopen_ext_long_symbol_name\0";
+        for offset in 0..sym.len() {
+            let got = unsafe { cstr_bytes(sym.as_ptr().add(offset)) };
+            assert_eq!(got, &sym[offset..sym.len() - 1]);
+        }
+        assert_eq!(sym_hash(b"openat"), sym_hash(b"openat"));
+        assert_ne!(sym_hash(b"openat"), sym_hash(b"openat64"));
+        assert!(bytes_eq(b"0123456789abcdef_tail", b"0123456789abcdef_tail"));
+        assert!(!bytes_eq(b"0123456789abcdef_tail", b"0123456789abcdef_taiX"));
+    }
+
+    #[test]
     fn patch_restores_original_protection_and_keeps_first_original() {
         unsafe {
-            let page = libc::mmap(
+            let ps = page_size();
+            let pages = libc::mmap(
                 std::ptr::null_mut(),
-                4096,
+                ps * 2,
                 libc::PROT_READ,
                 libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                 -1,
                 0,
             ) as usize;
-            assert_ne!(page as *mut c_void, libc::MAP_FAILED);
+            assert_ne!(pages as *mut c_void, libc::MAP_FAILED);
+            let page0 = pages;
+            let page1 = pages + ps;
             let maps = Maps::read_self();
             let regexes = Regexes::compile(std::iter::empty());
             let mut ctx = CommitCtx {
@@ -662,23 +1040,36 @@ mod tests {
                 regexes: &regexes,
                 applied: 0,
                 backups_written: Vec::new(),
+                pending_writes: Vec::new(),
             };
             // Stack garbage in the module's backup must not stop the original being stored.
-            let mut old: usize = 0xdead_beef;
-            let out = &mut old as *mut usize as usize;
-            let req = |f| PltHookReq {
+            let mut old0: usize = 0xdead_beef;
+            let mut old1: usize = 0xdead_beef;
+            let out0 = &mut old0 as *mut usize as usize;
+            let out1 = &mut old1 as *mut usize as usize;
+            let req = |f, out| PltHookReq {
                 sel: HookSel::DevIno { dev: 0, ino: 0 },
                 symbol: String::new(),
+                sym_hash: 0,
                 new_func: f,
                 old_func_out: out,
             };
-            ctx.hook_slot(page + 8, &req(0x1111));
-            ctx.hook_slot(page + 8, &req(0x2222));
-            assert_eq!(*((page + 8) as *const usize), 0x2222);
-            assert_eq!(old, 0, "backup holds the true original, not garbage or the first hook");
-            assert_eq!(ctx.applied, 2);
-            assert_eq!(Maps::read_self().prot_at(page), libc::PROT_READ, "page back to read-only");
-            libc::munmap(page as *mut c_void, 4096);
+            // Interleave slots across two pages to verify page-batched stable ordering.
+            ctx.hook_slot(page0 + 8, &req(0x1111, out0));
+            ctx.hook_slot(page1 + 16, &req(0x3333, out1));
+            ctx.hook_slot(page0 + 8, &req(0x2222, out0));
+            ctx.hook_slot(page0 + 24, &req(0x4444, 0));
+            ctx.flush_slots();
+            assert_eq!(*((page0 + 8) as *const usize), 0x2222);
+            assert_eq!(*((page0 + 24) as *const usize), 0x4444);
+            assert_eq!(*((page1 + 16) as *const usize), 0x3333);
+            assert_eq!(old0, 0, "backup holds the true original, not garbage or the first hook");
+            assert_eq!(old1, 0);
+            assert_eq!(ctx.applied, 4);
+            let after = Maps::read_self();
+            assert_eq!(after.prot_at(page0), libc::PROT_READ, "page0 back to read-only");
+            assert_eq!(after.prot_at(page1), libc::PROT_READ, "page1 back to read-only");
+            libc::munmap(pages as *mut c_void, ps * 2);
         }
     }
 }

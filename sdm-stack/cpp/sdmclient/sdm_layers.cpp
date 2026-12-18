@@ -37,6 +37,7 @@
 #include "sdm_debugger.h"
 #include <UBWCVersion.h>
 #include <cmath>
+#include <cstring>
 #include <dlfcn.h>
 #include <stdint.h>
 #include <utility>
@@ -241,11 +242,11 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
     if (cached->flags & YAS_SNAP_META_FLAG_NAME_OVERFLOW) {
       std::string name;
       snapmapper_->GetMetadata(*handle, MetadataType::NAME, &name);
-      name_ = std::move(name);
+      UpdateLayerName(std::move(name));
     } else if (cached->name_len > 0) {
-      name_.assign(reinterpret_cast<const char *>(cached->name), cached->name_len);
+      UpdateLayerName(reinterpret_cast<const char *>(cached->name), cached->name_len);
     } else {
-      name_.clear();
+      UpdateLayerName("", 0);
     }
 
     const bool has_rr = (cached->flags & YAS_SNAP_META_FLAG_HAS_REFRESH_RATE) != 0;
@@ -477,9 +478,7 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
   if (err != Error::NONE) {
     DLOGW("Failed to retrieve allocation size");
   }
-  buffer_flipped_ = reinterpret_cast<uint64_t>(handle) != layer_buffer->buffer_id;
-  layer_buffer->buffer_id = reinterpret_cast<uint64_t>(handle);
-
+  const uint64_t prev_handle_id = layer_buffer->handle_id;
   if (has_bid) {
     layer_buffer->handle_id = bid;
   } else {
@@ -487,8 +486,13 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
                       snapmapper_);
     if (err != Error::NONE) {
       DLOGW("Failed to retrieve buffer id");
+    } else if (layer_buffer->handle_id != 0) {
+      has_bid = true;
     }
   }
+  buffer_flipped_ = has_bid ? (layer_buffer->handle_id != prev_handle_id)
+                            : (reinterpret_cast<uint64_t>(handle) != layer_buffer->buffer_id);
+  layer_buffer->buffer_id = reinterpret_cast<uint64_t>(handle);
   err = GetMetadata(handle, MetadataType::USAGE, &layer_buffer->usage,
                     snapmapper_);
   if (err != Error::NONE) {
@@ -665,6 +669,7 @@ DisplayError SDMLayer::SetLayerDisplayFrame(SDMRect frame) {
 void SDMLayer::ResetPerFrameData() {
   layer_->dst_rect = dst_rect_;
   layer_->transform = layer_transform_;
+  layer_->input_buffer.release_fence = nullptr;
 }
 
 DisplayError SDMLayer::SetCursorPosition(int32_t x, int32_t y) {
@@ -993,6 +998,34 @@ void SDMLayer::GetUBWCStatsFromMetaData(UBWCStats *cr_stats, UbwcCrStatsVector *
   }   // if (cr_stats->bDatvalid)
 }
 
+void SDMLayer::UpdateLayerName(const char *data, size_t len) {
+  if (name_.size() == len && (len == 0 || std::memcmp(name_.data(), data, len) == 0)) {
+    return;
+  }
+  if (len > 0) {
+    name_.assign(data, len);
+  } else {
+    name_.clear();
+  }
+  is_screenshot_ = (name_.find("screenshot") != std::string::npos);
+  is_surface_view_ = (name_.find("SurfaceView") != std::string::npos);
+  if (layer_) {
+    layer_->layer_name = name_;
+  }
+}
+
+void SDMLayer::UpdateLayerName(std::string &&name) {
+  if (name_ == name) {
+    return;
+  }
+  name_ = std::move(name);
+  is_screenshot_ = (name_.find("screenshot") != std::string::npos);
+  is_surface_view_ = (name_.find("SurfaceView") != std::string::npos);
+  if (layer_) {
+    layer_->layer_name = name_;
+  }
+}
+
 DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer,
                                    bool *has_dynamic_md,
                                    bool *used_snapalloc_csc) {
@@ -1000,7 +1033,7 @@ DisplayError SDMLayer::SetMetaData(const SnapHandle *handle, Layer *layer,
 
   std::string name = "";
   snapmapper_->GetMetadata(*handle, MetadataType::NAME, &name);
-  name_ = name;
+  UpdateLayerName(std::move(name));
 
   float fps = 0;
   uint32_t frame_rate = layer->frame_rate;
@@ -1323,7 +1356,9 @@ void SDMLayer::SetComposition(const LayerComposition &composition) {
   return;
 }
 
-shared_ptr<Fence> SDMLayer::GetReleaseFence() { return release_fence_; }
+shared_ptr<Fence> SDMLayer::GetReleaseFence() {
+  return std::move(release_fence_);
+}
 
 void SDMLayer::SetReleaseFence(const shared_ptr<Fence> &release_fence) {
   release_fence_ = release_fence;

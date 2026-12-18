@@ -53,9 +53,7 @@ impl Wire {
     }
 }
 
-struct Entry {
-    key: u64,
-    netid: u32,
+struct Payload {
     rcode: u8,
     fresh_until: i64,
     stale_until: i64,
@@ -64,10 +62,91 @@ struct Entry {
     wire: Wire,
 }
 
-#[derive(Default)]
+/// Structure-of-Arrays shard: hot `keys` (2 KiB) and `netids` (1 KiB) stay packed in L1D cache
+/// during linear probing, while cold packet payloads remain lazily allocated in `payloads`.
 struct Shard {
     tick: u64,
-    entries: Vec<Entry>,
+    len: usize,
+    keys: [u64; SLOTS_PER_SHARD],
+    netids: [u32; SLOTS_PER_SHARD],
+    payloads: Vec<Payload>,
+}
+
+impl Default for Shard {
+    fn default() -> Self {
+        Self {
+            tick: 0,
+            len: 0,
+            keys: [0; SLOTS_PER_SHARD],
+            netids: [0; SLOTS_PER_SHARD],
+            payloads: Vec::new(),
+        }
+    }
+}
+
+impl Shard {
+    #[inline]
+    fn find_slot(&self, key: u64, netid: u32) -> Option<usize> {
+        let len = self.len;
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON (`vld1q_u64`, `vceqq_u64`, `vdupq_n_u64`, `vgetq_lane_u64`) is
+            // mandatory on AArch64. `i + 2 <= len <= SLOTS_PER_SHARD` guarantees in-bounds
+            // 16-byte loads from `self.keys`.
+            unsafe {
+                use core::arch::aarch64::{vceqq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64};
+                let target = vdupq_n_u64(key);
+                let ptr = self.keys.as_ptr();
+                let mut i = 0usize;
+                while i + 2 <= len {
+                    let v = vld1q_u64(ptr.add(i));
+                    let cmp = vceqq_u64(v, target);
+                    let m0 = vgetq_lane_u64::<0>(cmp);
+                    let m1 = vgetq_lane_u64::<1>(cmp);
+                    if (m0 | m1) != 0 {
+                        if m0 != 0 && self.netids[i] == netid {
+                            return Some(i);
+                        }
+                        if m1 != 0 && self.netids[i + 1] == netid {
+                            return Some(i + 1);
+                        }
+                    }
+                    i += 2;
+                }
+                if i < len && self.keys[i] == key && self.netids[i] == netid {
+                    return Some(i);
+                }
+                return None;
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..len {
+                if self.keys[i] == key && self.netids[i] == netid {
+                    return Some(i);
+                }
+            }
+            None
+        }
+    }
+
+    #[inline]
+    fn swap_remove(&mut self, pos: usize) {
+        let last = self.len - 1;
+        self.keys[pos] = self.keys[last];
+        self.netids[pos] = self.netids[last];
+        self.payloads.swap_remove(pos);
+        self.len = last;
+    }
+
+    #[inline]
+    fn push(&mut self, key: u64, netid: u32, payload: Payload) {
+        let idx = self.len;
+        self.keys[idx] = key;
+        self.netids[idx] = netid;
+        self.payloads.push(payload);
+        self.len = idx + 1;
+    }
 }
 
 pub struct DnsCache {
@@ -95,16 +174,16 @@ impl DnsCache {
         let Ok(mut shard) = self.shards[Self::shard_of(key)].lock() else {
             return Lookup::Miss;
         };
-        let Some(pos) = shard.entries.iter().position(|e| e.key == key && e.netid == netid) else {
+        let Some(pos) = shard.find_slot(key, netid) else {
             return Lookup::Miss;
         };
 
-        if now_sec >= shard.entries[pos].stale_until {
-            shard.entries.swap_remove(pos);
+        if now_sec >= shard.payloads[pos].stale_until {
+            shard.swap_remove(pos);
             return Lookup::Miss;
         }
 
-        let pkt = shard.entries[pos].wire.as_slice();
+        let pkt = shard.payloads[pos].wire.as_slice();
         if pkt.len() < 12 || pkt.len() > out.len() {
             return Lookup::Miss;
         }
@@ -114,16 +193,16 @@ impl DnsCache {
 
         shard.tick = shard.tick.wrapping_add(1);
         let tick = shard.tick;
-        let entry = &mut shard.entries[pos];
-        entry.last_used = tick;
-        let rcode = entry.rcode;
+        let payload = &mut shard.payloads[pos];
+        payload.last_used = tick;
+        let rcode = payload.rcode;
 
-        if now_sec < entry.fresh_until {
+        if now_sec < payload.fresh_until {
             Lookup::Fresh { len, rcode }
         } else {
-            let refresh = now_sec >= entry.refresh_at;
+            let refresh = now_sec >= payload.refresh_at;
             if refresh {
-                entry.refresh_at = now_sec + REFRESH_COOLDOWN_SECS;
+                payload.refresh_at = now_sec + REFRESH_COOLDOWN_SECS;
             }
             Lookup::Stale { len, rcode, refresh }
         }
@@ -163,8 +242,8 @@ impl DnsCache {
         shard.tick = shard.tick.wrapping_add(1);
         let tick = shard.tick;
 
-        if let Some(existing) = shard.entries.iter_mut().find(|e| e.key == key && e.netid == netid)
-        {
+        if let Some(pos) = shard.find_slot(key, netid) {
+            let existing = &mut shard.payloads[pos];
             existing.rcode = rcode;
             existing.fresh_until = fresh_until;
             existing.stale_until = stale_until;
@@ -174,9 +253,7 @@ impl DnsCache {
             return;
         }
 
-        let new_entry = Entry {
-            key,
-            netid,
+        let new_payload = Payload {
             rcode,
             fresh_until,
             stale_until,
@@ -185,31 +262,40 @@ impl DnsCache {
             wire: Wire::from_slice(packet),
         };
 
-        if shard.entries.len() < SLOTS_PER_SHARD {
-            shard.entries.push(new_entry);
+        if shard.len < SLOTS_PER_SHARD {
+            shard.push(key, netid, new_payload);
             return;
         }
 
         // Evict an expired entry first, else the least-recently-used slot.
         let victim = shard
-            .entries
+            .payloads
             .iter()
-            .position(|e| now_sec >= e.stale_until)
+            .position(|p| now_sec >= p.stale_until)
             .unwrap_or_else(|| {
                 shard
-                    .entries
+                    .payloads
                     .iter()
                     .enumerate()
-                    .min_by_key(|(_, e)| e.last_used)
+                    .min_by_key(|(_, p)| p.last_used)
                     .map_or(0, |(i, _)| i)
             });
-        shard.entries[victim] = new_entry;
+        shard.keys[victim] = key;
+        shard.netids[victim] = netid;
+        shard.payloads[victim] = new_payload;
     }
 
     pub fn flush_net(&self, netid: u32) {
         for s in &self.shards {
             if let Ok(mut shard) = s.lock() {
-                shard.entries.retain(|e| e.netid != netid);
+                let mut i = 0;
+                while i < shard.len {
+                    if shard.netids[i] == netid {
+                        shard.swap_remove(i);
+                    } else {
+                        i += 1;
+                    }
+                }
             }
         }
     }
@@ -217,13 +303,14 @@ impl DnsCache {
     pub fn clear(&self) {
         for s in &self.shards {
             if let Ok(mut shard) = s.lock() {
-                shard.entries.clear();
+                shard.len = 0;
+                shard.payloads.clear();
             }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().filter_map(|s| s.lock().ok()).map(|s| s.entries.len()).sum()
+        self.shards.iter().filter_map(|s| s.lock().ok()).map(|s| s.len).sum()
     }
 
     pub fn is_empty(&self) -> bool {

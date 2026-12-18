@@ -4,7 +4,7 @@
 //! When the backdrop, blur radius, blur rect, dataspace, and Kaca config match a cached slot,
 //! `SkiaRenderEngine` reuses the cached blurred texture with **0 Dual-Kawase GPU passes**.
 
-use crate::fold64;
+use crate::FastHasher64;
 
 pub const BACKDROP_CACHE_SLOTS: usize = 1;
 
@@ -91,34 +91,35 @@ pub fn invalidate(state: &mut YasBackdropCacheState) {
 }
 
 pub fn fingerprint(query: &YasBackdropQuery, layers: &[YasBackdropLayerDigest]) -> u64 {
-    let mut h = 0x5941_5356_4b41_4341u64; // "YASVKACA"
+    let mut h = FastHasher64::new(0x5941_5356_4b41_4341u64); // "YASVKACA"
     let q0 = ((query.blur_radius as u64) << 32) | (query.kaca_cfg_hash as u64);
     let q1 = ((query.blur_rect_l as u32 as u64) << 32) | (query.blur_rect_t as u32 as u64);
     let q2 = ((query.blur_rect_r as u32 as u64) << 32) | (query.blur_rect_b as u32 as u64);
     let q3 = ((query.output_dataspace as u64) << 32) | (layers.len() as u32 as u64);
-    h = fold64(h, q0);
-    h = fold64(h, q1);
-    h = fold64(h, q2);
-    h = fold64(h, q3);
+    h.fold(q0);
+    h.fold(q1);
+    h.fold(q2);
+    h.fold(q3);
 
     for l in layers {
-        h = fold64(h, l.buffer_id);
-        h = fold64(h, l.content_tag);
+        h.fold(l.buffer_id);
+        h.fold(l.content_tag);
         let b0 = ((f32_canonical_bits(l.bounds_l) as u64) << 32)
             | (f32_canonical_bits(l.bounds_t) as u64);
         let b1 = ((f32_canonical_bits(l.bounds_r) as u64) << 32)
             | (f32_canonical_bits(l.bounds_b) as u64);
         let m0 = ((f32_canonical_bits(l.alpha) as u64) << 32) | (l.dataspace as u64);
         let m1 = ((l.flags as u64) << 32) | (l.transform_hash as u64);
-        h = fold64(h, b0);
-        h = fold64(h, b1);
-        h = fold64(h, m0);
-        h = fold64(h, m1);
+        h.fold(b0);
+        h.fold(b1);
+        h.fold(m0);
+        h.fold(m1);
     }
-    if h == 0 {
+    let out = h.finish();
+    if out == 0 {
         1
     } else {
-        h
+        out
     }
 }
 

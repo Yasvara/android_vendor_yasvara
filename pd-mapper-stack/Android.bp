@@ -1,0 +1,41 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Full-Rust Protection Domain Mapper (`pd-mapper`) for Yasvara OS.
+// Shares `libyasvara_qrtr` for AF_QIPCRTR + QMI SERVREG_LOC v01 + HW CRC32C.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "pd-mapper_yasvara",
+    stem: "pd-mapper",
+    overrides: ["pd-mapper"],
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    crate_name: "pd_mapper",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+rust_test {
+    name: "pd_mapper_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "pd_mapper_rs_test",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    host_supported: true,
+    test_suites: ["general-tests"],
+}

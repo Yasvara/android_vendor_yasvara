@@ -1,0 +1,24 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "yasvara_df_dsp"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Open-source #![no_std] ARM64 NEON DSPP & Kelir 17^3 3D LUT Baker for SM8735"
+
+[lib]
+name = "yasvara_df_dsp"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+# Enable for AOSP no_stdlibs builds where no std panic handler is linked.
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -28,6 +28,18 @@ fn panic_handler(_info: &core::panic::PanicInfo) -> ! {
 #[inline]
 fn has_nul(bytes: &[u8]) -> bool {
     let mut i = 0;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vld1q_u8, vminvq_u8};
+        while i + 16 <= bytes.len() {
+            // SAFETY: `i + 16 <= bytes.len()`, and NEON is mandatory on AArch64.
+            let chunk = unsafe { vld1q_u8(bytes.as_ptr().add(i)) };
+            if unsafe { vminvq_u8(chunk) } == 0 {
+                return true;
+            }
+            i += 16;
+        }
+    }
     while i < bytes.len() {
         if bytes[i] == 0 {
             return true;

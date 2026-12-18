@@ -9,9 +9,10 @@ package {
 
 rust_defaults {
     name: "tempel_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "tempel",
     srcs: ["src/lib.rs"],
-    edition: "2021",
+    rustlibs: ["libyasvara_hw"],
 }
 
 rust_library {
@@ -36,9 +37,9 @@ rust_binary_host {
 // Loaded once by system_server for YasvaraTempelService.
 rust_ffi_shared {
     name: "libtempel_jni",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "tempel_jni",
     srcs: ["jni/src/lib.rs"],
-    edition: "2021",
     prefer_rlib: true,
     rustlibs: [
         "libtempel",

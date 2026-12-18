@@ -58,7 +58,8 @@ struct Profile {
     sky: Sky,
     has_place: bool,
     fixes: [Option<Fix>; 3],
-    sats: Option<Vec<SatView>>,
+    sats: Vec<SatView>,
+    sats_valid: bool,
 }
 
 impl Profile {
@@ -68,14 +69,15 @@ impl Profile {
             sky: Sky::new(seed),
             has_place: false,
             fixes: [None; 3],
-            sats: None,
+            sats: Vec::new(),
+            sats_valid: false,
         }
     }
 
     fn step(&mut self, now_ns: i64) {
         self.walker.step(now_ns);
         self.fixes = [None; 3];
-        self.sats = None;
+        self.sats_valid = false;
     }
 
     /// One fix per source per step, so every client sees the same point.
@@ -90,19 +92,99 @@ impl Profile {
     }
 
     fn sats(&mut self, now_ns: i64) -> &[SatView] {
-        if self.sats.is_none() {
-            self.sats = Some(self.sky.view(now_ns, MAX_USED_SATELLITES));
+        if !self.sats_valid {
+            self.sky.view_into(now_ns, MAX_USED_SATELLITES, &mut self.sats);
+            self.sats_valid = true;
         }
-        self.sats.as_deref().unwrap_or(&[])
+        &self.sats
     }
 }
 
 #[derive(Clone, Debug)]
 struct App {
+    pkg: String,
     mode: Mode,
     profile: Profile,
     layer_mask: u32,
     layer_value: u32,
+}
+
+/// Compact open-addressing `u32 -> u32` table hashed with ARMv8 hardware CRC32C.
+#[derive(Clone, Debug, Default)]
+struct U32Map {
+    /// `(key, val)` pairs; `val == u32::MAX` marks an empty slot.
+    slots: Vec<(u32, u32)>,
+    len: usize,
+}
+
+impl U32Map {
+    const EMPTY: u32 = u32::MAX;
+
+    fn clear(&mut self) {
+        self.slots.fill((0, Self::EMPTY));
+        self.len = 0;
+    }
+
+    #[inline]
+    fn get(&self, key: u32) -> Option<u32> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut i = (crc32c_u32(key) as usize) & mask;
+        loop {
+            // SAFETY: `i` is masked by `cap - 1` with power-of-two `cap > 0`.
+            let (k, v) = unsafe { *self.slots.get_unchecked(i) };
+            if v == Self::EMPTY {
+                return None;
+            }
+            if k == key {
+                return Some(v);
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn insert(&mut self, key: u32, val: u32) {
+        debug_assert_ne!(val, Self::EMPTY);
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+            let new_cap = (self.slots.len() * 2).max(16);
+            self.rehash(new_cap);
+        }
+        let mask = self.slots.len() - 1;
+        let mut i = (crc32c_u32(key) as usize) & mask;
+        loop {
+            let (k, v) = self.slots[i];
+            if v == Self::EMPTY {
+                self.slots[i] = (key, val);
+                self.len += 1;
+                return;
+            }
+            if k == key {
+                self.slots[i].1 = val;
+                return;
+            }
+            i = (i + 1) & mask;
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        debug_assert!(new_cap.is_power_of_two());
+        let old = std::mem::replace(&mut self.slots, vec![(0, Self::EMPTY); new_cap]);
+        self.len = 0;
+        let mask = new_cap - 1;
+        for (k, v) in old {
+            if v != Self::EMPTY {
+                let mut i = (crc32c_u32(k) as usize) & mask;
+                while self.slots[i].1 != Self::EMPTY {
+                    i = (i + 1) & mask;
+                }
+                self.slots[i] = (k, v);
+                self.len += 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -129,7 +211,9 @@ pub struct Policy {
     global_on: bool,
     global: Profile,
     global_layers: u32,
-    apps: BTreeMap<String, App>,
+    apps: Vec<App>,
+    pkg_index: BTreeMap<String, u32>,
+    app_id_index: U32Map,
     bound: HashMap<u32, String>,
     exempt: HashSet<u32>,
     places: Vec<Place>,
@@ -142,11 +226,22 @@ impl Policy {
             global_on: false,
             global: Profile::new(0.0, 0.0, 0.0, seed),
             global_layers: 0,
-            apps: BTreeMap::new(),
+            apps: Vec::new(),
+            pkg_index: BTreeMap::new(),
+            app_id_index: U32Map::default(),
             bound: HashMap::new(),
             exempt: HashSet::new(),
             places: Vec::new(),
             seed,
+        }
+    }
+
+    fn rebuild_app_id_index(&mut self) {
+        self.app_id_index.clear();
+        for (&app_id, pkg) in &self.bound {
+            if let Some(&idx) = self.pkg_index.get(pkg) {
+                self.app_id_index.insert(app_id, idx);
+            }
         }
     }
 
@@ -159,14 +254,13 @@ impl Policy {
         if emergency || self.is_exempt(app_id) {
             return Target::Real;
         }
-        if let Some(pkg) = self.bound.get(&app_id) {
-            if let Some(app) = self.apps.get(pkg) {
-                match app.mode {
-                    Mode::Real => return Target::Real,
-                    Mode::Own if app.profile.has_place => return Target::App(pkg.as_str()),
-                    Mode::Own => return Target::Real,
-                    Mode::Follow => {}
-                }
+        if let Some(idx) = self.app_id_index.get(app_id) {
+            let app = &self.apps[idx as usize];
+            match app.mode {
+                Mode::Real => return Target::Real,
+                Mode::Own if app.profile.has_place => return Target::App(app.pkg.as_str()),
+                Mode::Own => return Target::Real,
+                Mode::Follow => {}
             }
         }
         if self.global_on && self.global.has_place {
@@ -181,14 +275,22 @@ impl Policy {
     }
 
     fn profile_for(&mut self, app_id: u32, emergency: bool) -> Option<&mut Profile> {
-        let pkg = match self.resolve(app_id, emergency) {
-            Target::Real => return None,
-            Target::Global => None,
-            Target::App(pkg) => Some(pkg.to_owned()),
-        };
-        match pkg {
-            None => Some(&mut self.global),
-            Some(pkg) => self.apps.get_mut(&pkg).map(|a| &mut a.profile),
+        if emergency || self.is_exempt(app_id) {
+            return None;
+        }
+        if let Some(idx) = self.app_id_index.get(app_id) {
+            let app = &self.apps[idx as usize];
+            match app.mode {
+                Mode::Real => return None,
+                Mode::Own if app.profile.has_place => return Some(&mut self.apps[idx as usize].profile),
+                Mode::Own => return None,
+                Mode::Follow => {}
+            }
+        }
+        if self.global_on && self.global.has_place {
+            Some(&mut self.global)
+        } else {
+            None
         }
     }
 
@@ -196,8 +298,8 @@ impl Policy {
         self.profile_for(app_id, emergency).map(|p| p.fix(source))
     }
 
-    pub fn sky(&mut self, app_id: u32, emergency: bool, now_ns: i64) -> Option<Vec<SatView>> {
-        self.profile_for(app_id, emergency).map(|p| p.sats(now_ns).to_vec())
+    pub fn sky(&mut self, app_id: u32, emergency: bool, now_ns: i64) -> Option<&[SatView]> {
+        self.profile_for(app_id, emergency).map(|p| p.sats(now_ns))
     }
 
     /// Privacy layers in force for an app; independent of the location override.
@@ -206,15 +308,18 @@ impl Policy {
             return 0;
         }
         let base = self.global_layers;
-        match self.bound.get(&app_id).and_then(|p| self.apps.get(p)) {
-            Some(app) => (base & !app.layer_mask) | (app.layer_value & app.layer_mask),
+        match self.app_id_index.get(app_id) {
+            Some(idx) => {
+                let app = &self.apps[idx as usize];
+                (base & !app.layer_mask) | (app.layer_value & app.layer_mask)
+            }
             None => base,
         }
     }
 
     pub fn step(&mut self, now_ns: i64) {
         self.global.step(now_ns);
-        for app in self.apps.values_mut() {
+        for app in &mut self.apps {
             if app.mode == Mode::Own {
                 app.profile.step(now_ns);
             }
@@ -224,11 +329,11 @@ impl Policy {
     /// Whether any client can currently receive a simulated location.
     pub fn active(&self) -> bool {
         (self.global_on && self.global.has_place)
-            || self.apps.values().any(|a| a.mode == Mode::Own && a.profile.has_place)
+            || self.apps.iter().any(|a| a.mode == Mode::Own && a.profile.has_place)
     }
 
     pub fn layers_active(&self) -> bool {
-        self.global_layers != 0 || self.apps.values().any(|a| a.layer_value & a.layer_mask != 0)
+        self.global_layers != 0 || self.apps.iter().any(|a| a.layer_value & a.layer_mask != 0)
     }
 
     pub fn global_on(&self) -> bool {
@@ -239,21 +344,37 @@ impl Policy {
         self.global_on = on;
     }
 
+    fn ensure_app(&mut self, target: &str) -> usize {
+        if let Some(&idx) = self.pkg_index.get(target) {
+            return idx as usize;
+        }
+        let seed = self.seed ^ hash(target);
+        let g = &self.global.walker;
+        let mut profile = Profile::new(g.lat, g.lng, g.altitude, seed);
+        profile.has_place = self.global.has_place;
+        let idx = self.apps.len() as u32;
+        self.apps.push(App {
+            pkg: target.to_owned(),
+            mode: Mode::Follow,
+            profile,
+            layer_mask: 0,
+            layer_value: 0,
+        });
+        self.pkg_index.insert(target.to_owned(), idx);
+        for (&app_id, pkg) in &self.bound {
+            if pkg == target {
+                self.app_id_index.insert(app_id, idx);
+            }
+        }
+        idx as usize
+    }
+
     fn target_profile(&mut self, target: &str) -> &mut Profile {
         if target.is_empty() {
             return &mut self.global;
         }
-        if !self.apps.contains_key(target) {
-            let seed = self.seed ^ hash(target);
-            let g = &self.global.walker;
-            let mut profile = Profile::new(g.lat, g.lng, g.altitude, seed);
-            profile.has_place = self.global.has_place;
-            self.apps.insert(
-                target.to_owned(),
-                App { mode: Mode::Follow, profile, layer_mask: 0, layer_value: 0 },
-            );
-        }
-        &mut self.apps.get_mut(target).expect("inserted").profile
+        let idx = self.ensure_app(target);
+        &mut self.apps[idx].profile
     }
 
     /// Pins a target ("" is global) to a point. Returns the implied jump speed in m/s.
@@ -282,7 +403,12 @@ impl Policy {
     }
 
     pub fn position(&self, target: &str) -> Option<Position> {
-        let p = if target.is_empty() { &self.global } else { &self.apps.get(target)?.profile };
+        let p = if target.is_empty() {
+            &self.global
+        } else {
+            let &idx = self.pkg_index.get(target)?;
+            &self.apps[idx as usize].profile
+        };
         let w = &p.walker;
         Some(Position {
             lat: w.lat,
@@ -297,21 +423,19 @@ impl Policy {
 
     pub fn moving(&self) -> bool {
         (self.global_on && self.global.walker.is_moving())
-            || self.apps.values().any(|a| a.mode == Mode::Own && a.profile.walker.is_moving())
+            || self.apps.iter().any(|a| a.mode == Mode::Own && a.profile.walker.is_moving())
     }
 
     pub fn mode(&self, pkg: &str) -> Mode {
-        self.apps.get(pkg).map(|a| a.mode).unwrap_or(Mode::Follow)
+        self.pkg_index.get(pkg).map(|&idx| self.apps[idx as usize].mode).unwrap_or(Mode::Follow)
     }
 
     pub fn set_mode(&mut self, pkg: &str, mode: Mode) {
         if pkg.is_empty() {
             return;
         }
-        self.target_profile(pkg);
-        if let Some(app) = self.apps.get_mut(pkg) {
-            app.mode = mode;
-        }
+        let idx = self.ensure_app(pkg);
+        self.apps[idx].mode = mode;
         self.prune(pkg);
     }
 
@@ -321,11 +445,9 @@ impl Policy {
             self.global_layers = value & LAYER_ALL;
             return;
         }
-        self.target_profile(target);
-        if let Some(app) = self.apps.get_mut(target) {
-            app.layer_mask = mask & LAYER_ALL;
-            app.layer_value = value & mask & LAYER_ALL;
-        }
+        let idx = self.ensure_app(target);
+        self.apps[idx].layer_mask = mask & LAYER_ALL;
+        self.apps[idx].layer_value = value & mask & LAYER_ALL;
         self.prune(target);
     }
 
@@ -333,30 +455,51 @@ impl Policy {
         if target.is_empty() {
             return (LAYER_ALL, self.global_layers);
         }
-        self.apps.get(target).map(|a| (a.layer_mask, a.layer_value)).unwrap_or((0, 0))
+        self.pkg_index
+            .get(target)
+            .map(|&idx| {
+                let a = &self.apps[idx as usize];
+                (a.layer_mask, a.layer_value)
+            })
+            .unwrap_or((0, 0))
     }
 
     /// Drops an app entry that no longer differs from the defaults.
     fn prune(&mut self, pkg: &str) {
-        if let Some(app) = self.apps.get(pkg) {
+        if let Some(&idx) = self.pkg_index.get(pkg) {
+            let app = &self.apps[idx as usize];
             if app.mode == Mode::Follow && app.layer_mask == 0 {
-                self.apps.remove(pkg);
+                self.pkg_index.remove(pkg);
+                self.apps.swap_remove(idx as usize);
+                if (idx as usize) < self.apps.len() {
+                    let moved_pkg = self.apps[idx as usize].pkg.clone();
+                    self.pkg_index.insert(moved_pkg, idx);
+                }
+                self.rebuild_app_id_index();
             }
         }
     }
 
     /// Packages that carry their own mode or layer settings.
     pub fn configured_apps(&self) -> Vec<(String, Mode, u32, u32)> {
-        self.apps.iter().map(|(k, a)| (k.clone(), a.mode, a.layer_mask, a.layer_value)).collect()
+        self.pkg_index
+            .iter()
+            .map(|(k, &idx)| {
+                let a = &self.apps[idx as usize];
+                (k.clone(), a.mode, a.layer_mask, a.layer_value)
+            })
+            .collect()
     }
 
     pub fn bind(&mut self, pkg: &str, app_id: u32) {
         self.bound.retain(|_, p| p != pkg);
         self.bound.insert(app_id, pkg.to_owned());
+        self.rebuild_app_id_index();
     }
 
     pub fn unbind(&mut self, pkg: &str) {
         self.bound.retain(|_, p| p != pkg);
+        self.rebuild_app_id_index();
     }
 
     pub fn set_exempt(&mut self, app_id: u32, exempt: bool) {
@@ -405,7 +548,8 @@ impl Policy {
             g.speed_preset as u8,
             self.global_layers
         );
-        for (pkg, a) in &self.apps {
+        for (pkg, &idx) in &self.pkg_index {
+            let a = &self.apps[idx as usize];
             let w = &a.profile.walker;
             let _ = writeln!(
                 s,
@@ -458,10 +602,20 @@ impl Policy {
                     profile.walker.speed_preset = Speed::from_u8(f[7].parse().unwrap_or(0));
                     let mask = f[8].parse::<u32>().unwrap_or(0) & LAYER_ALL;
                     let value = f[9].parse::<u32>().unwrap_or(0) & mask;
-                    fresh.apps.insert(
-                        f[1].to_owned(),
-                        App { mode: Mode::from_u8(f[2].parse().unwrap_or(0)), profile, layer_mask: mask, layer_value: value },
-                    );
+                    let app = App {
+                        pkg: f[1].to_owned(),
+                        mode: Mode::from_u8(f[2].parse().unwrap_or(0)),
+                        profile,
+                        layer_mask: mask,
+                        layer_value: value,
+                    };
+                    if let Some(&idx) = fresh.pkg_index.get(f[1]) {
+                        fresh.apps[idx as usize] = app;
+                    } else {
+                        let idx = fresh.apps.len() as u32;
+                        fresh.apps.push(app);
+                        fresh.pkg_index.insert(f[1].to_owned(), idx);
+                    }
                 }
                 Some("place") if f.len() >= 4 => {
                     if let (Some(lat), Some(lng)) = (num(f[1]), num(f[2])) {
@@ -471,6 +625,7 @@ impl Policy {
                 _ => {}
             }
         }
+        fresh.rebuild_app_id_index();
         *self = fresh;
         true
     }
@@ -490,7 +645,8 @@ impl Policy {
             g.is_moving(),
             self.global_layers
         );
-        for (pkg, a) in &self.apps {
+        for (pkg, &idx) in &self.pkg_index {
+            let a = &self.apps[idx as usize];
             let w = &a.profile.walker;
             let _ = writeln!(
                 s,
@@ -505,6 +661,25 @@ impl Policy {
 
 fn num(s: &str) -> Option<f64> {
     s.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// Hardware CRC32C on ARM64 (`+crc`), fast fmix32 fallback on host.
+#[inline]
+fn crc32c_u32(v: u32) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: guarded by `target_arch = "aarch64"` and `target_feature = "crc"`.
+        unsafe { core::arch::aarch64::__crc32cw(0x9E37_79B9, v) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        let mut x = v ^ 0x9E37_79B9;
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x85EB_CA6B);
+        x ^= x >> 13;
+        x = x.wrapping_mul(0xC2B2_AE35);
+        x ^ (x >> 16)
+    }
 }
 
 /// FNV-1a, for per-app seeds.

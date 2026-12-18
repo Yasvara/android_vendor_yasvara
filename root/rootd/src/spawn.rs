@@ -69,6 +69,13 @@ struct Child<'a> {
     err_w: RawFd,
 }
 
+thread_local! {
+    /// Reusable 16-byte-aligned 64 KiB stack for `clone(CLONE_VM | CLONE_VFORK)`.
+    /// Allocated once per thread instead of allocating/zeroing 64 KiB on every `su` call.
+    static VFORK_STACK: std::cell::RefCell<Vec<u128>> =
+        std::cell::RefCell::new(vec![0u128; STACK / std::mem::size_of::<u128>()]);
+}
+
 /// Returns once the shell has exec'd (or failed to); the daemon is suspended until then.
 pub fn spawn(plan: &Plan) -> Result<libc::pid_t, Failure> {
     let argv: Vec<*const c_char> = plan.argv.iter().map(|a| a.as_ptr()).chain(Some(std::ptr::null())).collect();
@@ -77,17 +84,22 @@ pub fn spawn(plan: &Plan) -> Result<libc::pid_t, Failure> {
     if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
         return Err(Failure { stage: "pipe", errno: errno() });
     }
-    let mut stack = vec![0u8; STACK];
     let child = Child { plan, argv: &argv, envp: &envp, err_w: pipe[1] };
-    let pid = unsafe {
-        libc::clone(
-            run,
-            stack.as_mut_ptr().add(STACK) as *mut c_void,
-            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
-            &child as *const Child as *mut c_void,
-        )
-    };
-    let clone_errno = errno();
+    let (pid, clone_errno) = VFORK_STACK.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        // SAFETY: `CLONE_VFORK` suspends the calling thread until the child execs or `_exit`s,
+        // so the borrowed 16-byte-aligned 64 KiB stack is exclusively used by the child during `clone`.
+        let pid = unsafe {
+            let top = (stack.as_mut_ptr() as *mut u8).add(STACK) as *mut c_void;
+            libc::clone(
+                run,
+                top,
+                libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+                &child as *const Child as *mut c_void,
+            )
+        };
+        (pid, errno())
+    });
     sys::close(pipe[1]);
     if pid < 0 {
         sys::close(pipe[0]);

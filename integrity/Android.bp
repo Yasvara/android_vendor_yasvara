@@ -46,9 +46,9 @@ rust_library_rlib {
 // Full-featured core crate (`alloc` enabled) for keystore2, JNI, codegen, and host tests.
 rust_library {
     name: "libyasvara_integrity_core",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_integrity_core",
     srcs: ["crates/integrity-core/src/lib.rs"],
-    edition: "2021",
     features: ["alloc"],
     host_supported: true,
 }
@@ -106,9 +106,9 @@ cc_library_static {
 
 rust_library {
     name: "libyasvara_integrity_attest",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_integrity_attest",
     srcs: ["crates/integrity-attest/src/lib.rs"],
-    edition: "2021",
     rustlibs: [
         "libbssl_crypto",
         "liblog_rust",
@@ -148,9 +148,9 @@ rust_test_host {
 
 rust_ffi_shared {
     name: "libyasvara_integrity_jni",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_integrity_jni",
     srcs: ["crates/integrity-jni/src/lib.rs"],
-    edition: "2021",
     prefer_rlib: true,
     rustlibs: [
         "libjni",

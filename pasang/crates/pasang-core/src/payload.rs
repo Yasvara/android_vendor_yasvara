@@ -49,6 +49,51 @@ pub fn find_zip_entry<R: Read + Seek>(r: &mut R, target_name: &str) -> Result<Zi
         .ok_or_else(|| format!("ZIP entry `{target_name}` not found"))
 }
 
+/// Reverse-scans a ZIP tail buffer for the End-of-Central-Directory record (`0x0605_4b50`).
+/// Uses an ARM64 NEON 16-byte `b'P'` pre-filter to skip non-matching windows in 3 instructions.
+fn find_zip_eocd(tail: &[u8]) -> Option<usize> {
+    if tail.len() < 22 {
+        return None;
+    }
+    #[allow(unused_mut)]
+    let mut end = tail.len() - 21; // exclusive upper bound for candidate start index (`<= tail.len() - 22`)
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+        // SAFETY: `base + 16 == end <= tail.len() - 21 < tail.len()`, so the 16-byte load is
+        // strictly in-bounds; NEON (ASIMD) is mandatory on AArch64.
+        unsafe {
+            let v_p = vdupq_n_u8(b'P');
+            while end >= 16 {
+                let base = end - 16;
+                let v = vld1q_u8(tail.as_ptr().add(base));
+                if vmaxvq_u8(vceqq_u8(v, v_p)) != 0 {
+                    for i in (base..end).rev() {
+                        if u32le(tail, i) == ZIP_EOCD_SIG {
+                            let comment_len = u16le(tail, i + 20) as usize;
+                            if i + 22 + comment_len == tail.len() {
+                                return Some(i);
+                            }
+                        }
+                    }
+                }
+                end = base;
+            }
+        }
+    }
+
+    for i in (0..end).rev() {
+        if u32le(tail, i) == ZIP_EOCD_SIG {
+            let comment_len = u16le(tail, i + 20) as usize;
+            if i + 22 + comment_len == tail.len() {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
 /// List Central Directory entries of a `.zip` or ZIP64 archive.
 pub fn list_zip_entries<R: Read + Seek>(r: &mut R) -> Result<Vec<ZipEntry>, String> {
     let file_len = r
@@ -65,17 +110,8 @@ pub fn list_zip_entries<R: Read + Seek>(r: &mut R) -> Result<Vec<ZipEntry>, Stri
     r.read_exact(&mut tail)
         .map_err(|e| format!("read tail: {e}"))?;
 
-    let mut eocd_rel = None;
-    for i in (0..=tail.len() - 22).rev() {
-        if u32le(&tail, i) == ZIP_EOCD_SIG {
-            let comment_len = u16le(&tail, i + 20) as usize;
-            if i + 22 + comment_len == tail.len() {
-                eocd_rel = Some(i);
-                break;
-            }
-        }
-    }
-    let eocd_rel = eocd_rel.ok_or_else(|| "ZIP End-of-Central-Directory not found".to_string())?;
+    let eocd_rel =
+        find_zip_eocd(&tail).ok_or_else(|| "ZIP End-of-Central-Directory not found".to_string())?;
     let eocd = &tail[eocd_rel..];
 
     let mut cd_entries = u16le(eocd, 10) as u64;

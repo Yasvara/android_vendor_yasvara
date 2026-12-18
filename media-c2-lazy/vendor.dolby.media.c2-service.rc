@@ -1,0 +1,9 @@
+service vendor-dolby-media-c2-hal /vendor/bin/hw/vendor.dolby.media.c2-default-service-dax
+    interface aidl android.hardware.media.c2.IComponentStore/default9
+    class hal
+    user mediacodec
+    group camera mediadrm drmrpc
+    ioprio rt 4
+    oneshot
+    disabled
+    task_profiles ProcessCapacityHigh

@@ -148,6 +148,59 @@ impl Sha256 {
         }
     }
 
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        use std::arch::aarch64::{
+            vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+            vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+        // SAFETY: Compiled only when aarch64 +sha2 (ARMv8 Crypto Extensions) is enabled.
+        // `state` has 8 u32s (32B), `block` has 64 u8s, and `SHA256_K` has 64 u32s.
+        unsafe {
+            let abcd_save = vld1q_u32(state.as_ptr());
+            let efgh_save = vld1q_u32(state.as_ptr().add(4));
+            let mut abcd = abcd_save;
+            let mut efgh = efgh_save;
+
+            let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+            let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+            let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+            let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+            macro_rules! sha256_round4 {
+                ($k_idx:expr, $msg:expr) => {{
+                    let k = vld1q_u32(SHA256_K.as_ptr().add($k_idx));
+                    let t = vaddq_u32($msg, k);
+                    let prev_abcd = abcd;
+                    abcd = vsha256hq_u32(abcd, efgh, t);
+                    efgh = vsha256h2q_u32(efgh, prev_abcd, t);
+                }};
+            }
+
+            sha256_round4!(0, m0);
+            sha256_round4!(4, m1);
+            sha256_round4!(8, m2);
+            sha256_round4!(12, m3);
+
+            for base in [16usize, 32, 48] {
+                m0 = vsha256su1q_u32(vsha256su0q_u32(m0, m1), m2, m3);
+                sha256_round4!(base, m0);
+                m1 = vsha256su1q_u32(vsha256su0q_u32(m1, m2), m3, m0);
+                sha256_round4!(base + 4, m1);
+                m2 = vsha256su1q_u32(vsha256su0q_u32(m2, m3), m0, m1);
+                sha256_round4!(base + 8, m2);
+                m3 = vsha256su1q_u32(vsha256su0q_u32(m3, m0), m1, m2);
+                sha256_round4!(base + 12, m3);
+            }
+
+            abcd = vaddq_u32(abcd, abcd_save);
+            efgh = vaddq_u32(efgh, efgh_save);
+            vst1q_u32(state.as_mut_ptr(), abcd);
+            vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        }
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
     fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (i, chunk) in block.chunks_exact(4).enumerate() {
@@ -250,6 +303,173 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         out.push(LUT[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+// ============================================================================
+// 1b. ARM64 NEON 16B Byte-Scanning Primitives (with scalar fallback)
+// ============================================================================
+
+#[inline]
+fn simd_find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = haystack.len();
+        let mut offset = 0usize;
+        // SAFETY: Compiled only when aarch64 +neon is enabled; loop bounds guarantee 16B reads.
+        unsafe {
+            let vneedle = vdupq_n_u8(needle);
+            while offset + 16 <= len {
+                let chunk = vld1q_u8(haystack.as_ptr().add(offset));
+                let cmp = vceqq_u8(chunk, vneedle);
+                let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                if mask != 0 {
+                    return Some(offset + (mask.trailing_zeros() as usize >> 2));
+                }
+                offset += 16;
+            }
+        }
+        for (i, &b) in haystack[offset..].iter().enumerate() {
+            if b == needle {
+                return Some(offset + i);
+            }
+        }
+        return None;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        haystack.iter().position(|&b| b == needle)
+    }
+}
+
+#[inline]
+fn simd_find_packages_list_delim(haystack: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = haystack.len();
+        let mut offset = 0usize;
+        // SAFETY: Compiled only when aarch64 +neon is enabled; loop bounds guarantee 16B reads.
+        unsafe {
+            let vspace = vdupq_n_u8(b' ');
+            let vtab = vdupq_n_u8(b'\t');
+            let vcr = vdupq_n_u8(b'\r');
+            let vlf = vdupq_n_u8(b'\n');
+            while offset + 16 <= len {
+                let chunk = vld1q_u8(haystack.as_ptr().add(offset));
+                let m1 = vorrq_u8(vceqq_u8(chunk, vspace), vceqq_u8(chunk, vtab));
+                let m2 = vorrq_u8(vceqq_u8(chunk, vcr), vceqq_u8(chunk, vlf));
+                let cmp = vorrq_u8(m1, m2);
+                let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                if mask != 0 {
+                    return Some(offset + (mask.trailing_zeros() as usize >> 2));
+                }
+                offset += 16;
+            }
+        }
+        for (i, &b) in haystack[offset..].iter().enumerate() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                return Some(offset + i);
+            }
+        }
+        return None;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        haystack
+            .iter()
+            .position(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    }
+}
+
+#[inline]
+fn simd_find_json_escape_needed(haystack: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8,
+            vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = haystack.len();
+        let mut offset = 0usize;
+        // SAFETY: Compiled only when aarch64 +neon is enabled; loop bounds guarantee 16B reads.
+        unsafe {
+            let vquote = vdupq_n_u8(b'"');
+            let vslash = vdupq_n_u8(b'\\');
+            let vctrl = vdupq_n_u8(0x20);
+            while offset + 16 <= len {
+                let chunk = vld1q_u8(haystack.as_ptr().add(offset));
+                let cmp = vorrq_u8(
+                    vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vslash)),
+                    vcltq_u8(chunk, vctrl),
+                );
+                let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                if mask != 0 {
+                    return Some(offset + (mask.trailing_zeros() as usize >> 2));
+                }
+                offset += 16;
+            }
+        }
+        for (i, &b) in haystack[offset..].iter().enumerate() {
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                return Some(offset + i);
+            }
+        }
+        return None;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        haystack
+            .iter()
+            .position(|&b| b == b'"' || b == b'\\' || b < 0x20)
+    }
+}
+
+#[inline]
+fn simd_find_json_quote_or_backslash(haystack: &[u8]) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vorrq_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = haystack.len();
+        let mut offset = 0usize;
+        // SAFETY: Compiled only when aarch64 +neon is enabled; loop bounds guarantee 16B reads.
+        unsafe {
+            let vquote = vdupq_n_u8(b'"');
+            let vslash = vdupq_n_u8(b'\\');
+            while offset + 16 <= len {
+                let chunk = vld1q_u8(haystack.as_ptr().add(offset));
+                let cmp = vorrq_u8(vceqq_u8(chunk, vquote), vceqq_u8(chunk, vslash));
+                let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                if mask != 0 {
+                    return Some(offset + (mask.trailing_zeros() as usize >> 2));
+                }
+                offset += 16;
+            }
+        }
+        for (i, &b) in haystack[offset..].iter().enumerate() {
+            if b == b'"' || b == b'\\' {
+                return Some(offset + i);
+            }
+        }
+        return None;
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        haystack.iter().position(|&b| b == b'"' || b == b'\\')
+    }
 }
 
 // ============================================================================
@@ -753,11 +973,31 @@ impl CleanupPlan {
 /// `packages.list` is guaranteed UTF-8 plain text and accessible via `packages_list_file`.
 pub fn load_system_packages_list_set(packages_list_path: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Ok(content) = fs::read_to_string(packages_list_path) else {
+    let Ok(bytes) = fs::read(packages_list_path) else {
         return out;
     };
-    for line in content.lines() {
-        if let Some(pkg) = line.split_whitespace().next() {
+    let mut pos = 0usize;
+    let len = bytes.len();
+    while pos < len {
+        let line_end = match simd_find_byte(&bytes[pos..], b'\n') {
+            Some(rel) => pos + rel,
+            None => len,
+        };
+        let mut line = &bytes[pos..line_end];
+        pos = if line_end < len { line_end + 1 } else { len };
+
+        while let Some(&b) = line.first() {
+            if b.is_ascii_whitespace() {
+                line = &line[1..];
+            } else {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let col_end = simd_find_packages_list_delim(line).unwrap_or(line.len());
+        if let Ok(pkg) = std::str::from_utf8(&line[..col_end]) {
             if is_valid_android_package_name(pkg) {
                 out.insert(pkg.to_string());
             }
@@ -795,19 +1035,14 @@ pub fn is_valid_android_package_name(candidate: &str) -> bool {
     if candidate.len() < 5 || candidate.len() > 180 {
         return false;
     }
-    let segments: Vec<&str> = candidate.split('.').collect();
-    if segments.len() < 2 {
-        return false;
-    }
     const VALID_TLDS: &[&str] = &[
         "com", "org", "net", "io", "in", "id", "eu", "de", "jp", "kr", "cn", "ru", "uk", "edu",
         "gov", "mil", "int", "app", "dev", "me", "co", "tv", "fm", "ai", "xyz", "tech", "info",
         "biz", "name", "pro", "mobi", "asia", "tel", "aero", "coop", "museum", "yasvara", "android",
     ];
-    if !VALID_TLDS.contains(&segments[0]) && segments.len() < 3 {
-        return false;
-    }
-    for seg in segments {
+    let mut seg_count = 0usize;
+    let mut first_is_valid_tld = false;
+    for seg in candidate.split('.') {
         if seg.is_empty() {
             return false;
         }
@@ -821,6 +1056,16 @@ pub fn is_valid_android_package_name(candidate: &str) -> bool {
         {
             return false;
         }
+        if seg_count == 0 {
+            first_is_valid_tld = VALID_TLDS.contains(&seg);
+        }
+        seg_count += 1;
+    }
+    if seg_count < 2 {
+        return false;
+    }
+    if !first_is_valid_tld && seg_count < 3 {
+        return false;
     }
     true
 }
@@ -2200,17 +2445,32 @@ fn remove_dir_tree_descriptor_safe(root: &Path, root_dev: u64) -> Result<(), Str
 // ============================================================================
 
 fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 4);
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
+    let bytes = s.as_bytes();
+    let Some(first) = simd_find_json_escape_needed(bytes) else {
+        return s.to_string();
+    };
+    let mut out = String::with_capacity(s.len() + 8);
+    out.push_str(&s[..first]);
+    let mut i = first;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let Some(rel) = simd_find_json_escape_needed(rest) else {
+            out.push_str(&s[i..]);
+            break;
+        };
+        if rel > 0 {
+            out.push_str(&s[i..i + rel]);
+            i += rel;
         }
+        match bytes[i] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => out.push_str(&format!("\\u{:04x}", b as u32)),
+        }
+        i += 1;
     }
     out
 }
@@ -2331,6 +2591,12 @@ fn parse_json_string_at(bytes: &[u8], start_quote: usize) -> Option<(String, usi
     let mut i = start_quote + 1;
     let mut out = String::new();
     while i < bytes.len() {
+        let rel = simd_find_json_quote_or_backslash(&bytes[i..])?;
+        if rel > 0 {
+            let chunk = std::str::from_utf8(&bytes[i..i + rel]).ok()?;
+            out.push_str(chunk);
+            i += rel;
+        }
         match bytes[i] {
             b'"' => return Some((out, i + 1)),
             b'\\' => {
@@ -2361,12 +2627,7 @@ fn parse_json_string_at(bytes: &[u8], start_quote: usize) -> Option<(String, usi
                 }
                 i += 1;
             }
-            _ => {
-                let s = std::str::from_utf8(&bytes[i..]).ok()?;
-                let ch = s.chars().next()?;
-                out.push(ch);
-                i += ch.len_utf8();
-            }
+            _ => unreachable!(),
         }
     }
     None

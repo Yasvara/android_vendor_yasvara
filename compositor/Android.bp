@@ -14,7 +14,11 @@ package {
 
 rust_defaults {
     name: "yasvara_compositor_opt_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
     edition: "2021",
+    lto: {
+        thin: true,
+    },
     flags: [
         "-C", "opt-level=3",
         "-C", "codegen-units=1",
@@ -65,6 +69,7 @@ rust_ffi_static {
 
 cc_binary {
     name: "yasvara_compositor_abi_check",
+    defaults: ["yasvara_hw_cc_defaults"],
     srcs: ["tests/abi_check.cpp"],
     static_libs: ["libyasvara_compositor_standalone_rs"],
     cflags: [

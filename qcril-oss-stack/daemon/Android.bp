@@ -1,0 +1,33 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "qcrilNrd_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "qcrilNrd",
+    relative_install_path: "hw",
+    overrides: ["qcrilNrd"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "qcrilNrd.cpp",
+    ],
+    shared_libs: [
+        "libqcrilNr",
+        "qcrild_libqcrilnr",
+        "qtiwakelock",
+        "libavservices_minijail",
+        "libbinder_ndk",
+        "libATFWD",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-std=c++20",
+    ],
+}

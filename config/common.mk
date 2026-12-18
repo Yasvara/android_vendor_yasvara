@@ -56,6 +56,9 @@ ifdef WITH_ADB_INSECURE
 PRODUCT_SYSTEM_EXT_PROPERTIES += ro.adb.secure=0
 else
 PRODUCT_SYSTEM_EXT_PROPERTIES += ro.adb.secure=1
+# Allow authorized-free ADB in recovery when bootloader is unlocked (orange) or debuggable.
+# Normal Android OS adbd ignores this property and strictly enforces ro.adb.secure=1.
+PRODUCT_SYSTEM_EXT_PROPERTIES += ro.adb.secure.recovery=0
 PRODUCT_NOT_DEBUGGABLE_IN_USERDEBUG := true
 endif
 PRODUCT_PRODUCT_PROPERTIES += persist.sys.strictmode.disable=true

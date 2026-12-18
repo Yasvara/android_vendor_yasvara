@@ -8,23 +8,12 @@ package {
     default_applicable_licenses: ["Android-Apache-2.0"],
 }
 
-rust_defaults {
-    name: "pantau_opt_defaults",
-    edition: "2021",
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
-}
-
 // ── Crate 1: pantau_tap (#![no_std], < 4 KB) ────────────────────────────────
 
 // Linked directly into standalone C++ binaries without pulling in Rust's `libstd`.
 rust_ffi_static {
     name: "libpantau_tap",
-    defaults: ["pantau_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pantau_tap",
     srcs: ["tap/src/lib.rs"],
     features: ["standalone"],
@@ -48,7 +37,7 @@ cc_library_headers {
 // `libskia_rust_ffi`, `libyasvara_kaca_rs`, and `libyasvara_compositor_rs`.
 rust_ffi_static {
     name: "libpantau_tap_sf",
-    defaults: ["pantau_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pantau_tap",
     srcs: ["tap/src/lib.rs"],
     export_include_dirs: ["tap/include"],
@@ -58,7 +47,7 @@ rust_ffi_static {
 // `rlib` form depended on by `libpantau` (no duplicate panic handler).
 rust_library {
     name: "libpantau_tap_rlib",
-    defaults: ["pantau_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pantau_tap",
     srcs: ["tap/src/lib.rs"],
     host_supported: true,
@@ -72,14 +61,17 @@ rust_test_host {
     test_suites: ["general-tests"],
 }
 
-// ── Crate 2: pantau (std-only, zero external crates) ────────────────────────
+// ── Crate 2: pantau (std-only + yasvara_hw) ─────────────────────────────────
 
 rust_defaults {
     name: "pantau_core_defaults",
-    defaults: ["pantau_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pantau",
     srcs: ["core/src/lib.rs"],
-    rustlibs: ["libpantau_tap_rlib"],
+    rustlibs: [
+        "libpantau_tap_rlib",
+        "libyasvara_hw",
+    ],
 }
 
 rust_library {
@@ -95,17 +87,14 @@ rust_ffi_static {
 
 rust_test_host {
     name: "pantau_test",
-    crate_name: "pantau",
-    srcs: ["core/src/lib.rs"],
-    edition: "2021",
-    rustlibs: ["libpantau_tap_rlib"],
+    defaults: ["pantau_core_defaults"],
     test_suites: ["general-tests"],
 }
 
 // Speed & 0-allocation verification gate; runs on host and on `onyx` (`--live`).
 rust_binary {
     name: "pantau_bench",
-    defaults: ["pantau_opt_defaults"],
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "pantau_bench",
     srcs: ["core/src/bin/bench.rs"],
     prefer_rlib: true,
@@ -172,6 +161,7 @@ prebuilt_etc {
 
 cc_binary {
     name: "pantaud",
+    defaults: ["yasvara_hw_cc_defaults"],
     system_ext_specific: true,
     srcs: [
         "daemon/main.cpp",
@@ -183,6 +173,9 @@ cc_binary {
     header_libs: ["libpantau_tap_headers"],
     init_rc: ["daemon/pantaud.rc"],
     required: ["pantau_atlas"],
+    lto: {
+        thin: true,
+    },
     static_libs: [
         "libpantau_ffi",
         "yasvara.pantau-cpp",

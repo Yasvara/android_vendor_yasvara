@@ -621,8 +621,15 @@ impl YasStrategyEngine {
         }
 
         // CompManager::PrepareStrategyConstraints forces `safe_mode = true` whenever
-        // `idle_fallback` is set; ignore idle-induced safe_mode when we suppress idle GPU fallback.
+        // `idle_fallback` is set or after a kernel Validate() failure; honor safe_mode
+        // immediately on retry instead of burning 2 extra mixed attempts.
         let effective_safe = frame.safe_mode != 0 && frame.idle_timeout == 0;
+        if effective_safe && can_gpu {
+            return match cur_attempt {
+                0 | 1 => self.build_safe_mode(frame, n, &visible, &rc_mask, max_hw),
+                _ => self.build_gpu_only(frame, n, &visible, &rc_mask, STRAT_GPU_ONLY),
+            };
+        }
 
         // Stage dispatch ladder based on attempt number and constraints
         match cur_attempt {
@@ -847,6 +854,17 @@ impl YasStrategyEngine {
                 continue;
             }
             if !l.dst_rect.is_valid() {
+                visible[i] = false;
+                self.stats.occluded_layers_culled += 1;
+                continue;
+            }
+            // Fully transparent layer (e.g. SurfaceFlinger Planner CachedSet-covered
+            // layers with alpha=0 and full-screen override displayFrame) contributes
+            // zero pixels — cull before pipe allocation so invisible 16x-upscaled
+            // overlays never exhaust VIG scaler pipes and force MIXED/GPU fallback.
+            if l.plane_alpha == 0
+                && (l.flags & (LFLAG_SECURE | LFLAG_FOD_PRESSED | LFLAG_SKIP | LFLAG_MASK_LAYER)) == 0
+            {
                 visible[i] = false;
                 self.stats.occluded_layers_culled += 1;
                 continue;

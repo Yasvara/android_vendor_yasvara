@@ -104,15 +104,67 @@ impl<T: Clone, B, H> MethodHookState<T, B, H> {
     }
 }
 
+/// Fast hardware CRC32C (`crc32cx`) hasher for `usize` pointer keys on AArch64+crc,
+/// with multiplicative avalanche fallback on host/non-CRC targets.
+#[derive(Clone, Default)]
+struct UsizeCrcBuildHasher;
+
+struct UsizeCrcHasher(u64);
+
+impl std::hash::BuildHasher for UsizeCrcBuildHasher {
+    type Hasher = UsizeCrcHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        UsizeCrcHasher(0)
+    }
+}
+
+impl std::hash::Hasher for UsizeCrcHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            let c = unsafe { core::arch::aarch64::__crc32cd(self.0 as u32, i) } as u64;
+            // Populate both low (H1 bucket) and high (H2 SwissTable tag) bits.
+            self.0 = c | (c.rotate_left(17) << 32);
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            let x = (i ^ self.0).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            self.0 = x ^ (x >> 32);
+        }
+    }
+}
+
 /// Central hook registry keyed by canonical `ArtMethod*` address (`usize`).
 pub struct HookRegistry<T, B, H> {
-    map: RwLock<HashMap<usize, Arc<Mutex<MethodHookState<T, B, H>>>>>,
+    map: RwLock<HashMap<usize, Arc<Mutex<MethodHookState<T, B, H>>>, UsizeCrcBuildHasher>>,
 }
 
 impl<T: Clone, B: Clone, H: Clone> HookRegistry<T, B, H> {
     pub fn new() -> Self {
         Self {
-            map: RwLock::new(HashMap::new()),
+            map: RwLock::new(HashMap::with_hasher(UsizeCrcBuildHasher)),
         }
     }
 

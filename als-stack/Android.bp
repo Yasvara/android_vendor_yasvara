@@ -11,8 +11,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_als_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_als",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -21,12 +21,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -40,12 +34,10 @@ rust_test_host {
 
 cc_binary {
     name: "yasvara-alsd",
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     init_rc: ["init/yasvara-alsd.rc"],
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/yasvara_alsd.cpp",
     ],
@@ -60,9 +52,6 @@ cc_binary {
         "liblog",
     ],
     cflags: [
-        "-O3",
-        "-Wall",
-        "-Wextra",
         "-Wno-unused-parameter",
     ],
 }

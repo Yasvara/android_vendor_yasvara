@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "yasvara-diagd",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_diagd",
+    vendor: true,
+    srcs: ["src/main.rs"],
+    rustlibs: ["liblibc"],
+    prefer_rlib: true,
+    init_rc: ["init/yasvara-diagd.rc"],
+    overrides: [
+        "diag-router",
+        "vendor.qti.diag",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_diagd_test",
+    crate_name: "yasvara_diagd_test",
+    srcs: ["src/proto.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

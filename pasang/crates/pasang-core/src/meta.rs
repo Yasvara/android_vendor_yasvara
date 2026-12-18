@@ -11,17 +11,10 @@
 
 use crate::crypto::sha256_bytes as sha256;
 
-/// Standard IEEE 802.3 CRC32 (pure Rust, zero external crates).
+/// Standard IEEE 802.3 CRC32 (delegates to hardware-accelerated `crypto::crc32`).
+#[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    crate::crypto::crc32(data)
 }
 
 /// 32-byte `/metadata/yasvara/recovery_theme.bin`.

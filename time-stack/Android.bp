@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Full-Rust `time_daemon` for Yasvara OS.
+// Shares `libyasvara_qrtr` for AF_QIPCRTR QMI TIME (0x18), abstract Unix socket
+// "\0time_genoff", /dev/rtc0 ioctl, atomic ats_<base> persistence, and HW CRC32C.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "time_daemon_yasvara",
+    stem: "time_daemon",
+    overrides: ["time_daemon"],
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    crate_name: "time_daemon",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+rust_test {
+    name: "time_daemon_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "time_daemon_rs_test",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    host_supported: true,
+    test_suites: ["general-tests"],
+}

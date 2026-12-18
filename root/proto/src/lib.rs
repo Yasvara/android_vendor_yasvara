@@ -22,7 +22,7 @@
 //! never carries a mount-namespace descriptor. `su -t PID` names the pid in this header, and a
 //! confined grant is joined by the daemon from the caller's pid (`SO_PEERCRED`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod bootguard;
 pub mod grants;

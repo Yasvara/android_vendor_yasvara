@@ -1,0 +1,15 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "m3e-preview"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Pure Rust No-Phone Dynamic UI Debugger & Visual Audit Suite for Pulih Recovery and Yasvara OS"
+
+[[bin]]
+name = "m3e-preview"
+path = "src/main.rs"
+
+[dependencies]
+yasvara-m3e-core = { path = "../yasvara-m3e-core" }

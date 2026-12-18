@@ -21,8 +21,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_sdm_stack_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_sdm_stack",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -31,12 +31,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -51,6 +45,7 @@ rust_test_host {
 // 1. libsdmdal.so — Rust YasFbIdCache + EMV packer + Xiaomi MiHwDeviceDrm/FP/WCM
 cc_library_shared {
     name: "libsdmdal_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libsdmdal",
     overrides: ["libsdmdal"],
     vendor: true,
@@ -60,9 +55,6 @@ cc_library_shared {
         integer_overflow: false,
         scs: false,
         memtag_heap: false,
-    },
-    lto: {
-        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -92,10 +84,7 @@ cc_library_shared {
         "libBlAlgointf",
     ],
     cflags: [
-        "-O3",
         "-fno-stack-protector",
-        "-Wall",
-        "-Werror",
         "-Wno-missing-field-initializers",
         "-Wno-unused-parameter",
         "-Wno-sign-compare",
@@ -123,6 +112,7 @@ cc_library_shared {
 // 2. libsdmcore.so — Rust layer scanner + CompDisplayTable + Xiaomi MiDisplayBase/TurboSched/PlugMgr
 cc_library_shared {
     name: "libsdmcore_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libsdmcore",
     overrides: ["libsdmcore"],
     vendor: true,
@@ -132,9 +122,6 @@ cc_library_shared {
         integer_overflow: false,
         scs: false,
         memtag_heap: false,
-    },
-    lto: {
-        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -163,14 +150,9 @@ cc_library_shared {
         "libsdedrm_yasvara",
         "libsdmdal_yasvara",
         "libdfintf",
-        "libframemasterintf",
-        "vendor.xiaomi.hardware.framemaster-V1-ndk",
     ],
     cflags: [
-        "-O3",
         "-fno-stack-protector",
-        "-Wall",
-        "-Werror",
         "-Wno-missing-field-initializers",
         "-Wno-unused-parameter",
         "-Wno-sign-compare",
@@ -205,6 +187,7 @@ cc_library_shared {
 // 3. libsdmclient.so — Rust YasLayerIndexTable + Xiaomi MiSDMDisplay/ConcurrencyMgr/SDMServices
 cc_library_shared {
     name: "libsdmclient_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libsdmclient",
     overrides: ["libsdmclient"],
     vendor: true,
@@ -214,9 +197,6 @@ cc_library_shared {
         integer_overflow: false,
         scs: false,
         memtag_heap: false,
-    },
-    lto: {
-        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -249,10 +229,7 @@ cc_library_shared {
         "libdfintf",
     ],
     cflags: [
-        "-O3",
         "-fno-stack-protector",
-        "-Wall",
-        "-Werror",
         "-Wno-missing-field-initializers",
         "-Wno-unused-parameter",
         "-Wno-sign-compare",
@@ -269,6 +246,7 @@ cc_library_shared {
 // 4. vendor.qti.hardware.display.composer-service — Rust YasBufferSlotCache + MiHwcExtensionAIDL
 cc_binary {
     name: "composer_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "vendor.qti.hardware.display.composer-service",
     overrides: ["vendor.qti.hardware.display.composer-service"],
     vendor: true,
@@ -279,9 +257,6 @@ cc_binary {
         integer_overflow: false,
         scs: false,
         memtag_heap: false,
-    },
-    lto: {
-        thin: true,
     },
     local_include_dirs: [
         "cpp/include",
@@ -347,10 +322,7 @@ cc_binary {
         "libsdmclient_yasvara",
     ],
     cflags: [
-        "-O3",
         "-fno-stack-protector",
-        "-Wall",
-        "-Werror",
         "-Wno-missing-field-initializers",
         "-Wno-unused-parameter",
         "-Wno-deprecated-declarations",

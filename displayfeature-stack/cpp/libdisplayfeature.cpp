@@ -31,6 +31,7 @@ public:
     int setFeatureEnable(int displayId, int caseId, int modeId, int cookie) override {
         Parcel data, reply;
         data.writeInterfaceToken(IDisplayFeatureControl::getInterfaceDescriptor());
+        data.writeStrongBinder(sp<IBinder>());
         data.writeInt32(displayId);
         data.writeInt32(caseId);
         data.writeInt32(modeId);
@@ -47,6 +48,7 @@ public:
     int setFunctionEnable(int displayId, int caseId, int modeId, int cookie) override {
         Parcel data, reply;
         data.writeInterfaceToken(IDisplayFeatureControl::getInterfaceDescriptor());
+        data.writeStrongBinder(sp<IBinder>());
         data.writeInt32(displayId);
         data.writeInt32(caseId);
         data.writeInt32(modeId);
@@ -63,6 +65,7 @@ public:
     void notify(int displayId, int caseId, int modeId, int cookie) override {
         Parcel data, reply;
         data.writeInterfaceToken(IDisplayFeatureControl::getInterfaceDescriptor());
+        data.writeStrongBinder(sp<IBinder>());
         data.writeInt32(displayId);
         data.writeInt32(caseId);
         data.writeInt32(modeId);
@@ -100,8 +103,8 @@ status_t BnDisplayFeatureControl::onTransact(uint32_t code,
             const int cookie = data.readInt32();
             const int ret = setFunctionEnable(displayId, caseId, modeId, cookie);
             if (reply != nullptr) {
-                reply->writeInt32(ret);
                 reply->writeNoException();
+                reply->writeInt32(ret);
             }
             return NO_ERROR;
         }
@@ -186,9 +189,13 @@ void IDisplayDeathNotifier::DeathNotifier::binderDied(const wp<IBinder>& /*who*/
     }
 }
 
-DisplayFeature::DisplayFeature() = default;
+DisplayFeature::DisplayFeature() {
+    IDisplayDeathNotifier::addObitRecipient(this);
+}
 
 DisplayFeature::~DisplayFeature() {
+    IDisplayDeathNotifier::removeObitRecipient(this);
+    Mutex::Autolock _l(mLock);
     mListener.clear();
 }
 

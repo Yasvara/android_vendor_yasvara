@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara SnapAlloc Core (`#![no_std]` zero-alloc sharded handle registry & lock/refcount hotpath)
+// Linked via ThinLTO `rust_ffi_static` into `vendor.qti.hardware.display.snapalloc-impl`.
+// Strictly 0 SVE/SVE2 and 0 runtime `getauxval`; uses static ARMv9.2-A `+neon,+crc` from
+// `yasvara_hw_rust_defaults`. Omits custom `#[panic_handler]` by default so Soong merges
+// cleanly alongside sibling `snapalloc-rs` staticlibs into `generated_rust_staticlib`.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_snap_core_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_snap_core_rs",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+    vendor_available: true,
+}
+
+rust_test_host {
+    name: "yasvara_snap_core_rs_test",
+    crate_name: "yasvara_snap_core_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

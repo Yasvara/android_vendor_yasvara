@@ -19,8 +19,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_sdm_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_sdm",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -29,12 +29,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -50,6 +44,7 @@ cc_library_shared {
     name: "libsdmextension_yasvara",
     stem: "libsdmextension",
     overrides: ["libsdmextension"],
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     compile_multilib: "64",
     sanitize: {
@@ -57,9 +52,6 @@ cc_library_shared {
         integer_overflow: false,
         scs: false,
         memtag_heap: false,
-    },
-    lto: {
-        thin: true,
     },
     header_libs: [
         "display_core_headers",
@@ -87,11 +79,9 @@ cc_library_shared {
         "cpp/extension_proxy.cpp",
     ],
     cflags: [
-        "-O3",
         "-fno-stack-protector",
-        "-Wall",
-        "-Wextra",
         "-Wno-unused-parameter",
+        "-Wno-missing-field-initializers",
         "-fno-operator-names",
         "-DLOG_TAG=\"YasvaraSDM\"",
         "-DYAS_DISABLE_ORIG_FALLBACK=1",

@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// `#![no_std]` zero-allocation Rust hotpath core for QtiMapper4, QtiMapperExtensions,
+// and QtiMapperExtensions2 on SM8735/SM8750 (ARMv9.2-A, NEON + CRC32C, 0 SVE/SVE2).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_mapper4_ext_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_mapper4_ext_rs",
+    srcs: ["src/lib.rs"],
+    flags: [
+        "-C", "panic=abort",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_test_host {
+    name: "yasvara_mapper4_ext_rs_test",
+    crate_name: "yasvara_mapper4_ext_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

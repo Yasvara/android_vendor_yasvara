@@ -38,8 +38,8 @@ android_test_helper_app {
 // Not part of any product package; build with `-k yasvara_su_bench`.
 rust_binary {
     name: "yasvara_su_bench",
+    defaults: ["yasvara_hw_rust_defaults"],
     srcs: ["bench/src/main.rs"],
-    edition: "2021",
     static_executable: true,
     system_ext_specific: true,
 }

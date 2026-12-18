@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+soong_namespace {
+    imports: [
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "yasvara_ims_rust_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+}
+
+rust_library_rlib {
+    name: "libyasvara_sip",
+    defaults: ["yasvara_ims_rust_defaults"],
+    crate_name: "yasvara_sip",
+    srcs: ["rust/crates/yasvara-sip/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+}
+
+rust_library_rlib {
+    name: "libyasvara_rtp",
+    defaults: ["yasvara_ims_rust_defaults"],
+    crate_name: "yasvara_rtp",
+    srcs: ["rust/crates/yasvara-rtp/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+}
+
+rust_ffi_static {
+    name: "libyasvara_ims_ffi",
+    defaults: ["yasvara_ims_rust_defaults"],
+    crate_name: "yasvara_ims_ffi",
+    srcs: ["rust/crates/yasvara-ims-ffi/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_sip",
+        "libyasvara_rtp",
+    ],
+    export_include_dirs: [
+        "rust/crates/yasvara-ims-ffi/include",
+    ],
+}
+
+cc_defaults {
+    name: "yasvara_ims_daemon_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+}
+
+cc_binary {
+    name: "imsdaemon_yasvara",
+    defaults: ["yasvara_ims_daemon_defaults"],
+    stem: "imsdaemon",
+    overrides: ["imsdaemon"],
+    init_rc: ["imsdaemon_yasvara.rc"],
+    srcs: [
+        "imsdaemon.cpp",
+        "yasvara_ims_ipc.cpp",
+    ],
+    static_libs: [
+        "libyasvara_ims_ffi",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+}

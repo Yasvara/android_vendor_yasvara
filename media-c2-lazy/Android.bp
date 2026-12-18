@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_media_c2_lazy_defaults",
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    defaults: [
+        "libcodec2-aidl-defaults",
+        "yasvara_hw_cc_defaults",
+    ],
+    cflags: [
+        "-Wno-unused-parameter",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+    ],
+}
+
+cc_binary {
+    name: "vendor.qti.media.c2audio-service_yasvara",
+    stem: "vendor.qti.media.c2audio@1.0-service",
+    overrides: ["vendor.qti.media.c2audio@1.0-service"],
+    defaults: ["yasvara_media_c2_lazy_defaults"],
+    init_rc: ["vendor.qti.media.c2audio-service.rc"],
+    vintf_fragments: ["c2_manifest_vendor_audio.xml"],
+    srcs: ["c2audio_service.cpp"],
+    shared_libs: [
+        "libavservices_minijail",
+    ],
+}
+
+cc_binary {
+    name: "vendor.dolby.media.c2-service_yasvara",
+    stem: "vendor.dolby.media.c2-default-service-dax",
+    overrides: ["vendor.dolby.media.c2-default-service-dax"],
+    defaults: ["yasvara_media_c2_lazy_defaults"],
+    init_rc: ["vendor.dolby.media.c2-service.rc"],
+    vintf_fragments: ["vendor.dolby.media.c2-default-service-dax.xml"],
+    srcs: ["dolby_c2_service.cpp"],
+}

@@ -13,8 +13,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_misensorctrl_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     device_specific: true,
-    edition: "2021",
     crate_name: "yasvara_misensorctrl",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -23,12 +23,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -42,11 +36,9 @@ rust_test_host {
 
 cc_library_shared {
     name: "libmiSensorCtrl",
+    defaults: ["yasvara_hw_cc_defaults"],
     device_specific: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/miSensorCtrl.cpp",
     ],
@@ -62,11 +54,5 @@ cc_library_shared {
         "libcutils",
         "liblog",
         "libutils",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

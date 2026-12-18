@@ -9,73 +9,17 @@ pub mod codec;
 pub mod diagnose;
 pub mod session;
 
-/// Castagnoli CRC32C checksum. Uses ARMv8/v9 hardware `crc32cd`/`crc32cb` instructions on `onyx`.
+/// Castagnoli CRC32C checksum, delegated to `yasvara_hw::simd::crc32c_hw`.
 #[inline]
 pub fn crc32c(seed: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
-    {
-        if std::arch::is_aarch64_feature_detected!("crc") {
-            // SAFETY: CPU feature `crc` verified via runtime detection.
-            return unsafe { crc32c_aarch64(seed, data) };
-        }
-    }
-    crc32c_scalar(seed, data)
+    yasvara_hw::simd::crc32c_hw(seed, data)
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "crc")]
-unsafe fn crc32c_aarch64(seed: u32, data: &[u8]) -> u32 {
-    use core::arch::aarch64::{__crc32cb, __crc32cd};
-    let mut crc = !seed;
-    let mut i = 0;
-    let n = data.len();
-    while i + 8 <= n {
-        let word = u64::from_le_bytes([
-            data[i],
-            data[i + 1],
-            data[i + 2],
-            data[i + 3],
-            data[i + 4],
-            data[i + 5],
-            data[i + 6],
-            data[i + 7],
-        ]);
-        crc = __crc32cd(crc, word);
-        i += 8;
-    }
-    while i < n {
-        crc = __crc32cb(crc, data[i]);
-        i += 1;
-    }
-    !crc
-}
-
-/// Bit-exact Castagnoli CRC32C (polynomial `0x82F63B78`) scalar fallback.
+/// Bit-exact Castagnoli CRC32C (polynomial `0x82F63B78`) scalar fallback,
+/// delegated to `yasvara_hw::simd::crc32c_scalar`.
+#[inline]
 pub fn crc32c_scalar(seed: u32, data: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut t = [0u32; 256];
-        let mut i = 0usize;
-        while i < 256 {
-            let mut c = i as u32;
-            let mut k = 0;
-            while k < 8 {
-                c = if c & 1 != 0 {
-                    0x82F6_3B78 ^ (c >> 1)
-                } else {
-                    c >> 1
-                };
-                k += 1;
-            }
-            t[i] = c;
-            i += 1;
-        }
-        t
-    };
-    let mut crc = !seed;
-    for &b in data {
-        crc = TABLE[((crc as u8) ^ b) as usize] ^ (crc >> 8);
-    }
-    !crc
+    yasvara_hw::simd::crc32c_scalar(seed, data)
 }
 
 #[inline(always)]

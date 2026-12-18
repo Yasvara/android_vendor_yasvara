@@ -104,23 +104,75 @@ pub fn is_path_excluded(path: &Path) -> bool {
 }
 
 /// Computes Shannon byte entropy in bits/byte scaled by 100 (range 0..800).
+/// Uses a 4-way unrolled histogram to avoid store-to-load forwarding stalls on repeated bytes.
 pub fn shannon_entropy_x100(data: &[u8]) -> u16 {
     if data.is_empty() {
         return 0;
     }
-    let mut counts = [0u32; 256];
-    for &b in data {
-        counts[b as usize] += 1;
+    let mut c0 = [0u32; 256];
+    let mut c1 = [0u32; 256];
+    let mut c2 = [0u32; 256];
+    let mut c3 = [0u32; 256];
+    let mut chunks = data.chunks_exact(4);
+    for ch in &mut chunks {
+        c0[ch[0] as usize] += 1;
+        c1[ch[1] as usize] += 1;
+        c2[ch[2] as usize] += 1;
+        c3[ch[3] as usize] += 1;
+    }
+    for &b in chunks.remainder() {
+        c0[b as usize] += 1;
     }
     let len = data.len() as f64;
     let mut h = 0.0f64;
-    for &c in &counts {
+    for i in 0..256 {
+        let c = c0[i] + c1[i] + c2[i] + c3[i];
         if c > 0 {
             let p = (c as f64) / len;
             h -= p * p.log2();
         }
     }
     (h * 100.0).round().clamp(0.0, 800.0) as u16
+}
+
+/// Fast match-length scanner starting at `mlen = 4` up to `limit` (`pos + mlen <= limit`).
+/// Uses ARM64 NEON 16-byte vector compares followed by 8-byte XOR + `trailing_zeros`.
+#[inline]
+fn match_len_fast(src: &[u8], prev: usize, pos: usize, limit: usize) -> usize {
+    let mut mlen = 4usize;
+    let max_len = limit - pos;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{veorq_u8, vld1q_u8, vmaxvq_u8};
+        // SAFETY: `pos + mlen + 16 <= limit <= src.len()` and `prev < pos`, so both 16-byte
+        // loads are strictly in-bounds; NEON (ASIMD) is mandatory on AArch64.
+        unsafe {
+            while mlen + 16 <= max_len {
+                let a = vld1q_u8(src.as_ptr().add(prev + mlen));
+                let b = vld1q_u8(src.as_ptr().add(pos + mlen));
+                if vmaxvq_u8(veorq_u8(a, b)) != 0 {
+                    break;
+                }
+                mlen += 16;
+            }
+        }
+    }
+
+    while mlen + 8 <= max_len {
+        let a = u64::from_le_bytes(src[prev + mlen..prev + mlen + 8].try_into().unwrap());
+        let b = u64::from_le_bytes(src[pos + mlen..pos + mlen + 8].try_into().unwrap());
+        let diff = a ^ b;
+        if diff != 0 {
+            return mlen + (diff.trailing_zeros() as usize >> 3);
+        }
+        mlen += 8;
+    }
+
+    while mlen < max_len && src[prev + mlen] == src[pos + mlen] {
+        mlen += 1;
+    }
+    mlen
 }
 
 /// Fast pure-Rust LZ4 block size estimator (4096-entry hash table, O(N), ~0.15 ms per 64 KB).
@@ -154,10 +206,7 @@ pub fn estimate_lz4_block_size(src: &[u8]) -> usize {
                 && src[prev + 2] == src[pos + 2]
                 && src[prev + 3] == src[pos + 3]
             {
-                let mut mlen = 4usize;
-                while pos + mlen < limit && src[prev + mlen] == src[pos + mlen] {
-                    mlen += 1;
-                }
+                let mlen = match_len_fast(src, prev, pos, limit);
                 let lit_len = pos - anchor;
                 // Token (1) + extra literal len bytes + literals + offset (2) + extra match len bytes
                 out_len += 1 + lit_len + 2;

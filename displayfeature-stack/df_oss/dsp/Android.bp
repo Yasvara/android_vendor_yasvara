@@ -1,0 +1,45 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Open-source #![no_std] ARM64 NEON DSPP & Kelir 17^3 3D LUT Baker
+// for SM8735 (Onyx / POCO F7) DisplayFeature stack.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_df_dsp",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_df_dsp",
+    srcs: ["src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_library {
+    name: "libyasvara_df_dsp_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_df_dsp",
+    srcs: ["src/lib.rs"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_df_dsp_test",
+    crate_name: "yasvara_df_dsp",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

@@ -24,8 +24,17 @@ pub struct YasPropCache {
 
 #[inline(always)]
 fn hash_prop_id(prop_id: u32) -> usize {
-    // Knuth multiplicative hash; maps small dense DRM prop IDs with minimal clustering.
-    ((prop_id.wrapping_mul(0x9E37_79B1)) >> 25) as usize & PROP_CACHE_MASK
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: `+crc` target feature is enabled on ARM64 builds; `__crc32cw` is pure register arithmetic.
+        let h = unsafe { core::arch::aarch64::__crc32cw(0x9E37_79B1, prop_id) };
+        (h as usize) & PROP_CACHE_MASK
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        // Knuth multiplicative hash; maps small dense DRM prop IDs with minimal clustering.
+        ((prop_id.wrapping_mul(0x9E37_79B1)) >> 25) as usize & PROP_CACHE_MASK
+    }
 }
 
 #[inline(always)]

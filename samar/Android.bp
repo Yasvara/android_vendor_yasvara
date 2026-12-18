@@ -16,7 +16,10 @@ rust_defaults {
 
 rust_library {
     name: "libsamar",
-    defaults: ["samar_defaults"],
+    defaults: [
+        "samar_defaults",
+        "yasvara_hw_rust_defaults",
+    ],
     host_supported: true,
 }
 
@@ -29,9 +32,9 @@ rust_test_host {
 // Loaded by system_server for the location override policy.
 rust_ffi_shared {
     name: "libsamar_jni",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "samar_jni",
     srcs: ["jni/src/lib.rs"],
-    edition: "2021",
     prefer_rlib: true,
     rustlibs: [
         "libsamar",

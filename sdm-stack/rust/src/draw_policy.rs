@@ -7,15 +7,15 @@
 //! (0 ns per-frame overhead, zero allocations, zero syscalls).
 //!
 //! Root cause addressed:
-//! On Qualcomm SDE video-mode panels, forcing `DrawMethod=0` (`kDrawDefault`) runs
-//! `DisplayBase::CommitLocked()` synchronously with `retire_fence_offset_=0` and returns
-//! `CRTC_GET_RELEASE_FENCE` (`sde_fence:crtcN:K`) immediately to SurfaceFlinger before
-//! commit `K` completes, causing a 2-node FIFO deadlock (`kgsl` context waits on
-//! `sde_fence:crtcN:K` while commit `K`'s plane input fence waits on that same `kgsl` context).
-//! Defaulting built-in video-mode panels to `kDrawUnified (1)` moves DRM commit to
-//! `CommitThread` with `SpecFenceMgr` + `retire_fence_offset_=1` (eliminating the deadlock
-//! and reducing frame jitter) while avoiding `kDrawUnifiedWithGPUTarget (2)` speculative-FBT
-//! 1-frame partial block glitches on AOD transitions.
+//! On Qualcomm SDE video-mode panels, `HWDeviceDRM` keeps `CRTC_SET_OUTPUT_FENCE_OFFSET = 0`
+//! (to avoid kgsl FIFO deadlock). Defaulting video-mode panels to `kDrawUnified (1)` causes
+//! `SpecFence` to hand Commit `K-1`'s release fence (which signals at `V_K`, when Frame `K`
+//! starts scanout) to SurfaceFlinger as Frame `K`'s release fence, releasing Frame `K` 1 VSync
+//! early and causing horizontal screen tearing mid-scanout.
+//! Defaulting built-in video-mode panels to `kDrawDefault (0)` (`retire_fence_offset = 0`)
+//! uses exact DRM release fences with zero 1-VSync-early speculation and zero kgsl deadlock,
+//! while keeping `kDrawUnified (1)` for built-in command-mode panels or explicit property
+//! override (`vendor.display.enable_unified_draw=1|2`).
 
 pub const YAS_DISP_TYPE_BUILTIN: u8 = 0;
 pub const YAS_DISP_TYPE_PLUGGABLE: u8 = 1;
@@ -102,11 +102,13 @@ pub fn eval_draw_policy(inp: &YasDrawPolicyIn) -> YasDrawPolicyOut {
     }
 
     // Default (prop_override == -1 or 1):
-    // Built-in video-mode panels default to kDrawUnified (1) to eliminate the
-    // video-mode CRTC output fence <-> kgsl FIFO self-deadlock without enabling
-    // DrawMethod=2's speculative-FBT AOD partial-block glitch.
+    // Built-in video-mode panels default to kDrawDefault (0, retire_fence_offset=0)
+    // because CRTC_SET_OUTPUT_FENCE_OFFSET stays 0 on video-mode panels; speculative
+    // release fences in kDrawUnified would release Frame K at V_K (1 VSync early) and
+    // cause horizontal tearing. Keep kDrawUnified (1) for built-in command-mode panels
+    // or explicit property override (prop_override == 1) only.
     let enable_unified = inp.prop_override == 1
-        || (inp.display_type == YAS_DISP_TYPE_BUILTIN && inp.is_video_mode != 0);
+        || (inp.display_type == YAS_DISP_TYPE_BUILTIN && inp.is_video_mode == 0);
 
     if enable_unified {
         YasDrawPolicyOut {
@@ -147,9 +149,43 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_video_mode_defaults_to_unified_1() {
+    fn builtin_video_mode_defaults_to_default_0() {
         let inp = YasDrawPolicyIn {
             prop_override: YAS_PROP_UNSET,
+            is_video_mode: 1,
+            display_type: YAS_DISP_TYPE_BUILTIN,
+            client_req_method: YAS_DRAW_UNIFIED,
+            power_transition: 0,
+            _pad: [0; 4],
+        };
+        let out = eval_draw_policy(&inp);
+        assert_eq!(out.unified_draw_supported, 0);
+        assert_eq!(out.draw_method, YAS_DRAW_DEFAULT);
+        assert_eq!(out.retire_fence_offset, 0);
+        assert_eq!(out.force_sync_commit, 0);
+    }
+
+    #[test]
+    fn builtin_cmd_mode_defaults_to_unified_1() {
+        let inp = YasDrawPolicyIn {
+            prop_override: YAS_PROP_UNSET,
+            is_video_mode: 0,
+            display_type: YAS_DISP_TYPE_BUILTIN,
+            client_req_method: YAS_DRAW_UNIFIED,
+            power_transition: 0,
+            _pad: [0; 4],
+        };
+        let out = eval_draw_policy(&inp);
+        assert_eq!(out.unified_draw_supported, 1);
+        assert_eq!(out.draw_method, YAS_DRAW_UNIFIED);
+        assert_eq!(out.retire_fence_offset, 1);
+        assert_eq!(out.force_sync_commit, 0);
+    }
+
+    #[test]
+    fn explicit_prop_1_enables_unified_on_video_mode() {
+        let inp = YasDrawPolicyIn {
+            prop_override: 1,
             is_video_mode: 1,
             display_type: YAS_DISP_TYPE_BUILTIN,
             client_req_method: YAS_DRAW_UNIFIED,

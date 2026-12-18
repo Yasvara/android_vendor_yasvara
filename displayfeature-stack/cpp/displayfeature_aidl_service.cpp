@@ -27,12 +27,15 @@
 #include <log/log.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <sys/system_properties.h>
 #include <unistd.h>
 
 namespace aidl::vendor::xiaomi::hardware::displayfeature_aidl {
@@ -42,6 +45,42 @@ namespace {
 constexpr const char* kHardwareModuleId = "displayfeature";
 constexpr const char* kHardwareDeviceName = "displayfeature-color";
 constexpr const char* kInstanceSuffix = "/default";
+constexpr const char* kBackendProp = "persist.vendor.df.backend";
+constexpr const char* kOssBackendLib = "libyasvara_df_engine.so";
+constexpr const char* kStockFallbackLib = "/odm/lib64/displayfeature.default.so";
+
+enum class BackendMode {
+    Stock,
+    Shadow,
+    Oss,
+};
+
+BackendMode readBackendMode() {
+    char value[PROP_VALUE_MAX] = {};
+    const int len = __system_property_get(kBackendProp, value);
+    if (len <= 0) {
+        return BackendMode::Stock;
+    }
+    if (std::strcmp(value, "oss") == 0) {
+        return BackendMode::Oss;
+    }
+    if (std::strcmp(value, "shadow") == 0) {
+        return BackendMode::Shadow;
+    }
+    return BackendMode::Stock;
+}
+
+const char* backendModeName(BackendMode mode) {
+    switch (mode) {
+        case BackendMode::Oss:
+            return "oss";
+        case BackendMode::Shadow:
+            return "shadow";
+        case BackendMode::Stock:
+        default:
+            return "stock";
+    }
+}
 
 constexpr int32_t kDfFuncSetFeature = 1;
 constexpr int32_t kDfFuncSetFunction = 2;
@@ -104,15 +143,94 @@ void writeAll(int fd, const char* data, size_t len) {
     }
 }
 
+bool tryOpenFromDlopen(const char* libPath, void** outHandle, df_device_t** outDevice) {
+    void* handle = dlopen(libPath, RTLD_NOW);
+    if (handle == nullptr) {
+        ALOGW("dlopen('%s') failed: %s", libPath, dlerror());
+        return false;
+    }
+
+    const auto* module =
+            static_cast<const hw_module_t*>(dlsym(handle, HAL_MODULE_INFO_SYM_AS_STR));
+    if (module == nullptr || module->methods == nullptr || module->methods->open == nullptr) {
+        ALOGW("'%s' missing valid %s symbol", libPath, HAL_MODULE_INFO_SYM_AS_STR);
+        dlclose(handle);
+        return false;
+    }
+
+    hw_device_t* rawDevice = nullptr;
+    const int openRet = module->methods->open(module, kHardwareDeviceName, &rawDevice);
+    if (openRet != 0 || rawDevice == nullptr) {
+        ALOGW("Failed to open '%s' from '%s' (%s)", kHardwareDeviceName, libPath,
+              strerror(-openRet));
+        dlclose(handle);
+        return false;
+    }
+
+    auto* dev = reinterpret_cast<df_device_t*>(rawDevice);
+    if (dev->getFunction == nullptr) {
+        ALOGW("'%s' returned device without getFunction", libPath);
+        if (dev->common.close != nullptr) {
+            dev->common.close(&dev->common);
+        }
+        dlclose(handle);
+        return false;
+    }
+
+    *outHandle = handle;
+    *outDevice = dev;
+    return true;
+}
+
+bool tryOpenStockBackend(void** outHandle, df_device_t** outDevice) {
+    const hw_module_t* module = nullptr;
+    const int modRet = hw_get_module(kHardwareModuleId, &module);
+    if (modRet == 0 && module != nullptr && module->methods != nullptr &&
+        module->methods->open != nullptr) {
+        hw_device_t* rawDevice = nullptr;
+        const int openRet = module->methods->open(module, kHardwareDeviceName, &rawDevice);
+        if (openRet == 0 && rawDevice != nullptr) {
+            *outHandle = nullptr;
+            *outDevice = reinterpret_cast<df_device_t*>(rawDevice);
+            return true;
+        }
+        ALOGE("Failed to open '%s' device via hw_get_module (%s)", kHardwareDeviceName,
+              strerror(-openRet));
+    } else {
+        ALOGW("hw_get_module('%s') failed (err=%d); trying direct dlopen of '%s'",
+              kHardwareModuleId, modRet, kStockFallbackLib);
+    }
+
+    return tryOpenFromDlopen(kStockFallbackLib, outHandle, outDevice);
+}
+
 class DisplayFeature final : public BnDisplayFeature {
   public:
     DisplayFeature() : mDeathRecipient(AIBinder_DeathRecipient_new(&DisplayFeature::onBinderDied)) {}
 
     ~DisplayFeature() override {
-        if (mDevice != nullptr && mDevice->common.close != nullptr) {
-            mDevice->common.close(&mDevice->common);
-            mDevice = nullptr;
+        mInitialized.store(false, std::memory_order_release);
+        closeBackend(mShadow);
+        closeBackend(mPrimary);
+
+        {
+            auto& reg = callbackRegistry();
+            std::lock_guard<std::mutex> guard(reg.lock);
+            for (size_t i = 0; i < kMaxCallbacks; ++i) {
+                if (reg.slots[i] != nullptr) {
+                    if (mDeathRecipient != nullptr) {
+                        auto binder = reg.slots[i]->asBinder();
+                        if (binder.get() != nullptr) {
+                            AIBinder_unlinkToDeath(binder.get(), mDeathRecipient, this);
+                        }
+                    }
+                    reg.slots[i].reset();
+                }
+            }
+            reg.ipaIndex = -1;
+            reg.eyecareRgbIndex = -1;
         }
+
         if (mDeathRecipient != nullptr) {
             AIBinder_DeathRecipient_delete(mDeathRecipient);
             mDeathRecipient = nullptr;
@@ -120,31 +238,123 @@ class DisplayFeature final : public BnDisplayFeature {
     }
 
     void instantiate() {
-        const hw_module_t* module = nullptr;
-        const int modRet = hw_get_module(kHardwareModuleId, &module);
-        if (modRet != 0 || module == nullptr || module->methods == nullptr ||
-            module->methods->open == nullptr) {
-            ALOGE("Failed to load hw module '%s' (err=%d)", kHardwareModuleId, modRet);
-            return;
+        const BackendMode mode = readBackendMode();
+        const char* activeBackend = "stock";
+
+        if (mode == BackendMode::Shadow) {
+            // Shadow mode: stock is the primary hardware executor, OSS is the shadow observer.
+            void* stockHandle = nullptr;
+            df_device_t* stockDev = nullptr;
+            if (!tryOpenStockBackend(&stockHandle, &stockDev) ||
+                !initDispatch(stockDev, mPrimary)) {
+                ALOGE("Shadow mode failed to load primary stock DisplayFeature HAL backend");
+                if (stockDev != nullptr && stockDev->common.close != nullptr) {
+                    stockDev->common.close(&stockDev->common);
+                }
+                if (stockHandle != nullptr) {
+                    dlclose(stockHandle);
+                }
+                return;
+            }
+            mPrimary.handle = stockHandle;
+            mPrimary.device.store(stockDev, std::memory_order_release);
+
+            void* ossHandle = nullptr;
+            df_device_t* ossDev = nullptr;
+            if (tryOpenFromDlopen(kOssBackendLib, &ossHandle, &ossDev)) {
+                if (initDispatch(ossDev, mShadow)) {
+                    mShadow.handle = ossHandle;
+                    mShadow.device.store(ossDev, std::memory_order_release);
+                    activeBackend = "shadow (stock+oss)";
+                } else {
+                    ALOGW("Shadow observer '%s' failed dispatch init; running stock only",
+                          kOssBackendLib);
+                    if (ossDev->common.close != nullptr) {
+                        ossDev->common.close(&ossDev->common);
+                    }
+                    dlclose(ossHandle);
+                    activeBackend = "stock (shadow oss unavailable)";
+                }
+            } else {
+                ALOGW("Shadow observer '%s' unavailable; running stock only", kOssBackendLib);
+                activeBackend = "stock (shadow oss unavailable)";
+            }
+        } else {
+            void* handle = nullptr;
+            df_device_t* dev = nullptr;
+
+            if (mode == BackendMode::Oss) {
+                if (tryOpenFromDlopen(kOssBackendLib, &handle, &dev)) {
+                    if (initDispatch(dev, mPrimary)) {
+                        activeBackend = backendModeName(mode);
+                    } else {
+                        ALOGW("Backend '%s' ('%s') failed dispatch init; falling back to stock",
+                              backendModeName(mode), kOssBackendLib);
+                        if (dev->common.close != nullptr) {
+                            dev->common.close(&dev->common);
+                        }
+                        dlclose(handle);
+                        dev = nullptr;
+                        handle = nullptr;
+                    }
+                } else {
+                    ALOGW("Backend '%s' ('%s') unavailable; falling back to stock",
+                          backendModeName(mode), kOssBackendLib);
+                }
+            }
+
+            if (dev == nullptr) {
+                if (!tryOpenStockBackend(&handle, &dev)) {
+                    ALOGE("Failed to load stock DisplayFeature HAL backend");
+                    return;
+                }
+                if (!initDispatch(dev, mPrimary)) {
+                    ALOGE("Stock DisplayFeature HAL dispatch init failed");
+                    if (dev->common.close != nullptr) {
+                        dev->common.close(&dev->common);
+                    }
+                    if (handle != nullptr) {
+                        dlclose(handle);
+                    }
+                    return;
+                }
+                activeBackend = (mode == BackendMode::Stock) ? "stock" : "stock (fallback)";
+            }
+
+            mPrimary.handle = handle;
+            mPrimary.device.store(dev, std::memory_order_release);
         }
 
-        hw_device_t* rawDevice = nullptr;
-        const int openRet = module->methods->open(module, kHardwareDeviceName, &rawDevice);
-        if (openRet != 0 || rawDevice == nullptr) {
-            ALOGE("Failed to open '%s' device (%s)", kHardwareDeviceName, strerror(-openRet));
-            return;
+        auto* primaryDev = mPrimary.device.load(std::memory_order_acquire);
+        const uint32_t ver = primaryDev->common.version;
+        ALOGI("Loaded DisplayFeature HAL v%u.%u [backend=%s, requested=%s]", (ver >> 24) & 0xFu,
+              (ver >> 16) & 0xFu, activeBackend, backendModeName(mode));
+
+        mInitialized.store(true, std::memory_order_release);
+
+        bool hasCallbacks = false;
+        {
+            auto& reg = callbackRegistry();
+            std::lock_guard<std::mutex> guard(reg.lock);
+            for (const auto& slot : reg.slots) {
+                if (slot != nullptr) {
+                    hasCallbacks = true;
+                    break;
+                }
+            }
         }
-
-        mDevice = reinterpret_cast<df_device_t*>(rawDevice);
-        const uint32_t ver = mDevice->common.version;
-        ALOGI("Loaded DisplayFeature HAL v%u.%u", (ver >> 24) & 0xFu, (ver >> 16) & 0xFu);
-
-        initDispatch();
-        mInitialized = true;
+        if (hasCallbacks) {
+            auto setListener = mPrimary.setListener.load(std::memory_order_acquire);
+            if (setListener != nullptr) {
+                setListener(primaryDev, &DisplayFeature::notifyListeners);
+            }
+        }
     }
 
     binder_status_t dump(int fd, const char** args, uint32_t numArgs) override {
-        if (!mInitialized || mDump == nullptr) {
+        auto* dev = mPrimary.device.load(std::memory_order_acquire);
+        auto dumpFn = mPrimary.dump.load(std::memory_order_acquire);
+        if (!mInitialized.load(std::memory_order_acquire) || dev == nullptr || dumpFn == nullptr) {
             ALOGE("dump skipped: DisplayFeature HAL not initialized");
             return STATUS_OK;
         }
@@ -156,39 +366,78 @@ class DisplayFeature final : public BnDisplayFeature {
         }
 
         std::string out;
-        mDump(mDevice, dumpAll, &out);
+        dumpFn(dev, dumpAll, &out);
         if (!out.empty()) {
             writeAll(fd, out.data(), out.size());
+        }
+
+        auto* shadowDev = mShadow.device.load(std::memory_order_acquire);
+        auto shadowDumpFn = mShadow.dump.load(std::memory_order_acquire);
+        if (shadowDev != nullptr && shadowDumpFn != nullptr) {
+            std::string shadowOut;
+            shadowDumpFn(shadowDev, dumpAll, &shadowOut);
+            if (!shadowOut.empty()) {
+                static constexpr const char kHeader[] = "\n--- Shadow OSS Observer ---\n";
+                writeAll(fd, kHeader, sizeof(kHeader) - 1);
+                writeAll(fd, shadowOut.data(), shadowOut.size());
+            }
         }
         return STATUS_OK;
     }
 
     ndk::ScopedAStatus setFeature(int32_t displayId, int32_t caseId, int32_t modeId,
                                   int32_t cookie) override {
-        if (!mInitialized || mSetFeature == nullptr) {
+        auto* dev = mPrimary.device.load(std::memory_order_acquire);
+        auto setFeatureFn = mPrimary.setFeature.load(std::memory_order_acquire);
+        if (!mInitialized.load(std::memory_order_acquire) || dev == nullptr ||
+            setFeatureFn == nullptr) {
             ALOGE("setFeature failed: HAL dispatch unavailable");
             return ndk::ScopedAStatus::ok();
         }
-        mSetFeature(mDevice, displayId, caseId, modeId, cookie);
+        setFeatureFn(dev, displayId, caseId, modeId, cookie);
+
+        auto* shadowDev = mShadow.device.load(std::memory_order_acquire);
+        auto shadowFn = mShadow.setFeature.load(std::memory_order_acquire);
+        if (shadowDev != nullptr && shadowFn != nullptr) {
+            shadowFn(shadowDev, displayId, caseId, modeId, cookie);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus setFunction(int32_t displayId, int32_t caseId, int32_t modeId,
                                    int32_t cookie) override {
-        if (!mInitialized || mSetFunction == nullptr) {
+        auto* dev = mPrimary.device.load(std::memory_order_acquire);
+        auto setFunctionFn = mPrimary.setFunction.load(std::memory_order_acquire);
+        if (!mInitialized.load(std::memory_order_acquire) || dev == nullptr ||
+            setFunctionFn == nullptr) {
             ALOGE("setFunction failed: HAL dispatch unavailable");
             return ndk::ScopedAStatus::ok();
         }
-        mSetFunction(mDevice, displayId, caseId, modeId, cookie);
+        setFunctionFn(dev, displayId, caseId, modeId, cookie);
+
+        auto* shadowDev = mShadow.device.load(std::memory_order_acquire);
+        auto shadowFn = mShadow.setFunction.load(std::memory_order_acquire);
+        if (shadowDev != nullptr && shadowFn != nullptr) {
+            shadowFn(shadowDev, displayId, caseId, modeId, cookie);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
     ndk::ScopedAStatus sendMessage(int32_t index, int32_t value, const std::string& cmd) override {
-        if (!mInitialized || mSendMessage == nullptr) {
+        auto* dev = mPrimary.device.load(std::memory_order_acquire);
+        auto sendMessageFn = mPrimary.sendMessage.load(std::memory_order_acquire);
+        if (!mInitialized.load(std::memory_order_acquire) || dev == nullptr ||
+            sendMessageFn == nullptr) {
             ALOGE("sendMessage failed: HAL dispatch unavailable");
             return ndk::ScopedAStatus::ok();
         }
-        mSendMessage(mDevice, index, value, cmd);
+        sendMessageFn(dev, index, value, cmd);
+
+        auto* shadowDev = mShadow.device.load(std::memory_order_acquire);
+        auto shadowFn = mShadow.sendMessage.load(std::memory_order_acquire);
+        if (shadowDev != nullptr && shadowFn != nullptr) {
+            shadowFn(shadowDev, index, value, cmd);
+        }
         return ndk::ScopedAStatus::ok();
     }
 
@@ -212,14 +461,32 @@ class DisplayFeature final : public BnDisplayFeature {
 
     ndk::ScopedAStatus sendGamePkgName(int32_t displayId, int32_t caseId, int32_t modeId,
                                        const std::string& pkgName) override {
-        if (!mInitialized) {
+        auto* dev = mPrimary.device.load(std::memory_order_acquire);
+        if (!mInitialized.load(std::memory_order_acquire) || dev == nullptr) {
             ALOGE("sendGamePkgName failed: HAL not initialized");
             return ndk::ScopedAStatus::ok();
         }
-        if (mSetGameName != nullptr) {
-            mSetGameName(mDevice, displayId, caseId, modeId, pkgName);
-        } else if (mSetFeature != nullptr) {
-            mSetFeature(mDevice, displayId, caseId, modeId, 0xff);
+        auto setGameNameFn = mPrimary.setGameName.load(std::memory_order_acquire);
+        if (setGameNameFn != nullptr) {
+            setGameNameFn(dev, displayId, caseId, modeId, pkgName);
+        } else {
+            auto setFeatureFn = mPrimary.setFeature.load(std::memory_order_acquire);
+            if (setFeatureFn != nullptr) {
+                setFeatureFn(dev, displayId, caseId, modeId, 0xff);
+            }
+        }
+
+        auto* shadowDev = mShadow.device.load(std::memory_order_acquire);
+        if (shadowDev != nullptr) {
+            auto shadowGameFn = mShadow.setGameName.load(std::memory_order_acquire);
+            if (shadowGameFn != nullptr) {
+                shadowGameFn(shadowDev, displayId, caseId, modeId, pkgName);
+            } else {
+                auto shadowFeatFn = mShadow.setFeature.load(std::memory_order_acquire);
+                if (shadowFeatFn != nullptr) {
+                    shadowFeatFn(shadowDev, displayId, caseId, modeId, 0xff);
+                }
+            }
         }
         return ndk::ScopedAStatus::ok();
     }
@@ -230,51 +497,188 @@ class DisplayFeature final : public BnDisplayFeature {
             return ndk::ScopedAStatus::ok();
         }
 
+        AIBinder* newBinder = callback->asBinder().get();
         auto& reg = callbackRegistry();
         {
             std::lock_guard<std::mutex> guard(reg.lock);
-            for (size_t i = 0; i < kMaxCallbacks; ++i) {
-                if (reg.slots[i] == nullptr) {
-                    if (displayId == kCallbackTagEyecareRgb) {
-                        reg.eyecareRgbIndex = static_cast<int32_t>(i);
-                    } else if (displayId == kCallbackTagIpa) {
-                        reg.ipaIndex = static_cast<int32_t>(i);
+
+            auto matchesBinder = [newBinder, &callback](
+                                         const std::shared_ptr<IDisplayFeatureCallback>& existing) {
+                if (existing == nullptr) {
+                    return false;
+                }
+                if (existing == callback) {
+                    return true;
+                }
+                AIBinder* existingBinder = existing->asBinder().get();
+                return newBinder != nullptr && existingBinder == newBinder;
+            };
+
+            auto unlinkAndClearSlot = [this, &reg](size_t idx) {
+                if (reg.slots[idx] == nullptr) {
+                    return;
+                }
+                if (mDeathRecipient != nullptr) {
+                    auto binder = reg.slots[idx]->asBinder();
+                    if (binder.get() != nullptr) {
+                        AIBinder_unlinkToDeath(binder.get(), mDeathRecipient, this);
                     }
-                    reg.slots[i] = callback;
-                    if (mDeathRecipient != nullptr) {
-                        auto binder = callback->asBinder();
-                        if (binder.get() != nullptr) {
-                            AIBinder_linkToDeath(binder.get(), mDeathRecipient, this);
+                }
+                reg.slots[idx].reset();
+                if (reg.ipaIndex == static_cast<int32_t>(idx)) {
+                    reg.ipaIndex = -1;
+                }
+                if (reg.eyecareRgbIndex == static_cast<int32_t>(idx)) {
+                    reg.eyecareRgbIndex = -1;
+                }
+            };
+
+            auto linkSlot = [this, &reg](size_t idx,
+                                         const std::shared_ptr<IDisplayFeatureCallback>& cb) {
+                reg.slots[idx] = cb;
+                if (mDeathRecipient != nullptr) {
+                    auto binder = cb->asBinder();
+                    if (binder.get() != nullptr) {
+                        AIBinder_linkToDeath(binder.get(), mDeathRecipient, this);
+                    }
+                }
+            };
+
+            const bool isEyecareTag = (displayId == kCallbackTagEyecareRgb);
+            const bool isIpaTag = (displayId == kCallbackTagIpa);
+
+            if (isEyecareTag || isIpaTag) {
+                int32_t& tagIndex = isEyecareTag ? reg.eyecareRgbIndex : reg.ipaIndex;
+
+                for (size_t i = 0; i < kMaxCallbacks; ++i) {
+                    if (static_cast<int32_t>(i) == tagIndex) {
+                        continue;
+                    }
+                    if (matchesBinder(reg.slots[i])) {
+                        unlinkAndClearSlot(i);
+                    }
+                }
+
+                if (tagIndex >= 0 && static_cast<size_t>(tagIndex) < kMaxCallbacks) {
+                    const size_t idx = static_cast<size_t>(tagIndex);
+                    if (!matchesBinder(reg.slots[idx])) {
+                        unlinkAndClearSlot(idx);
+                        linkSlot(idx, callback);
+                        tagIndex = static_cast<int32_t>(idx);
+                    }
+                } else {
+                    bool placed = false;
+                    for (size_t i = 0; i < kMaxCallbacks; ++i) {
+                        if (reg.slots[i] == nullptr) {
+                            linkSlot(i, callback);
+                            tagIndex = static_cast<int32_t>(i);
+                            placed = true;
+                            break;
                         }
                     }
-                    break;
+                    if (!placed) {
+                        ALOGW("registerCallback: registry full, dropping tagged callback (%d)",
+                              displayId);
+                    }
+                }
+            } else {
+                bool alreadyRegistered = false;
+                for (size_t i = 0; i < kMaxCallbacks; ++i) {
+                    if (matchesBinder(reg.slots[i])) {
+                        alreadyRegistered = true;
+                        break;
+                    }
+                }
+                if (!alreadyRegistered) {
+                    bool placed = false;
+                    for (size_t i = 0; i < kMaxCallbacks; ++i) {
+                        if (reg.slots[i] == nullptr) {
+                            linkSlot(i, callback);
+                            placed = true;
+                            break;
+                        }
+                    }
+                    if (!placed) {
+                        ALOGW("registerCallback: registry full, dropping callback (%d)", displayId);
+                    }
                 }
             }
         }
 
-        if (mInitialized && mSetListener != nullptr) {
-            mSetListener(mDevice, &DisplayFeature::notifyListeners);
-        } else if (!mInitialized) {
+        if (mInitialized.load(std::memory_order_acquire)) {
+            auto* dev = mPrimary.device.load(std::memory_order_acquire);
+            auto setListener = mPrimary.setListener.load(std::memory_order_acquire);
+            if (dev != nullptr && setListener != nullptr) {
+                setListener(dev, &DisplayFeature::notifyListeners);
+            }
+        } else {
             ALOGE("registerCallback: HAL not initialized for setListener");
         }
         return ndk::ScopedAStatus::ok();
     }
 
   private:
-    void initDispatch() {
-        if (mDevice == nullptr || mDevice->getFunction == nullptr) {
-            return;
+    struct HalBackend {
+        std::atomic<DfSetFeatureFn> setFeature{nullptr};
+        std::atomic<DfSetFunctionFn> setFunction{nullptr};
+        std::atomic<DfSendMessageFn> sendMessage{nullptr};
+        std::atomic<DfSetListenerFn> setListener{nullptr};
+        std::atomic<DfDumpFn> dump{nullptr};
+        std::atomic<DfSetGameNameFn> setGameName{nullptr};
+        std::atomic<df_device_t*> device{nullptr};
+        void* handle = nullptr;
+    };
+
+    static void closeBackend(HalBackend& backend) {
+        auto* dev = backend.device.exchange(nullptr, std::memory_order_acq_rel);
+        auto setListener = backend.setListener.exchange(nullptr, std::memory_order_acq_rel);
+        backend.setFeature.store(nullptr, std::memory_order_release);
+        backend.setFunction.store(nullptr, std::memory_order_release);
+        backend.sendMessage.store(nullptr, std::memory_order_release);
+        backend.dump.store(nullptr, std::memory_order_release);
+        backend.setGameName.store(nullptr, std::memory_order_release);
+
+        if (dev != nullptr) {
+            if (setListener != nullptr) {
+                setListener(dev, nullptr);
+            }
+            if (dev->common.close != nullptr) {
+                dev->common.close(&dev->common);
+            }
         }
-        mSetFeature = reinterpret_cast<DfSetFeatureFn>(mDevice->getFunction(mDevice, kDfFuncSetFeature));
-        mSetFunction =
-                reinterpret_cast<DfSetFunctionFn>(mDevice->getFunction(mDevice, kDfFuncSetFunction));
-        mSendMessage =
-                reinterpret_cast<DfSendMessageFn>(mDevice->getFunction(mDevice, kDfFuncSendMessage));
-        mSetListener =
-                reinterpret_cast<DfSetListenerFn>(mDevice->getFunction(mDevice, kDfFuncSetListener));
-        mDump = reinterpret_cast<DfDumpFn>(mDevice->getFunction(mDevice, kDfFuncDump));
-        mSetGameName =
-                reinterpret_cast<DfSetGameNameFn>(mDevice->getFunction(mDevice, kDfFuncSetGameName));
+        if (backend.handle != nullptr) {
+            dlclose(backend.handle);
+            backend.handle = nullptr;
+        }
+    }
+
+    static bool initDispatch(df_device_t* dev, HalBackend& backend) {
+        if (dev == nullptr || dev->getFunction == nullptr) {
+            return false;
+        }
+        auto setFeature =
+                reinterpret_cast<DfSetFeatureFn>(dev->getFunction(dev, kDfFuncSetFeature));
+        auto setFunction =
+                reinterpret_cast<DfSetFunctionFn>(dev->getFunction(dev, kDfFuncSetFunction));
+        auto sendMessage =
+                reinterpret_cast<DfSendMessageFn>(dev->getFunction(dev, kDfFuncSendMessage));
+        auto setListener =
+                reinterpret_cast<DfSetListenerFn>(dev->getFunction(dev, kDfFuncSetListener));
+        auto dumpFn = reinterpret_cast<DfDumpFn>(dev->getFunction(dev, kDfFuncDump));
+        auto setGameName =
+                reinterpret_cast<DfSetGameNameFn>(dev->getFunction(dev, kDfFuncSetGameName));
+
+        if (setFeature == nullptr && setFunction == nullptr && sendMessage == nullptr) {
+            return false;
+        }
+
+        backend.setFeature.store(setFeature, std::memory_order_release);
+        backend.setFunction.store(setFunction, std::memory_order_release);
+        backend.sendMessage.store(sendMessage, std::memory_order_release);
+        backend.setListener.store(setListener, std::memory_order_release);
+        backend.dump.store(dumpFn, std::memory_order_release);
+        backend.setGameName.store(setGameName, std::memory_order_release);
+        return true;
     }
 
     static void notifyListeners(int32_t caseId, int32_t value, float red, float green, float blue) {
@@ -346,14 +750,9 @@ class DisplayFeature final : public BnDisplayFeature {
         }
     }
 
-    bool mInitialized = false;
-    DfSetFeatureFn mSetFeature = nullptr;
-    DfSetFunctionFn mSetFunction = nullptr;
-    DfSendMessageFn mSendMessage = nullptr;
-    DfSetListenerFn mSetListener = nullptr;
-    DfDumpFn mDump = nullptr;
-    DfSetGameNameFn mSetGameName = nullptr;
-    df_device_t* mDevice = nullptr;
+    std::atomic<bool> mInitialized{false};
+    HalBackend mPrimary;
+    HalBackend mShadow;
     AIBinder_DeathRecipient* mDeathRecipient = nullptr;
 };
 
@@ -363,8 +762,7 @@ class DisplayFeature final : public BnDisplayFeature {
 
 int main() {
     android::ProcessState::initWithDriver("/dev/vndbinder");
-    ABinderProcess_setThreadPoolMaxThreadCount(0);
-    ABinderProcess_startThreadPool();
+    ABinderProcess_setThreadPoolMaxThreadCount(4);
 
     using aidl::vendor::xiaomi::hardware::displayfeature_aidl::DisplayFeature;
     using aidl::vendor::xiaomi::hardware::displayfeature_aidl::IDisplayFeature;
@@ -375,6 +773,9 @@ int main() {
         return 1;
     }
 
+    service->instantiate();
+    ABinderProcess_startThreadPool();
+
     const std::string instance = std::string(IDisplayFeature::descriptor) +
                                  aidl::vendor::xiaomi::hardware::displayfeature_aidl::kInstanceSuffix;
     const binder_status_t status =
@@ -384,7 +785,6 @@ int main() {
         return -1;
     }
 
-    service->instantiate();
     ABinderProcess_joinThreadPool();
     return 1;
 }

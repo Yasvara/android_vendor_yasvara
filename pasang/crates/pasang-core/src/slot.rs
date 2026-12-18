@@ -363,7 +363,10 @@ pub struct OtaOptions {
     pub clean_overlay: bool,
     /// Carry the `scratch` overlay into the target slot. Off by default: upperdirs hold files
     /// built against the running build, and mounting them over a new build mixes sepolicy,
-    /// odex and binaries from two builds.
+    /// VINTF manifest fragments, odex, and binaries from two builds (a duplicate VINTF fragment
+    /// causes `servicemanager` `NULL VINTF MANIFEST!: device` bootloops). Callers carrying
+    /// overlays should pre-check with `crate::overlay::has_vintf_conflicts()` or
+    /// `crate::overlay::audit_overlay_mismatches()`.
     pub keep_overlay: bool,
     /// Enable Layer 2 Sub-Partition `dm-linear` Extent Aliasing (default: true).
     pub enable_extent_aliasing: bool,

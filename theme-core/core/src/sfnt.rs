@@ -64,7 +64,31 @@ struct TableRec {
 
 fn calc_sfnt_checksum(slice: &[u8]) -> u32 {
     let mut sum = 0u32;
-    let chunks = slice.chunks_exact(4);
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let rest = {
+        use core::arch::aarch64::{
+            vaddq_u32, vaddvq_u32, vdupq_n_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8,
+        };
+        let chunks16 = slice.chunks_exact(16);
+        let tail = chunks16.remainder();
+        // SAFETY: `target_feature = "neon"` is enabled on ARM64 builds (`+neon`),
+        // and each chunk from `chunks_exact(16)` is guaranteed to have 16 readable bytes.
+        unsafe {
+            let mut acc = vdupq_n_u32(0);
+            for c in chunks16 {
+                let raw = vld1q_u8(c.as_ptr());
+                let swapped = vreinterpretq_u32_u8(vrev32q_u8(raw));
+                acc = vaddq_u32(acc, swapped);
+            }
+            sum = sum.wrapping_add(vaddvq_u32(acc));
+        }
+        tail
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    let rest = slice;
+
+    let chunks = rest.chunks_exact(4);
     let rem = chunks.remainder();
     for c in chunks {
         sum = sum.wrapping_add(u32::from_be_bytes([c[0], c[1], c[2], c[3]]));

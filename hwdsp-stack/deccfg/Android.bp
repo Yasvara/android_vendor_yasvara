@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room OSS replacements for libdapparamstorage.so and libdeccfg.so.
+// Provides binary-ABI-compatible decoder configuration and hardware CRC32C-indexed
+// parameter caching for prebuilt Dolby Codec2 decoders (ac4dec / ddpdec) without
+// requiring dms.service or libmisight.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_deccfg_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    local_include_dirs: ["include"],
+    header_libs: [
+        "libaudio_system_headers",
+    ],
+    shared_libs: [
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+    ],
+}
+
+cc_library_static {
+    name: "libdapparamcache_yasvara",
+    defaults: ["yasvara_deccfg_defaults"],
+    srcs: [
+        "src/DapParamCache.cpp",
+    ],
+}
+
+cc_library_shared {
+    name: "libdapparamstorage_yasvara",
+    stem: "libdapparamstorage",
+    overrides: ["libdapparamstorage"],
+    defaults: ["yasvara_deccfg_defaults"],
+    whole_static_libs: [
+        "libdapparamcache_yasvara",
+    ],
+    srcs: [
+        "src/DapParamStore.cpp",
+    ],
+}
+
+cc_library_shared {
+    name: "libdeccfg_yasvara",
+    stem: "libdeccfg",
+    overrides: ["libdeccfg"],
+    defaults: ["yasvara_deccfg_defaults"],
+    whole_static_libs: [
+        "libdapparamcache_yasvara",
+    ],
+    shared_libs: [
+        "libdapparamstorage_yasvara",
+    ],
+    srcs: [
+        "src/DecConfig.cpp",
+    ],
+}

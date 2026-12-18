@@ -25,3 +25,6 @@ allow yasvara_alsd sysfs:lnk_file read;
 # Read-only factory calibration (/mnt/vendor/persist/sensors/lightSensorCali.json)
 allow yasvara_alsd mnt_vendor_file:dir search;
 r_dir_file(yasvara_alsd, vendor_persist_sensors_file)
+
+# Allow libqsh.so inside yasvara-alsd to read persist.vendor.sensors.* debug props
+get_prop(yasvara_alsd, vendor_sensors_prop)

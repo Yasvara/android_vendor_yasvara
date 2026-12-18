@@ -6,13 +6,13 @@
 //! reaps; the caller going away is an EOF on the connection, answered with SIGHUP and, after the
 //! grace period, SIGKILL.
 
-use std::collections::HashMap;
 use std::os::unix::io::RawFd;
 use std::time::Instant;
 
 use yasvara_root_proto::{Frame, Reason, RF_INTERACTIVE};
 
 use crate::session::{self, Admitted, Caller, GrantView, HUP_GRACE};
+use crate::sys::FastMap;
 use crate::{spawn, sys, Config};
 
 /// epoll tokens of session connections carry this tag above the fd.
@@ -29,8 +29,8 @@ struct Live {
 
 #[derive(Default)]
 pub struct Lives {
-    by_pid: HashMap<libc::pid_t, Live>,
-    by_conn: HashMap<RawFd, libc::pid_t>,
+    by_pid: FastMap<libc::pid_t, Live>,
+    by_conn: FastMap<RawFd, libc::pid_t>,
 }
 
 impl Lives {

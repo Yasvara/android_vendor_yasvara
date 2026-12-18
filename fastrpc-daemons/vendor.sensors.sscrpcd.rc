@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+
+service vendor.sensors /vendor/bin/sscrpcd sensorspd adsp
+    class early_hal
+    user system
+    group system wakelock
+    capabilities BLOCK_SUSPEND
+    shutdown critical
+    disabled

@@ -57,12 +57,46 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
+#[inline]
+fn find_nul(tail: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = tail.len();
+        let ptr = tail.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes within `tail`;
+        // `vld1q_u8` supports unaligned loads and NEON is baseline on AArch64.
+        unsafe {
+            let zero = vdupq_n_u8(0);
+            while i + 16 <= len {
+                let v = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(v, zero);
+                let shrn = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(shrn));
+                if mask != 0 {
+                    return Some(i + ((mask.trailing_zeros() >> 2) as usize));
+                }
+                i += 16;
+            }
+        }
+        return tail[i..].iter().position(|&b| b == 0).map(|p| i + p);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        tail.iter().position(|&b| b == 0)
+    }
+}
+
 fn cstr_slice(buf: &[u8], off: usize) -> Option<&[u8]> {
     if off >= buf.len() {
         return None;
     }
     let tail = &buf[off..];
-    let end = tail.iter().position(|&b| b == 0)?;
+    let end = find_nul(tail)?;
     Some(&tail[..end])
 }
 

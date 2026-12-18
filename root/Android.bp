@@ -21,9 +21,9 @@ license {
 // tests run on the host (vendor/yasvara/tests/root/host_e2e.sh).
 rust_library {
     name: "libyasvara_root_proto",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_root_proto",
     srcs: ["proto/src/lib.rs"],
-    edition: "2021",
     host_supported: true,
 }
 
@@ -37,8 +37,8 @@ rust_library {
 // Zygote projects it as /system/xbin/su inside the mount namespace of an enrolled app only.
 rust_binary {
     name: "yasvara_rootd",
+    defaults: ["yasvara_hw_rust_defaults"],
     srcs: ["rootd/src/main.rs"],
-    edition: "2021",
     rustlibs: [
         "libyasvara_root_proto",
         "libyasvara_integrity_core",
@@ -51,8 +51,8 @@ rust_binary {
 
 rust_binary {
     name: "yasvara_su",
+    defaults: ["yasvara_hw_rust_defaults"],
     srcs: ["su/src/main.rs"],
-    edition: "2021",
     rustlibs: [
         "libyasvara_root_proto",
         "liblibc",

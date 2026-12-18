@@ -330,27 +330,137 @@ impl Surface {
     }
 }
 
+/// RFC 1950 Adler-32 with deferred modulo (`NMAX = 5552`) and ARM64 NEON 16-byte accumulation.
 fn adler32(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
+    const NMAX: usize = 5552;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
-    for &byte in data {
-        a = (a + byte as u32) % MOD;
-        b = (b + a) % MOD;
+
+    for chunk in data.chunks(NMAX) {
+        let mut i = 0usize;
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{
+                vaddlvq_u16, vaddlvq_u8, vget_high_u8, vget_low_u8, vld1_u8, vld1q_u8, vmlal_u8,
+                vmull_u8,
+            };
+            const WEIGHTS_LO: [u8; 8] = [16, 15, 14, 13, 12, 11, 10, 9];
+            const WEIGHTS_HI: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+            // SAFETY: `i + 16 <= chunk.len()`, NEON (ASIMD) is mandatory on AArch64,
+            // and `chunk.len() <= 5552` guarantees zero u32 overflow before modulo reduction.
+            unsafe {
+                let w_lo = vld1_u8(WEIGHTS_LO.as_ptr());
+                let w_hi = vld1_u8(WEIGHTS_HI.as_ptr());
+                while i + 16 <= chunk.len() {
+                    let v = vld1q_u8(chunk.as_ptr().add(i));
+                    let sum_b = vaddlvq_u8(v) as u32;
+                    let prod =
+                        vmlal_u8(vmull_u8(vget_low_u8(v), w_lo), vget_high_u8(v), w_hi);
+                    let weighted = vaddlvq_u16(prod);
+                    b += a * 16 + weighted;
+                    a += sum_b;
+                    i += 16;
+                }
+            }
+        }
+        while i < chunk.len() {
+            a += chunk[i] as u32;
+            b += a;
+            i += 1;
+        }
+        a %= MOD;
+        b %= MOD;
     }
     (b << 16) | a
 }
 
-fn crc32_png(kind: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in kind.iter().chain(data.iter()) {
-        crc ^= byte as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+#[inline]
+fn crc32_ieee_update(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: `crc` target feature is statically enabled at compile time.
+        unsafe { crc32_ieee_aarch64(crc, data) }
     }
-    !crc
+    #[cfg(all(target_arch = "aarch64", not(target_feature = "crc")))]
+    {
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            // SAFETY: CPU feature `crc` verified via runtime detection.
+            return unsafe { crc32_ieee_aarch64(crc, data) };
+        }
+        crc32_ieee_scalar(crc, data)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        crc32_ieee_scalar(crc, data)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "crc")]
+unsafe fn crc32_ieee_aarch64(mut crc: u32, data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+    let mut i = 0usize;
+    let n = data.len();
+    while i + 8 <= n {
+        let word = u64::from_le_bytes([
+            data[i],
+            data[i + 1],
+            data[i + 2],
+            data[i + 3],
+            data[i + 4],
+            data[i + 5],
+            data[i + 6],
+            data[i + 7],
+        ]);
+        crc = __crc32d(crc, word);
+        i += 8;
+    }
+    if i + 4 <= n {
+        let word = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
+        crc = __crc32w(crc, word);
+        i += 4;
+    }
+    if i + 2 <= n {
+        let half = u16::from_le_bytes([data[i], data[i + 1]]);
+        crc = __crc32h(crc, half);
+        i += 2;
+    }
+    if i < n {
+        crc = __crc32b(crc, data[i]);
+    }
+    crc
+}
+
+#[cfg(any(not(all(target_arch = "aarch64", target_feature = "crc")), test))]
+fn crc32_ieee_scalar(mut crc: u32, data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut t = [0u32; 256];
+        let mut i = 0usize;
+        while i < 256 {
+            let mut c = i as u32;
+            let mut k = 0;
+            while k < 8 {
+                c = if c & 1 != 0 {
+                    0xEDB8_8320u32 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
+                k += 1;
+            }
+            t[i] = c;
+            i += 1;
+        }
+        t
+    };
+    for &byte in data {
+        crc = TABLE[((crc as u8) ^ byte) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn crc32_png(kind: &[u8; 4], data: &[u8]) -> u32 {
+    !crc32_ieee_update(crc32_ieee_update(0xFFFF_FFFFu32, kind), data)
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {

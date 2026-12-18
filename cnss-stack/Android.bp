@@ -1,0 +1,58 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Full-Rust OSS replacement for Qualcomm cnss-daemon.
+// Pure-Rust AF_QIPCRTR (0x042E) + Generic Netlink (cnss-genl, nl80211, cld80211)
+// + NETLINK_ROUTE gateway monitor — zero libnl / libcld80211 C dependencies.
+//
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/wlan",
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "cnss-daemon_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "cnss_daemon",
+    stem: "cnss-daemon",
+    overrides: [
+        "cnss-daemon",
+    ],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    shared_libs: ["liblog"],
+}
+
+rust_test {
+    name: "cnss_daemon_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "cnss_daemon_test",
+    host_supported: true,
+    vendor: true,
+    prefer_rlib: true,
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    target: {
+        android: {
+            shared_libs: ["liblog"],
+        },
+    },
+    test_suites: ["general-tests"],
+}

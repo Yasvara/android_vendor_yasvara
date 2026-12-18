@@ -1,0 +1,21 @@
+{
+    global:
+        RIL_Init;
+        ril_service_name;
+        xiaomi_qcril_init;
+        qcril_reqlist_query_by_req_id;
+        _Z12QCRIL_dbInitv;
+        _Z26QCRIL_setProcessInstanceIdi;
+        _Z29qcril_get_current_radio_statev;
+        _Z32qcril_qmi_client_get_user_handle23qcril_qmi_client_e_type;
+        _Z36qcril_qmi_nas_get_cell_info_list_nclNSt3__110shared_ptrI32RilRequestGetCellInfoListMessageEE;
+        _Z38qcril_qmi_client_is_client_initialized23qcril_qmi_client_e_type;
+        _Z41qcril_send_empty_payload_request_response24qcril_instance_id_e_typePvP18qcril_dispatch_tag9RIL_Errno;
+        _ZN7oemhook5utils19constructOemHookRawEPjiPhj;
+        _ZN7oemhook5utils20decodeGenericRequestEPKhjRtS3_RPhRj;
+        _ZN7oemhook5utils28encodeGenericResponsePayLoadEPKhjttR9RIL_ErrnoRPhRj;
+        yasvara_nr_*;
+
+    local:
+        *;
+};

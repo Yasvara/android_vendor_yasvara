@@ -1,0 +1,3828 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+//! C-ABI staticlib bridge combining direct SM8735 QRTR/QMI modem control
+//! (`QMI_IMSA`, `QMI_IMSS`, `QMI_WMS`) with `yasvara-sip` and `yasvara-rtp`
+//! for `imsdaemon_yasvara`'s `yasvara_ims_ipc` AF_UNIX server.
+//!
+//! Wire framing matches `NativeImsBridge.java` (`PROTOCOL_MAGIC = 0x59494D53`,
+//! version `1`, big-endian 24-byte header: `magic | version | slotId | opcode |
+//! token | length`, followed by `length` payload bytes).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+#![allow(clippy::missing_safety_doc)]
+
+use core::ffi::c_void;
+use core::mem::size_of;
+use core::slice;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use yasvara_rtp::{
+    AdaptiveJitterBuffer, ByePacket, ComfortNoisePlc, DtmfGenerator, JitterConfig, RtcpPacket,
+    RtpPacketizer,
+};
+use yasvara_sip::{
+    CallDialog, CallState, ImsRegConfig, ImsRegistration, OutgoingCallParams, PAccessNetworkInfo,
+    RegState, SdpSession, SipMessage, Transport, DEFAULT_IMS_EXPIRES,
+};
+
+// ============================================================================
+// Wire Protocol Constants (1:1 match with NativeImsBridge.java)
+// ============================================================================
+
+/// Wire protocol magic header ("YIMS").
+pub const PROTOCOL_MAGIC: u32 = 0x5949_4D53;
+/// Wire protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+/// Fixed header size in bytes (6 x big-endian u32).
+pub const HEADER_SIZE: usize = 24;
+/// Maximum payload size in bytes (256 KiB).
+pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+
+// Outbound command opcodes (Java YasvaraImsService -> native imsdaemon_yasvara)
+pub const CMD_ENABLE_IMS: u32 = 0x0001;
+pub const CMD_DISABLE_IMS: u32 = 0x0002;
+pub const CMD_RESET_IMS: u32 = 0x0003;
+pub const CMD_UPDATE_CAPABILITIES: u32 = 0x0004;
+pub const CMD_TRIGGER_FULL_REG: u32 = 0x0005;
+pub const CMD_TRIGGER_DEREG: u32 = 0x0006;
+pub const CMD_UPDATE_SIP_DELEGATE_REG: u32 = 0x0007;
+pub const CMD_DEREG_SIP_DELEGATE: u32 = 0x0008;
+
+pub const CMD_CALL_START: u32 = 0x0101;
+pub const CMD_CALL_START_CONF: u32 = 0x0102;
+pub const CMD_CALL_ACCEPT: u32 = 0x0103;
+pub const CMD_CALL_REJECT: u32 = 0x0104;
+pub const CMD_CALL_TERMINATE: u32 = 0x0105;
+pub const CMD_CALL_HOLD: u32 = 0x0106;
+pub const CMD_CALL_RESUME: u32 = 0x0107;
+pub const CMD_CALL_MERGE: u32 = 0x0108;
+pub const CMD_CALL_UPDATE: u32 = 0x0109;
+pub const CMD_CALL_DEFLECT: u32 = 0x010A;
+pub const CMD_CALL_TRANSFER: u32 = 0x010B;
+pub const CMD_CALL_MUTE: u32 = 0x010C;
+pub const CMD_CALL_DTMF: u32 = 0x010D;
+pub const CMD_CALL_USSD: u32 = 0x010E;
+pub const CMD_CALL_RTT: u32 = 0x010F;
+pub const CMD_CALL_RTP_EXT: u32 = 0x0110;
+pub const CMD_CALL_ANBR: u32 = 0x0111;
+pub const CMD_CALL_CONF_PARTICIPANTS: u32 = 0x0112;
+
+pub const CMD_VIDEO_CONTROL: u32 = 0x0201;
+pub const CMD_SMS_SEND: u32 = 0x0301;
+pub const CMD_SMS_ACK: u32 = 0x0302;
+pub const CMD_SMS_ACK_REPORT: u32 = 0x0303;
+pub const CMD_SMS_MEMORY_AVAILABLE: u32 = 0x0304;
+pub const CMD_UT_REQUEST: u32 = 0x0401;
+pub const CMD_SRVCC_EVENT: u32 = 0x0501;
+pub const CMD_SIP_DELEGATE_CREATE: u32 = 0x0601;
+pub const CMD_SIP_DELEGATE_DESTROY: u32 = 0x0602;
+pub const CMD_SIP_DELEGATE_SEND: u32 = 0x0603;
+pub const CMD_TTY_MODE: u32 = 0x0701;
+pub const CMD_TB_CALL_WAITING: u32 = 0x0702;
+
+// Inbound event opcodes (native imsdaemon_yasvara -> Java YasvaraImsService)
+pub const EVT_REG_STATE_CHANGED: u32 = 0x8001;
+pub const EVT_REG_URI_CHANGED: u32 = 0x8002;
+pub const EVT_CAPABILITY_STATUS: u32 = 0x8003;
+pub const EVT_INCOMING_CALL: u32 = 0x8101;
+pub const EVT_CALL_STATE_CHANGED: u32 = 0x8102;
+pub const EVT_SMS_SEND_RESULT: u32 = 0x8301;
+pub const EVT_SMS_RECEIVED: u32 = 0x8302;
+pub const EVT_SMS_STATUS_REPORT: u32 = 0x8303;
+pub const EVT_UT_RESPONSE: u32 = 0x8401;
+pub const EVT_SIP_DELEGATE_MESSAGE: u32 = 0x8601;
+
+// FFI status codes
+pub const YIMS_OK: i32 = 0;
+pub const YIMS_ERR_INVALID_ARG: i32 = -1;
+pub const YIMS_ERR_INVALID_FRAME: i32 = -2;
+pub const YIMS_ERR_UNKNOWN_OPCODE: i32 = -3;
+pub const YIMS_ERR_INTERNAL: i32 = -4;
+
+// Android ImsSmsImplBase send status constants
+pub const IMS_SMS_SEND_STATUS_OK: u32 = 1;
+pub const IMS_SMS_SEND_STATUS_ERROR: u32 = 2;
+pub const IMS_SMS_SEND_STATUS_ERROR_RETRY: u32 = 3;
+pub const IMS_SMS_SEND_STATUS_ERROR_FALLBACK: u32 = 4;
+
+// Android MmTelCapabilities bitmask flags
+pub const MMTEL_CAP_VOICE: u32 = 1 << 0;
+pub const MMTEL_CAP_VIDEO: u32 = 1 << 1;
+pub const MMTEL_CAP_UT: u32 = 1 << 2;
+pub const MMTEL_CAP_SMS: u32 = 1 << 3;
+
+// ============================================================================
+// QRTR / QMI Constants & Wire Codecs (SM8735 Modem Node 0)
+// ============================================================================
+
+pub const AF_QIPCRTR: i32 = 42;
+const SOCK_DGRAM: i32 = 2;
+const SOCK_CLOEXEC: i32 = 0o200_0000;
+
+pub const QRTR_NODE_MODEM: u32 = 0;
+pub const QRTR_NODE_BCAST: u32 = 0xffff_ffff;
+pub const QRTR_PORT_CTRL: u32 = 0xffff_fffe;
+
+const QRTR_TYPE_BYE: u32 = 3;
+const QRTR_TYPE_NEW_SERVER: u32 = 4;
+const QRTR_TYPE_DEL_SERVER: u32 = 5;
+const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
+
+const POLLIN: i16 = 0x0001;
+const POLLOUT: i16 = 0x0004;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+const MSG_TRUNC: i32 = 0x20;
+const MSG_DONTWAIT: i32 = 0x40;
+const EINTR: i32 = 4;
+const EIO: i32 = 5;
+const EBADF: i32 = 9;
+const EAGAIN: i32 = 11;
+const ENODEV: i32 = 19;
+const EMSGSIZE: i32 = 90;
+const ETIMEDOUT: i32 = 110;
+
+// QMI Service IDs (Node 0 / AP CSI)
+pub const QMI_SVC_WMS: u32 = 0x0005;
+pub const QMI_SVC_IMSS: u32 = 0x0012;
+pub const QMI_SVC_IMSA: u32 = 0x0021;
+/// QMI IMS Data Connection Manager (`QMI_IMS_DCM`, 770, IDL v1.22, AP CSI server).
+pub const QMI_SVC_IMS_DCM: u32 = 0x0302;
+
+// QMI SDU Header constants
+pub const QMI_HDR_LEN: usize = 7;
+pub const QMI_CTRL_REQ: u8 = 0x00;
+pub const QMI_CTRL_RESP: u8 = 0x02;
+pub const QMI_CTRL_IND: u8 = 0x04;
+pub const QMI_TLV_RESULT: u8 = 0x02;
+pub const QMI_RESULT_SUCCESS: u16 = 0x0000;
+pub const QMI_ERR_MALFORMED_MSG: u16 = 0x0001;
+
+// QMI_IMSA (0x0021) Message IDs
+pub const QMI_IMSA_GET_REGISTRATION_STATUS: u16 = 0x0020;
+pub const QMI_IMSA_GET_SERVICE_STATUS: u16 = 0x0021;
+pub const QMI_IMSA_IND_REGISTER: u16 = 0x0022;
+pub const QMI_IMSA_REGISTRATION_STATUS_IND: u16 = 0x0023;
+pub const QMI_IMSA_SERVICE_STATUS_IND: u16 = 0x0024;
+pub const QMI_IMSA_BIND_SUBSCRIPTION: u16 = 0x0033;
+
+// QMI_IMSS (0x0012) Message IDs (SM8735 IDL v1.110 verified against lib-imscommon.so / libqcrilNrImsModule.so)
+pub const QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG: u16 = 0x008F;
+pub const QMI_IMSS_GET_IMS_SERVICE_ENABLE_CONFIG: u16 = 0x0090;
+pub const QMI_IMSS_BIND_SUBSCRIPTION: u16 = 0x0098;
+
+// QMI_IMS_DCM (0x0302) Message IDs (SM8735 IDL v1.22 verified against lib-imscommon.so)
+pub const QMI_IMS_DCM_PDP_ACTIVATE: u16 = 0x0020;
+pub const QMI_IMS_DCM_PDP_DEACTIVATE: u16 = 0x0021;
+pub const QMI_IMS_DCM_GET_IP_ADDRESS: u16 = 0x0022;
+pub const QMI_IMS_DCM_LINK_ADDR: u16 = 0x0023;
+
+// QMI_WMS (0x0005) Message IDs
+pub const QMI_WMS_SET_EVENT_REPORT: u16 = 0x0001;
+pub const QMI_WMS_EVENT_REPORT_IND: u16 = 0x0001;
+pub const QMI_WMS_RAW_SEND: u16 = 0x0020;
+pub const QMI_WMS_SEND_ACK: u16 = 0x0037;
+pub const QMI_WMS_IND_REGISTER: u16 = 0x0047;
+pub const QMI_WMS_BIND_SUBSCRIPTION_IMS: u16 = 0x004C;
+
+pub const WMS_FORMAT_GW_PP: u8 = 0x06;
+pub const WMS_DOMAIN_GW: u8 = 0x01;
+
+const QRTR_LOOKUP_TIMEOUT_MS: i32 = 500;
+const QMI_RPC_TIMEOUT_MS: i32 = 3_000;
+const QMI_WMS_SEND_TIMEOUT_MS: i32 = 15_000;
+const QMI_IND_POLL_TIMEOUT_MS: i32 = 200;
+const QMI_RX_BUF_SIZE: usize = 2048;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SockAddrQrtr {
+    pub sq_family: u16,
+    pub sq_node: u32,
+    pub sq_port: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct QrtrEndpoint {
+    pub service: u32,
+    pub instance: u32,
+    pub node: u32,
+    pub port: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+extern "C" {
+    fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
+    #[cfg(target_os = "android")]
+    fn bind(sockfd: i32, addr: *const c_void, addrlen: u32) -> i32;
+    fn getsockname(sockfd: i32, addr: *mut c_void, addrlen: *mut u32) -> i32;
+    fn sendto(
+        sockfd: i32,
+        buf: *const u8,
+        len: usize,
+        flags: i32,
+        dest_addr: *const SockAddrQrtr,
+        addrlen: u32,
+    ) -> isize;
+    fn recvfrom(
+        sockfd: i32,
+        buf: *mut u8,
+        len: usize,
+        flags: i32,
+        src_addr: *mut SockAddrQrtr,
+        addrlen: *mut u32,
+    ) -> isize;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __android_log_write(prio: i32, tag: *const u8, text: *const u8) -> i32;
+}
+
+fn ims_log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        let mut buf = Vec::with_capacity(msg.len() + 1);
+        buf.extend_from_slice(msg.as_bytes());
+        buf.push(0);
+        unsafe {
+            __android_log_write(4, b"yasvara_ims\0".as_ptr(), buf.as_ptr());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = msg;
+    }
+}
+
+#[cfg(target_os = "android")]
+extern "C" {
+    fn __errno() -> *mut i32;
+}
+
+#[cfg(not(target_os = "android"))]
+extern "C" {
+    fn __errno_location() -> *mut i32;
+}
+
+#[inline]
+fn last_errno() -> i32 {
+    #[cfg(target_os = "android")]
+    unsafe {
+        *__errno()
+    }
+    #[cfg(not(target_os = "android"))]
+    unsafe {
+        *__errno_location()
+    }
+}
+
+fn poll_fd(fd: i32, events: i16, timeout_ms: i32) -> Result<bool, i32> {
+    if fd < 0 {
+        return Err(EBADF);
+    }
+    loop {
+        let mut pfd = PollFd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let ready = unsafe { poll(&mut pfd, 1, timeout_ms) };
+        if ready < 0 {
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            return Err(err);
+        }
+        if ready == 0 {
+            return Ok(false);
+        }
+        if (pfd.revents & POLLNVAL) != 0 {
+            return Err(EBADF);
+        }
+        if (pfd.revents & (POLLERR | POLLHUP)) != 0 && (pfd.revents & events) == 0 {
+            return Err(EIO);
+        }
+        return Ok((pfd.revents & events) != 0);
+    }
+}
+
+fn build_qrtr_lookup_pkt(service: u32, instance: u32) -> [u8; 20] {
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&QRTR_TYPE_NEW_LOOKUP.to_le_bytes());
+    out[4..8].copy_from_slice(&service.to_le_bytes());
+    out[8..12].copy_from_slice(&instance.to_le_bytes());
+    out
+}
+
+fn parse_qrtr_ctrl_pkt(buf: &[u8]) -> Option<(u32, QrtrEndpoint)> {
+    if buf.len() < 20 {
+        return None;
+    }
+    let cmd = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let service = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    let instance = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+    let node = u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]);
+    let port = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    Some((
+        cmd,
+        QrtrEndpoint {
+            service,
+            instance,
+            node,
+            port,
+        },
+    ))
+}
+
+/// Live `AF_QIPCRTR` datagram socket bound to a discovered QMI service endpoint.
+pub struct QrtrServiceClient {
+    fd: i32,
+    local_node: u32,
+    endpoint: QrtrEndpoint,
+    next_txn_id: u16,
+}
+
+impl Drop for QrtrServiceClient {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe {
+                close(self.fd);
+            }
+            self.fd = -1;
+        }
+    }
+}
+
+impl QrtrServiceClient {
+    /// Open an `AF_QIPCRTR` socket and discover `service` (preferring Node 0 modem).
+    pub fn open_and_discover(service: u32) -> Result<Self, i32> {
+        let fd = unsafe { socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Err(last_errno());
+        }
+
+        let mut bound = SockAddrQrtr::default();
+        let mut bound_len = size_of::<SockAddrQrtr>() as u32;
+        let local_node = if unsafe {
+            getsockname(
+                fd,
+                (&mut bound as *mut SockAddrQrtr).cast::<c_void>(),
+                &mut bound_len,
+            )
+        } == 0
+            && bound.sq_node != 0
+        {
+            bound.sq_node
+        } else {
+            QRTR_NODE_BCAST
+        };
+
+        let mut client = Self {
+            fd,
+            local_node,
+            endpoint: QrtrEndpoint::default(),
+            next_txn_id: 1,
+        };
+
+        let lookup = build_qrtr_lookup_pkt(service, 0);
+        let ctrl_dest = SockAddrQrtr {
+            sq_family: AF_QIPCRTR as u16,
+            sq_node: client.local_node,
+            sq_port: QRTR_PORT_CTRL,
+        };
+        client.send_raw(&ctrl_dest, &lookup)?;
+
+        let mut buf = [0u8; 512];
+        let mut best: Option<QrtrEndpoint> = None;
+        for _ in 0..32 {
+            match client.recv_with_timeout(&mut buf, QRTR_LOOKUP_TIMEOUT_MS) {
+                Ok((len, src)) => {
+                    if src.sq_port == QRTR_PORT_CTRL {
+                        if let Some((QRTR_TYPE_NEW_SERVER, ep)) = parse_qrtr_ctrl_pkt(&buf[..len]) {
+                            if ep.service == 0 && ep.instance == 0 && ep.node == 0 && ep.port == 0 {
+                                break;
+                            }
+                            if ep.service == service {
+                                if ep.node == QRTR_NODE_MODEM {
+                                    best = Some(ep);
+                                } else if best.is_none() {
+                                    best = Some(ep);
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(ETIMEDOUT) => break,
+                Err(e) => return Err(e),
+            }
+        }
+
+        let ep = best.ok_or(ENODEV)?;
+        client.endpoint = ep;
+        Ok(client)
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.fd
+    }
+
+    pub fn alloc_txn_id(&mut self) -> u16 {
+        let txn = self.next_txn_id;
+        self.next_txn_id = self.next_txn_id.wrapping_add(1);
+        if self.next_txn_id == 0 {
+            self.next_txn_id = 1;
+        }
+        txn
+    }
+
+    fn send_raw(&self, dest: &SockAddrQrtr, payload: &[u8]) -> Result<(), i32> {
+        if self.fd < 0 {
+            return Err(EBADF);
+        }
+        let mut retries = 0usize;
+        loop {
+            let sent = unsafe {
+                sendto(
+                    self.fd,
+                    payload.as_ptr(),
+                    payload.len(),
+                    MSG_DONTWAIT,
+                    dest,
+                    size_of::<SockAddrQrtr>() as u32,
+                )
+            };
+            if sent >= 0 {
+                return Ok(());
+            }
+            let err = last_errno();
+            if err == EINTR {
+                continue;
+            }
+            if err == EAGAIN && retries < 4 {
+                retries += 1;
+                let _ = poll_fd(self.fd, POLLOUT, 50)?;
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    pub fn send_qmi(&self, frame: &[u8]) -> Result<(), i32> {
+        let dest = SockAddrQrtr {
+            sq_family: AF_QIPCRTR as u16,
+            sq_node: self.endpoint.node,
+            sq_port: self.endpoint.port,
+        };
+        self.send_raw(&dest, frame)
+    }
+
+    pub fn recv_nonblocking(&self, buf: &mut [u8]) -> Result<(usize, SockAddrQrtr), i32> {
+        if self.fd < 0 {
+            return Err(EBADF);
+        }
+        loop {
+            let mut src = SockAddrQrtr::default();
+            let mut addrlen = size_of::<SockAddrQrtr>() as u32;
+            let recvd = unsafe {
+                recvfrom(
+                    self.fd,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    MSG_DONTWAIT | MSG_TRUNC,
+                    &mut src,
+                    &mut addrlen,
+                )
+            };
+            if recvd < 0 {
+                let err = last_errno();
+                if err == EINTR {
+                    continue;
+                }
+                if err == EAGAIN {
+                    return Err(ETIMEDOUT);
+                }
+                return Err(err);
+            }
+            let len = recvd as usize;
+            if len > buf.len() {
+                return Err(EMSGSIZE);
+            }
+            return Ok((len, src));
+        }
+    }
+
+    pub fn recv_with_timeout(
+        &self,
+        buf: &mut [u8],
+        timeout_ms: i32,
+    ) -> Result<(usize, SockAddrQrtr), i32> {
+        if !poll_fd(self.fd, POLLIN, timeout_ms)? {
+            return Err(ETIMEDOUT);
+        }
+        self.recv_nonblocking(buf)
+    }
+
+    /// Send a QMI request and wait for the matching `(QMI_CTRL_RESP, expected_msg_id, expected_txn)`.
+    /// Any unsolicited indications arriving during the wait are collected in `indications`.
+    pub fn rpc(
+        &self,
+        frame: &[u8],
+        expected_msg_id: u16,
+        expected_txn: u16,
+        timeout_ms: i32,
+        indications: &mut Vec<(QmiHeader, Vec<u8>)>,
+    ) -> Result<Vec<u8>, i32> {
+        self.send_qmi(frame)?;
+        let mut buf = [0u8; QMI_RX_BUF_SIZE];
+        let mut remaining_polls = 32usize;
+        while remaining_polls > 0 {
+            remaining_polls -= 1;
+            let (len, src) = self.recv_with_timeout(&mut buf, timeout_ms)?;
+            if src.sq_port == QRTR_PORT_CTRL {
+                if let Some((cmd, _)) = parse_qrtr_ctrl_pkt(&buf[..len]) {
+                    if cmd == QRTR_TYPE_DEL_SERVER || cmd == QRTR_TYPE_BYE {
+                        return Err(ENODEV);
+                    }
+                }
+                continue;
+            }
+            let Some((hdr, payload)) = decode_qmi_frame(&buf[..len]) else {
+                continue;
+            };
+            if hdr.ctrl_flags == QMI_CTRL_IND {
+                indications.push((hdr, payload.to_vec()));
+                continue;
+            }
+            if hdr.ctrl_flags == QMI_CTRL_RESP
+                && hdr.msg_id == expected_msg_id
+                && hdr.txn_id == expected_txn
+            {
+                return Ok(payload.to_vec());
+            }
+        }
+        Err(ETIMEDOUT)
+    }
+}
+
+// ============================================================================
+// QMI Header & TLV Codecs
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QmiHeader {
+    pub ctrl_flags: u8,
+    pub txn_id: u16,
+    pub msg_id: u16,
+    pub tlv_len: u16,
+}
+
+impl QmiHeader {
+    pub fn decode(buf: &[u8]) -> Option<Self> {
+        if buf.len() < QMI_HDR_LEN {
+            return None;
+        }
+        Some(Self {
+            ctrl_flags: buf[0],
+            txn_id: u16::from_le_bytes([buf[1], buf[2]]),
+            msg_id: u16::from_le_bytes([buf[3], buf[4]]),
+            tlv_len: u16::from_le_bytes([buf[5], buf[6]]),
+        })
+    }
+}
+
+pub fn decode_qmi_frame(frame: &[u8]) -> Option<(QmiHeader, &[u8])> {
+    let hdr = QmiHeader::decode(frame)?;
+    let end = QMI_HDR_LEN.checked_add(hdr.tlv_len as usize)?;
+    if frame.len() < end {
+        return None;
+    }
+    Some((hdr, &frame[QMI_HDR_LEN..end]))
+}
+
+pub struct TlvBuilder {
+    buf: Vec<u8>,
+}
+
+impl TlvBuilder {
+    pub fn new(ctrl_flags: u8, txn_id: u16, msg_id: u16, cap: usize) -> Self {
+        let mut buf = Vec::with_capacity(QMI_HDR_LEN + cap);
+        buf.push(ctrl_flags);
+        buf.extend_from_slice(&txn_id.to_le_bytes());
+        buf.extend_from_slice(&msg_id.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        Self { buf }
+    }
+
+    pub fn new_request(txn_id: u16, msg_id: u16, cap: usize) -> Self {
+        Self::new(QMI_CTRL_REQ, txn_id, msg_id, cap)
+    }
+
+    pub fn push_raw(&mut self, tag: u8, val: &[u8]) {
+        self.buf.push(tag);
+        self.buf.extend_from_slice(&(val.len() as u16).to_le_bytes());
+        self.buf.extend_from_slice(val);
+    }
+
+    pub fn push_u8(&mut self, tag: u8, val: u8) {
+        self.push_raw(tag, &[val]);
+    }
+
+    pub fn push_u16(&mut self, tag: u8, val: u16) {
+        self.push_raw(tag, &val.to_le_bytes());
+    }
+
+    pub fn push_u32(&mut self, tag: u8, val: u32) {
+        self.push_raw(tag, &val.to_le_bytes());
+    }
+
+    pub fn finish(mut self) -> Vec<u8> {
+        let tlv_len = (self.buf.len() - QMI_HDR_LEN) as u16;
+        let len_bytes = tlv_len.to_le_bytes();
+        self.buf[5] = len_bytes[0];
+        self.buf[6] = len_bytes[1];
+        self.buf
+    }
+}
+
+pub struct TlvIter<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> TlvIter<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+}
+
+impl<'a> Iterator for TlvIter<'a> {
+    type Item = (u8, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.offset + 3 > self.data.len() {
+            return None;
+        }
+        let tag = self.data[self.offset];
+        let len = u16::from_le_bytes([self.data[self.offset + 1], self.data[self.offset + 2]])
+            as usize;
+        let start = self.offset + 3;
+        let end = start.checked_add(len)?;
+        if end > self.data.len() {
+            return None;
+        }
+        self.offset = end;
+        Some((tag, &self.data[start..end]))
+    }
+}
+
+pub fn find_tlv<'a>(payload: &'a [u8], target_tag: u8) -> Option<&'a [u8]> {
+    TlvIter::new(payload).find_map(|(tag, val)| (tag == target_tag).then_some(val))
+}
+
+pub fn parse_qmi_result(payload: &[u8]) -> Option<(u16, u16)> {
+    let v = find_tlv(payload, QMI_TLV_RESULT)?;
+    if v.len() < 4 {
+        return None;
+    }
+    Some((
+        u16::from_le_bytes([v[0], v[1]]),
+        u16::from_le_bytes([v[2], v[3]]),
+    ))
+}
+
+fn read_u8(buf: &[u8], off: usize) -> Option<u8> {
+    buf.get(off).copied()
+}
+
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let s = buf.get(off..off.checked_add(2)?)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let s = buf.get(off..off.checked_add(4)?)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn decode_utf8_trimmed(bytes: &[u8]) -> String {
+    let trimmed = match bytes.iter().position(|&b| b == 0) {
+        Some(pos) => &bytes[..pos],
+        None => bytes,
+    };
+    String::from_utf8_lossy(trimmed).into_owned()
+}
+
+fn result_ok_or_absent(payload: &[u8]) -> bool {
+    match parse_qmi_result(payload) {
+        Some((res, _)) => res == QMI_RESULT_SUCCESS,
+        None => true,
+    }
+}
+
+// ============================================================================
+// QMI_IMSA (0x0021) / QMI_IMSS (0x0012) / QMI_WMS (0x0005) Codecs
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ImsaRegStatus {
+    #[default]
+    NotRegistered = 0,
+    Registering = 1,
+    Registered = 2,
+    LimitedRegistered = 3,
+}
+
+impl ImsaRegStatus {
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::Registering,
+            2 => Self::Registered,
+            3 => Self::LimitedRegistered,
+            _ => Self::NotRegistered,
+        }
+    }
+
+    pub const fn to_sip_reg_state(self) -> RegState {
+        match self {
+            Self::NotRegistered => RegState::Unregistered,
+            Self::Registering => RegState::RegisteringInitial,
+            Self::Registered | Self::LimitedRegistered => RegState::Registered,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRegistered => "UNREGISTERED",
+            Self::Registering => "REGISTERING",
+            Self::Registered | Self::LimitedRegistered => "REGISTERED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ImsaServiceState {
+    #[default]
+    NoService = 0,
+    LimitedService = 1,
+    FullService = 2,
+}
+
+impl ImsaServiceState {
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            1 => Self::LimitedService,
+            2 => Self::FullService,
+            _ => Self::NoService,
+        }
+    }
+
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::LimitedService | Self::FullService)
+    }
+}
+
+/// Qualcomm `imsa_service_rat_enum_v01` (verified live on SM8735 MPSS):
+/// - `0 = IMSA_WLAN_V01`
+/// - `1 = IMSA_WWAN_V01` (LTE / NR cellular)
+/// - `2 = IMSA_IWLAN_V01`
+/// - `3 = IMSA_C_IWLAN_V01` (Cross-SIM)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
+pub enum ImsaRatType {
+    Wlan = 0,
+    Wwan = 1,
+    Iwlan = 2,
+    CrossSim = 3,
+    #[default]
+    Unknown = 0xFF,
+}
+
+impl ImsaRatType {
+    pub const fn from_u32(v: u32) -> Self {
+        match v {
+            0 => Self::Wlan,
+            1 => Self::Wwan,
+            2 => Self::Iwlan,
+            3 => Self::CrossSim,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Maps to Android `ImsRegistrationImplBase.ImsRegistrationTech`:
+    /// `0 = LTE`, `1 = IWLAN`, `2 = CROSS_SIM`, `-1 = NONE`.
+    pub const fn to_android_reg_tech(self) -> i32 {
+        match self {
+            Self::Wwan => 0,
+            Self::Wlan | Self::Iwlan => 1,
+            Self::CrossSim => 2,
+            Self::Unknown => -1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ImsaRegistrationInfo {
+    pub status: ImsaRegStatus,
+    pub error_code: Option<u16>,
+    pub error_string: Option<String>,
+    pub network: ImsaRatType,
+    pub p_associated_uris: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImsaServiceInfo {
+    pub sms_status: Option<ImsaServiceState>,
+    pub voip_status: Option<ImsaServiceState>,
+    pub vt_status: Option<ImsaServiceState>,
+    pub ut_status: Option<ImsaServiceState>,
+    pub sms_rat: Option<ImsaRatType>,
+    pub voip_rat: Option<ImsaRatType>,
+    pub vt_rat: Option<ImsaRatType>,
+    pub ut_rat: Option<ImsaRatType>,
+}
+
+impl ImsaServiceInfo {
+    /// Merge non-None fields from a partial `QMI_IMSA_SERVICE_STATUS_IND (0x0024)`
+    /// or `GET_SERVICE_STATUS (0x0021)` update so omitted TLVs do not wipe active
+    /// capabilities (e.g. UT).
+    pub fn merge_from(&mut self, other: &Self) {
+        if other.sms_status.is_some() {
+            self.sms_status = other.sms_status;
+        }
+        if other.voip_status.is_some() {
+            self.voip_status = other.voip_status;
+        }
+        if other.vt_status.is_some() {
+            self.vt_status = other.vt_status;
+        }
+        if other.ut_status.is_some() {
+            self.ut_status = other.ut_status;
+        }
+        if other.sms_rat.is_some() {
+            self.sms_rat = other.sms_rat;
+        }
+        if other.voip_rat.is_some() {
+            self.voip_rat = other.voip_rat;
+        }
+        if other.vt_rat.is_some() {
+            self.vt_rat = other.vt_rat;
+        }
+        if other.ut_rat.is_some() {
+            self.ut_rat = other.ut_rat;
+        }
+    }
+
+    /// Converts modem-reported service states to Android `MmTelCapabilities` bitmask.
+    pub fn to_mmtel_caps_mask(&self) -> u32 {
+        let mut mask = 0u32;
+        if self.voip_status.is_some_and(ImsaServiceState::is_available) {
+            mask |= MMTEL_CAP_VOICE;
+        }
+        if self.vt_status.is_some_and(ImsaServiceState::is_available) {
+            mask |= MMTEL_CAP_VIDEO;
+        }
+        if self.ut_status.is_some_and(ImsaServiceState::is_available) {
+            mask |= MMTEL_CAP_UT;
+        }
+        if self.sms_status.is_some_and(ImsaServiceState::is_available) {
+            mask |= MMTEL_CAP_SMS;
+        }
+        mask
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ImssServiceEnableConfig {
+    pub ims_service_enable: Option<bool>,
+    pub volte_enabled: Option<bool>,
+    pub vilte_enabled: Option<bool>,
+    pub mobile_data_enabled: Option<bool>,
+    pub wifi_calling_enabled: Option<bool>,
+    pub ut_enabled: Option<bool>,
+    pub smsoip_enabled: Option<bool>,
+    pub vonr_enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WmsRawSendResp {
+    pub qmi_result: u16,
+    pub qmi_error: u16,
+    pub message_id: Option<u16>,
+    pub rp_cause: Option<u16>,
+    pub tp_cause: Option<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WmsMtSms {
+    pub ack_needed: bool,
+    pub sms_on_ims: bool,
+    pub transaction_id: u32,
+    pub format: u8,
+    pub raw_pdu: Vec<u8>,
+}
+
+/// `QMI_IMSA_BIND_SUBSCRIPTION (0x0033)`: `TLV 0x10 u32 LE = slot`.
+pub fn encode_imsa_bind_subscription(txn: u16, slot: u32) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_IMSA_BIND_SUBSCRIPTION, 8);
+    b.push_u32(0x10, slot);
+    b.finish()
+}
+
+/// `QMI_IMSA_IND_REGISTER (0x0022)`: subscribe to reg, service, handover, PDP indications.
+pub fn encode_imsa_ind_register(txn: u16) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_IMSA_IND_REGISTER, 16);
+    b.push_u8(0x10, 1); // reg_status_config
+    b.push_u8(0x11, 1); // service_status_config
+    b.push_u8(0x12, 1); // rat_handover_config
+    b.push_u8(0x13, 1); // pdp_status_config
+    b.finish()
+}
+
+/// `QMI_IMSA_GET_REGISTRATION_STATUS (0x0020)`.
+pub fn encode_imsa_get_registration_status(txn: u16) -> Vec<u8> {
+    TlvBuilder::new_request(txn, QMI_IMSA_GET_REGISTRATION_STATUS, 0).finish()
+}
+
+/// `QMI_IMSA_GET_SERVICE_STATUS (0x0021)`.
+pub fn encode_imsa_get_service_status(txn: u16) -> Vec<u8> {
+    TlvBuilder::new_request(txn, QMI_IMSA_GET_SERVICE_STATUS, 0).finish()
+}
+
+/// Decode `QMI_IMSA` `p_associated_uri` TLV (`u8 count`, then `count` entries
+/// of `u8 uri_len` + ASCII/UTF-8 SIP/tel URI bytes).
+fn decode_imsa_p_associated_uris(val: &[u8]) -> Vec<String> {
+    if val.is_empty() {
+        return Vec::new();
+    }
+    let count = val[0] as usize;
+    let mut off = 1usize;
+    let mut out = Vec::with_capacity(count.min(8));
+    for _ in 0..count {
+        if off >= val.len() {
+            break;
+        }
+        let len = val[off] as usize;
+        off += 1;
+        if off + len > val.len() {
+            break;
+        }
+        let uri = decode_utf8_trimmed(&val[off..off + len]);
+        if !uri.is_empty() {
+            out.push(uri);
+        }
+        off += len;
+    }
+    out
+}
+
+/// Decode `QMI_IMSA_GET_REGISTRATION_STATUS (0x0020)` response payload.
+pub fn decode_imsa_get_registration_status_resp(payload: &[u8]) -> Option<ImsaRegistrationInfo> {
+    if !result_ok_or_absent(payload) {
+        return None;
+    }
+    let mut legacy_reg: Option<bool> = None;
+    let mut explicit_status: Option<ImsaRegStatus> = None;
+    let mut error_code: Option<u16> = None;
+    let mut error_string: Option<String> = None;
+    let mut network = ImsaRatType::Unknown;
+    let mut p_associated_uris = Vec::new();
+
+    for (tag, val) in TlvIter::new(payload) {
+        match tag {
+            0x10 => legacy_reg = read_u8(val, 0).map(|b| b != 0),
+            0x11 => error_code = read_u16_le(val, 0),
+            0x12 => explicit_status = read_u32_le(val, 0).map(ImsaRegStatus::from_u32),
+            0x13 => {
+                let s = decode_utf8_trimmed(val);
+                if !s.is_empty() {
+                    error_string = Some(s);
+                }
+            }
+            0x14 => {
+                if let Some(rat) = read_u32_le(val, 0) {
+                    network = ImsaRatType::from_u32(rat);
+                }
+            }
+            0x15 => {
+                p_associated_uris = decode_imsa_p_associated_uris(val);
+            }
+            _ => {}
+        }
+    }
+
+    let status = match explicit_status {
+        Some(s) => s,
+        None => match legacy_reg? {
+            true => ImsaRegStatus::Registered,
+            false => ImsaRegStatus::NotRegistered,
+        },
+    };
+
+    Some(ImsaRegistrationInfo {
+        status,
+        error_code,
+        error_string,
+        network,
+        p_associated_uris,
+    })
+}
+
+/// Decode `QMI_IMSA_REGISTRATION_STATUS_IND (0x0023)` indication payload.
+pub fn decode_imsa_registration_status_ind(payload: &[u8]) -> Option<ImsaRegistrationInfo> {
+    let mut legacy_reg: Option<bool> = None;
+    let mut explicit_status: Option<ImsaRegStatus> = None;
+    let mut error_code: Option<u16> = None;
+    let mut error_string: Option<String> = None;
+    let mut network = ImsaRatType::Unknown;
+    let mut p_associated_uris = Vec::new();
+
+    for (tag, val) in TlvIter::new(payload) {
+        match tag {
+            0x01 => legacy_reg = read_u8(val, 0).map(|b| b != 0),
+            0x10 => error_code = read_u16_le(val, 0),
+            0x11 => explicit_status = read_u32_le(val, 0).map(ImsaRegStatus::from_u32),
+            0x12 => {
+                let s = decode_utf8_trimmed(val);
+                if !s.is_empty() {
+                    error_string = Some(s);
+                }
+            }
+            0x13 => {
+                if let Some(rat) = read_u32_le(val, 0) {
+                    network = ImsaRatType::from_u32(rat);
+                }
+            }
+            0x14 => {
+                p_associated_uris = decode_imsa_p_associated_uris(val);
+            }
+            _ => {}
+        }
+    }
+
+    let status = match explicit_status {
+        Some(s) => s,
+        None => match legacy_reg? {
+            true => ImsaRegStatus::Registered,
+            false => ImsaRegStatus::NotRegistered,
+        },
+    };
+
+    Some(ImsaRegistrationInfo {
+        status,
+        error_code,
+        error_string,
+        network,
+        p_associated_uris,
+    })
+}
+
+/// Decode `QMI_IMSA_GET_SERVICE_STATUS (0x0021)` response or
+/// `QMI_IMSA_SERVICE_STATUS_IND (0x0024)` indication payload.
+pub fn decode_imsa_service_status(payload: &[u8]) -> Option<ImsaServiceInfo> {
+    if !result_ok_or_absent(payload) {
+        return None;
+    }
+    let mut out = ImsaServiceInfo::default();
+    let mut saw_any = false;
+    for (tag, val) in TlvIter::new(payload) {
+        match tag {
+            0x10 => {
+                out.sms_status = read_u32_le(val, 0).map(ImsaServiceState::from_u32);
+                saw_any = true;
+            }
+            0x11 => {
+                out.voip_status = read_u32_le(val, 0).map(ImsaServiceState::from_u32);
+                saw_any = true;
+            }
+            0x12 => {
+                out.vt_status = read_u32_le(val, 0).map(ImsaServiceState::from_u32);
+                saw_any = true;
+            }
+            0x13 => {
+                out.sms_rat = read_u32_le(val, 0).map(ImsaRatType::from_u32);
+                saw_any = true;
+            }
+            0x14 => {
+                out.voip_rat = read_u32_le(val, 0).map(ImsaRatType::from_u32);
+                saw_any = true;
+            }
+            0x15 => {
+                out.vt_rat = read_u32_le(val, 0).map(ImsaRatType::from_u32);
+                saw_any = true;
+            }
+            0x16 => {
+                out.ut_status = read_u32_le(val, 0).map(ImsaServiceState::from_u32);
+                saw_any = true;
+            }
+            0x17 => {
+                out.ut_rat = read_u32_le(val, 0).map(ImsaRatType::from_u32);
+                saw_any = true;
+            }
+            _ => {}
+        }
+    }
+    if saw_any || parse_qmi_result(payload).is_some() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// `QMI_IMSS_BIND_SUBSCRIPTION (0x0098)`: `TLV 0x01 u32 LE = slot`.
+pub fn encode_imss_bind_subscription(txn: u16, slot: u32) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_IMSS_BIND_SUBSCRIPTION, 8);
+    b.push_u32(0x01, slot);
+    b.finish()
+}
+
+/// `QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG (0x008F)` (SM8735 IDL v1.110).
+///
+/// Verified against `imss_qmi_idl_service_object_v01` in `lib-imscommon.so`:
+/// - `0x10` u8: `voip_service_enabled` (VoLTE)
+/// - `0x11` u8: `vt_service_enabled` (ViLTE)
+/// - `0x12` u8: `mobile_data_enabled`
+/// - `0x14` u8: `wifi_calling_enabled`
+/// - `0x18` u8: `ims_service_enabled`
+/// - `0x19` u8: `ut_enabled`
+/// - `0x1A` u8: `sms_service_enabled` (SMSoIP)
+pub fn encode_imss_set_service_enable_config(txn: u16, cfg: &ImssServiceEnableConfig) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG, 32);
+    if let Some(v) = cfg.volte_enabled {
+        b.push_u8(0x10, u8::from(v));
+    }
+    if let Some(v) = cfg.vilte_enabled {
+        b.push_u8(0x11, u8::from(v));
+    }
+    if let Some(v) = cfg.mobile_data_enabled {
+        b.push_u8(0x12, u8::from(v));
+    }
+    if let Some(v) = cfg.wifi_calling_enabled {
+        b.push_u8(0x14, u8::from(v));
+    }
+    if let Some(v) = cfg.ims_service_enable {
+        b.push_u8(0x18, u8::from(v));
+    }
+    if let Some(v) = cfg.ut_enabled {
+        b.push_u8(0x19, u8::from(v));
+    }
+    if let Some(v) = cfg.smsoip_enabled {
+        b.push_u8(0x1A, u8::from(v));
+    }
+    b.finish()
+}
+
+/// Format a 32-hex-char Linux `/proc/net/if_inet6` address into canonical compressed IPv6 text.
+fn format_proc_ipv6_hex(hex: &str) -> Option<String> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut segs = [0u16; 8];
+    for (i, seg) in segs.iter_mut().enumerate() {
+        *seg = u16::from_str_radix(&hex[i * 4..(i + 1) * 4], 16).ok()?;
+    }
+    let mut best_start = 8usize;
+    let mut best_len = 0usize;
+    let mut cur_start = 8usize;
+    let mut cur_len = 0usize;
+    for (i, &s) in segs.iter().enumerate() {
+        if s == 0 {
+            if cur_len == 0 {
+                cur_start = i;
+            }
+            cur_len += 1;
+            if cur_len > best_len && cur_len >= 2 {
+                best_start = cur_start;
+                best_len = cur_len;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    let mut out = String::with_capacity(40);
+    let mut i = 0usize;
+    while i < 8 {
+        if i == best_start && best_len >= 2 {
+            out.push_str("::");
+            i += best_len;
+            continue;
+        }
+        if i > 0 && !(i == best_start + best_len && best_len >= 2) {
+            out.push(':');
+        }
+        use core::fmt::Write;
+        let _ = write!(&mut out, "{:x}", segs[i]);
+        i += 1;
+    }
+    Some(out)
+}
+
+/// Parse `/proc/net/if_inet6` contents and select the best active global `rmnet_data*` IPv6 address.
+/// Priority:
+/// 1. Non-deprecated permanent (`(flags & 0x20) == 0 && (flags & 0x80) != 0` — WDS-assigned IPv6)
+/// 2. Non-deprecated dynamic (`(flags & 0x20) == 0` — SLAAC)
+/// 3. Any global `rmnet_data*` address
+pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
+    let mut best_perm: Option<(u32, String)> = None;
+    let mut best_non_dep: Option<(u32, String)> = None;
+    let mut best_any: Option<(u32, String)> = None;
+
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(addr_hex), Some(_ifidx), Some(_plen), Some(scope_hex), Some(flags_hex), Some(iface)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let Some(suffix) = iface.strip_prefix("rmnet_data") else {
+            continue;
+        };
+        let Ok(iface_num) = suffix.parse::<u32>() else {
+            continue;
+        };
+        if scope_hex != "00" {
+            continue;
+        }
+        let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+        let Some(formatted) = format_proc_ipv6_hex(addr_hex) else {
+            continue;
+        };
+        if (flags & 0x20) == 0 {
+            if (flags & 0x80) != 0 && best_perm.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
+                best_perm = Some((iface_num, formatted.clone()));
+            }
+            if best_non_dep.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
+                best_non_dep = Some((iface_num, formatted.clone()));
+            }
+        }
+        if best_any.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
+            best_any = Some((iface_num, formatted));
+        }
+    }
+
+    best_perm.or(best_non_dep).or(best_any).map(|(_, ip)| ip)
+}
+
+#[cfg(target_os = "android")]
+fn discover_active_ims_ipv6() -> Option<String> {
+    let content = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
+    parse_proc_if_inet6_ims_ip(&content)
+}
+
+/// Encode `ims_dcm_ip_address_type_v01` (`TYPE[0]` in `lib-imscommon.so`):
+/// `family_type: u32 LE` (`0 = IPv4`, `1 = IPv6`) + `ipaddr_len: u8` + ASCII bytes (max 40).
+fn encode_dcm_ip_type0(family: u32, ip_ascii: &str) -> Vec<u8> {
+    let bytes = ip_ascii.as_bytes();
+    let len = bytes.len().min(40);
+    let mut out = Vec::with_capacity(5 + len);
+    out.extend_from_slice(&family.to_le_bytes());
+    out.push(len as u8);
+    out.extend_from_slice(&bytes[..len]);
+    out
+}
+
+/// Handle a single incoming MPSS `QMI_IMS_DCM (0x0302)` request frame and return
+/// the QMI response (and indication, when applicable) frames to send back over QRTR.
+pub fn handle_ims_dcm_request(
+    frame: &[u8],
+    active_ipv6: Option<&str>,
+    active_ipv4: Option<&str>,
+) -> Vec<Vec<u8>> {
+    let Some((hdr, payload)) = decode_qmi_frame(frame) else {
+        return Vec::new();
+    };
+    if hdr.ctrl_flags != QMI_CTRL_REQ {
+        return Vec::new();
+    }
+
+    match hdr.msg_id {
+        QMI_IMS_DCM_PDP_ACTIVATE => {
+            let mut apn_name = String::new();
+            let mut apn_type = 0u32;
+            let mut rat_type = 2u32;
+            let mut requested_family = 1u32;
+            let mut profile_num = 0u16;
+            if let Some(t01) = find_tlv(payload, 0x01) {
+                // SM8735 QMI_IMS_DCM TYPE[2] wire layout (verified from live MPSS capture & lib-imscommon.so):
+                //   u8 apn_len, [u8; apn_len] apn_name,
+                //   u32 LE apn_type, u32 LE rat_type, u32 LE family_type, u16 LE profile_num
+                if let Some(&slen) = t01.first() {
+                    let slen = slen as usize;
+                    if 1 + slen <= t01.len() {
+                        apn_name = String::from_utf8_lossy(&t01[1..1 + slen]).into_owned();
+                        let off = 1 + slen;
+                        if off + 4 <= t01.len() {
+                            apn_type = u32::from_le_bytes([
+                                t01[off],
+                                t01[off + 1],
+                                t01[off + 2],
+                                t01[off + 3],
+                            ]);
+                        }
+                        if off + 8 <= t01.len() {
+                            rat_type = u32::from_le_bytes([
+                                t01[off + 4],
+                                t01[off + 5],
+                                t01[off + 6],
+                                t01[off + 7],
+                            ]);
+                        }
+                        if off + 12 <= t01.len() {
+                            requested_family = u32::from_le_bytes([
+                                t01[off + 8],
+                                t01[off + 9],
+                                t01[off + 10],
+                                t01[off + 11],
+                            ]);
+                        }
+                        if off + 14 <= t01.len() {
+                            profile_num = u16::from_le_bytes([t01[off + 12], t01[off + 13]]);
+                        }
+                    }
+                }
+            }
+            let cookie = find_tlv(payload, 0x10).and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            });
+            let inst_id = find_tlv(payload, 0x13).and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            });
+            let pdp_id = 1u8;
+            ims_log(&format!(
+                "QMI_IMS_DCM PDP_ACTIVATE txn={} apn='{}' apn_type={} rat={} fam={} prof={} cookie={:?} inst={:?} ipv6={:?}",
+                hdr.txn_id, apn_name, apn_type, rat_type, requested_family, profile_num, cookie, inst_id, active_ipv6
+            ));
+
+            // Wire-exact RESP 0x0020 (verified against lib-imscommon.so imsQmiDcmPdpActivateHandler):
+            //   TLV 0x02: qmi_response_type_v01
+            //   TLV 0x10: pdp_id (u8)
+            //   TLV 0x11: cookie (u32, echoed from REQ TLV 0x10)
+            //   TLV 0x12: eInstID (u32, echoed from REQ TLV 0x13)
+            let mut rsp = TlvBuilder::new(QMI_CTRL_RESP, hdr.txn_id, QMI_IMS_DCM_PDP_ACTIVATE, 28);
+            rsp.push_raw(QMI_TLV_RESULT, &[0, 0, 0, 0]);
+            rsp.push_u8(0x10, pdp_id);
+            if let Some(c) = cookie {
+                rsp.push_u32(0x11, c);
+            }
+            if let Some(inst) = inst_id {
+                rsp.push_u32(0x12, inst);
+            }
+
+            let (fam, ip_opt) = if requested_family == 0 {
+                if let Some(v4) = active_ipv4 {
+                    (0u32, Some(v4))
+                } else {
+                    (1u32, active_ipv6)
+                }
+            } else if let Some(v6) = active_ipv6 {
+                (1u32, Some(v6))
+            } else {
+                (0u32, active_ipv4)
+            };
+
+            // Wire-exact IND 0x0020 (verified against lib-imscommon.so onServiceStatusChange):
+            //   TLV 0x02: qmi_response_type_v01
+            //   TLV 0x01: pdp_id (u8)
+            //   TLV 0x10: cookie (u32, echoed from REQ TLV 0x10)
+            //   TLV 0x11: addr_info (TYPE[0]: u32 family + u8 len + ascii IP)
+            //   TLV 0x12: eInstID (u32, echoed from REQ TLV 0x13)
+            let mut ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMS_DCM_PDP_ACTIVATE, 80);
+            if let Some(ip) = ip_opt {
+                ind.push_raw(QMI_TLV_RESULT, &[0, 0, 0, 0]);
+                ind.push_u8(0x01, pdp_id);
+                if let Some(c) = cookie {
+                    ind.push_u32(0x10, c);
+                }
+                let t0 = encode_dcm_ip_type0(fam, ip);
+                ind.push_raw(0x11, &t0);
+                if let Some(inst) = inst_id {
+                    ind.push_u32(0x12, inst);
+                }
+            } else {
+                ind.push_raw(QMI_TLV_RESULT, &[1, 0, 0x44, 0]);
+                ind.push_u8(0x01, pdp_id);
+                if let Some(c) = cookie {
+                    ind.push_u32(0x10, c);
+                }
+                if let Some(inst) = inst_id {
+                    ind.push_u32(0x12, inst);
+                }
+            }
+
+            vec![rsp.finish(), ind.finish()]
+        }
+        QMI_IMS_DCM_PDP_DEACTIVATE => {
+            let pdp_id = find_tlv(payload, 0x01)
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1);
+            let inst_id = find_tlv(payload, 0x10).and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            });
+            ims_log(&format!(
+                "QMI_IMS_DCM PDP_DEACTIVATE txn={} pdp_id={} inst={:?}",
+                hdr.txn_id, pdp_id, inst_id
+            ));
+            let mut rsp =
+                TlvBuilder::new(QMI_CTRL_RESP, hdr.txn_id, QMI_IMS_DCM_PDP_DEACTIVATE, 20);
+            rsp.push_raw(QMI_TLV_RESULT, &[0, 0, 0, 0]);
+            rsp.push_u8(0x10, pdp_id);
+            if let Some(inst) = inst_id {
+                rsp.push_u32(0x11, inst);
+            }
+            vec![rsp.finish()]
+        }
+        QMI_IMS_DCM_GET_IP_ADDRESS => {
+            let pdp_id = find_tlv(payload, 0x01)
+                .and_then(|v| v.first().copied())
+                .unwrap_or(1);
+            let inst_id = find_tlv(payload, 0x10).and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            });
+            ims_log(&format!(
+                "QMI_IMS_DCM GET_IP_ADDRESS txn={} pdp_id={} inst={:?} ipv6={:?}",
+                hdr.txn_id, pdp_id, inst_id, active_ipv6
+            ));
+            let mut rsp =
+                TlvBuilder::new(QMI_CTRL_RESP, hdr.txn_id, QMI_IMS_DCM_GET_IP_ADDRESS, 20);
+            rsp.push_raw(QMI_TLV_RESULT, &[0, 0, 0, 0]);
+            rsp.push_u8(0x10, pdp_id);
+            if let Some(inst) = inst_id {
+                rsp.push_u32(0x11, inst);
+            }
+
+            let mut out = vec![rsp.finish()];
+            if let Some(ip) = active_ipv6.or(active_ipv4) {
+                let fam = if active_ipv6.is_some() { 1u32 } else { 0u32 };
+                let mut ind =
+                    TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMS_DCM_GET_IP_ADDRESS, 72);
+                ind.push_u8(0x01, pdp_id);
+                let t0 = encode_dcm_ip_type0(fam, ip);
+                ind.push_raw(0x10, &t0);
+                if let Some(inst) = inst_id {
+                    ind.push_u32(0x11, inst);
+                }
+                out.push(ind.finish());
+            }
+            out
+        }
+        other => {
+            let mut hex = String::with_capacity(payload.len().min(64) * 2);
+            for &b in payload.iter().take(64) {
+                use core::fmt::Write as _;
+                let _ = write!(&mut hex, "{b:02x}");
+            }
+            ims_log(&format!(
+                "QMI_IMS_DCM REQ msg=0x{:04X} txn={} len={} hex={}",
+                other,
+                hdr.txn_id,
+                payload.len(),
+                hex
+            ));
+            let mut rsp = TlvBuilder::new(QMI_CTRL_RESP, hdr.txn_id, other, 12);
+            rsp.push_raw(QMI_TLV_RESULT, &[0, 0, 0, 0]);
+            vec![rsp.finish()]
+        }
+    }
+}
+
+/// Register and run the `QMI_IMS_DCM (0x0302)` AP CSI server over `AF_QIPCRTR` so MPSS
+/// can activate the IMS PDN and receive the live `rmnet_data*` IPv6 address.
+#[cfg(target_os = "android")]
+fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
+    let fd = unsafe { socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        ims_log(&format!("QMI_IMS_DCM socket(AF_QIPCRTR) failed errno={}", last_errno()));
+        return;
+    }
+
+    let mut local = SockAddrQrtr {
+        sq_family: AF_QIPCRTR as u16,
+        sq_node: 0,
+        sq_port: 0,
+    };
+    let _ = unsafe {
+        bind(
+            fd,
+            (&local as *const SockAddrQrtr).cast::<c_void>(),
+            core::mem::size_of::<SockAddrQrtr>() as u32,
+        )
+    };
+    let mut len = core::mem::size_of::<SockAddrQrtr>() as u32;
+    if unsafe { getsockname(fd, (&mut local as *mut SockAddrQrtr).cast::<c_void>(), &mut len) } < 0
+    {
+        ims_log(&format!("QMI_IMS_DCM getsockname failed errno={}", last_errno()));
+        unsafe { close(fd) };
+        return;
+    }
+
+    let mut pkt = [0u8; 20];
+    pkt[0..4].copy_from_slice(&QRTR_TYPE_NEW_SERVER.to_le_bytes());
+    pkt[4..8].copy_from_slice(&QMI_SVC_IMS_DCM.to_le_bytes());
+    // QRTR instance field encodes (version & 0xff) | (instance << 8): version=1, instance=0 -> 1.
+    pkt[8..12].copy_from_slice(&1u32.to_le_bytes());
+    pkt[12..16].copy_from_slice(&local.sq_node.to_le_bytes());
+    pkt[16..20].copy_from_slice(&local.sq_port.to_le_bytes());
+
+    let ctrl_dst = SockAddrQrtr {
+        sq_family: AF_QIPCRTR as u16,
+        sq_node: local.sq_node,
+        sq_port: QRTR_PORT_CTRL,
+    };
+    let sent = unsafe {
+        sendto(
+            fd,
+            pkt.as_ptr(),
+            pkt.len(),
+            0,
+            &ctrl_dst,
+            core::mem::size_of::<SockAddrQrtr>() as u32,
+        )
+    };
+    if sent < 0 {
+        ims_log(&format!(
+            "QMI_IMS_DCM NEW_SERVER sendto failed errno={}",
+            last_errno()
+        ));
+        unsafe { close(fd) };
+        return;
+    }
+    ims_log(&format!(
+        "QMI_IMS_DCM (0x0302) AP CSI server registered on node={} port={}",
+        local.sq_node, local.sq_port
+    ));
+
+    let mut rx_buf = [0u8; QMI_RX_BUF_SIZE];
+    while !shutdown.load(Ordering::Acquire) {
+        match poll_fd(fd, POLLIN, QMI_IND_POLL_TIMEOUT_MS) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(_) => break,
+        }
+        let mut src = SockAddrQrtr::default();
+        let mut src_len = core::mem::size_of::<SockAddrQrtr>() as u32;
+        let n = unsafe {
+            recvfrom(
+                fd,
+                rx_buf.as_mut_ptr(),
+                rx_buf.len(),
+                MSG_DONTWAIT,
+                &mut src,
+                &mut src_len,
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        if src.sq_port == QRTR_PORT_CTRL {
+            continue;
+        }
+        let frame = &rx_buf[..n as usize];
+        let active_v6 = discover_active_ims_ipv6();
+        let replies = handle_ims_dcm_request(frame, active_v6.as_deref(), None);
+        for reply in replies {
+            let _ = unsafe {
+                sendto(
+                    fd,
+                    reply.as_ptr(),
+                    reply.len(),
+                    0,
+                    &src,
+                    core::mem::size_of::<SockAddrQrtr>() as u32,
+                )
+            };
+        }
+    }
+
+    unsafe { close(fd) };
+}
+
+/// `QMI_WMS` bind subscription for SMSoIP (`0x004C`): `TLV 0x01 u8 = slot`.
+pub fn encode_wms_bind_subscription_ims(txn: u16, slot: u8) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_WMS_BIND_SUBSCRIPTION_IMS, 4);
+    b.push_u8(0x01, slot);
+    b.finish()
+}
+
+/// `QMI_WMS_SET_EVENT_REPORT (0x0001)` (`TLV 0x10 = report_mt_message`).
+pub fn encode_wms_set_event_report(txn: u16, enable: bool) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_WMS_SET_EVENT_REPORT, 4);
+    b.push_u8(0x10, u8::from(enable));
+    b.finish()
+}
+
+/// `QMI_WMS_IND_REGISTER (0x0047)` (`TLV 0x10 = reg_transport_layer_info`, `TLV 0x11 = reg_nw_reg_info`).
+pub fn encode_wms_ind_register(txn: u16, enable: bool) -> Vec<u8> {
+    let v = u8::from(enable);
+    let mut b = TlvBuilder::new_request(txn, QMI_WMS_IND_REGISTER, 8);
+    b.push_u8(0x10, v);
+    b.push_u8(0x11, v);
+    b.finish()
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let s = hex.trim();
+    if s.is_empty() || s.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = (bytes[i] as char).to_digit(16)?;
+        let lo = (bytes[i + 1] as char).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+        i += 2;
+    }
+    Some(out)
+}
+
+/// `QMI_WMS_RAW_SEND (0x0020)` for SMSoIP:
+/// - `TLV 0x01`: `format (0x06 = GW_PP) || len (u16 LE) || SMSC || TPDU`
+/// - `TLV 0x13`: `sms_on_ims = 1`
+pub fn encode_wms_raw_send_ims(txn: u16, smsc_hex: &str, tpdu: &[u8]) -> Option<Vec<u8>> {
+    if tpdu.is_empty() {
+        return None;
+    }
+    let mut raw = Vec::with_capacity(1 + smsc_hex.len() / 2 + tpdu.len());
+    if let Some(smsc_bytes) = decode_hex_bytes(smsc_hex) {
+        raw.extend_from_slice(&smsc_bytes);
+    } else {
+        // Empty SMSC address byte (0x00) instructs the modem to use the SIM default SMSC.
+        raw.push(0x00);
+    }
+    raw.extend_from_slice(tpdu);
+
+    let pdu_len = raw.len().min((u16::MAX as usize) - 3);
+    let mut tlv01 = Vec::with_capacity(3 + pdu_len);
+    tlv01.push(WMS_FORMAT_GW_PP);
+    tlv01.extend_from_slice(&(pdu_len as u16).to_le_bytes());
+    tlv01.extend_from_slice(&raw[..pdu_len]);
+
+    let mut b = TlvBuilder::new_request(txn, QMI_WMS_RAW_SEND, 3 + tlv01.len() + 4);
+    b.push_raw(0x01, &tlv01);
+    b.push_u8(0x13, 1); // sms_on_ims = true
+    Some(b.finish())
+}
+
+/// Decode `QMI_WMS_RAW_SEND (0x0020)` response payload:
+/// - `TLV 0x02`: `(qmi_result, qmi_error)`
+/// - `TLV 0x01`: `message_id: u16 LE`
+/// - `TLV 0x12`: `gw_cause_info` (`rp_cause: u16 LE` + `tp_cause: u8`)
+pub fn decode_wms_raw_send_resp(payload: &[u8]) -> WmsRawSendResp {
+    let (qmi_result, qmi_error) = parse_qmi_result(payload).unwrap_or((1, QMI_ERR_MALFORMED_MSG));
+    let message_id = find_tlv(payload, 0x01).and_then(|v| read_u16_le(v, 0));
+    let (rp_cause, tp_cause) = match find_tlv(payload, 0x12) {
+        Some(v) if v.len() >= 3 => (read_u16_le(v, 0), read_u8(v, 2)),
+        Some(v) if v.len() >= 2 => (read_u16_le(v, 0), None),
+        _ => (None, None),
+    };
+    WmsRawSendResp {
+        qmi_result,
+        qmi_error,
+        message_id,
+        rp_cause,
+        tp_cause,
+    }
+}
+
+/// `QMI_WMS_SEND_ACK (0x0037)` for SMSoIP (SM8735 wire-exact):
+/// - `TLV 0x01` (6 bytes): `transaction_id (u32 LE) || message_protocol (0x01 = 3GPP GW) || is_success (u8)`
+/// - `TLV 0x11` (2 bytes, on failure only): `rp_cause (u8) || tp_cause (u8)`
+/// - `TLV 0x12`: `sms_on_ims = 1`
+pub fn encode_wms_send_ack_ims(
+    txn: u16,
+    transaction_id: u32,
+    success: bool,
+    rp_cause: Option<u16>,
+    tp_cause: Option<u8>,
+) -> Vec<u8> {
+    let mut ack = [0u8; 6];
+    ack[0..4].copy_from_slice(&transaction_id.to_le_bytes());
+    ack[4] = WMS_DOMAIN_GW;
+    ack[5] = u8::from(success);
+
+    let mut b = TlvBuilder::new_request(txn, QMI_WMS_SEND_ACK, 20);
+    b.push_raw(0x01, &ack);
+    if !success {
+        let rp = rp_cause.unwrap_or(0x006F) as u8;
+        let tp = tp_cause.unwrap_or(0xFF);
+        b.push_raw(0x11, &[rp, tp]);
+    }
+    b.push_u8(0x12, 1); // sms_on_ims = true
+    b.finish()
+}
+
+/// Decode `QMI_WMS_EVENT_REPORT_IND (0x0001)` transfer-route MT SMS (`TLV 0x11` or `0x10`),
+/// prepending the mandatory 3GPP SMSC prefix (`TLV 0x15` if structurally valid, else `[0x00]`)
+/// for `format == 0x06` (`GW_PP`) and extracting `TLV 0x16` (`sms_on_ims`).
+pub fn decode_wms_event_report_ind(payload: &[u8]) -> Option<WmsMtSms> {
+    let smsc_tlv = find_tlv(payload, 0x15);
+    let sms_on_ims = find_tlv(payload, 0x16)
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0)
+        != 0;
+    let parse_tlv = |tlv: &[u8]| -> Option<WmsMtSms> {
+        if tlv.len() < 8 {
+            return None;
+        }
+        let ack_needed = tlv[0] == 0x00;
+        let transaction_id = u32::from_le_bytes([tlv[1], tlv[2], tlv[3], tlv[4]]);
+        let format = tlv[5];
+        let data_len = u16::from_le_bytes([tlv[6], tlv[7]]) as usize;
+        let end = 8usize.checked_add(data_len)?;
+        if tlv.len() < end {
+            return None;
+        }
+        let tpdu = &tlv[8..end];
+        let raw_pdu = if format == 0x06 {
+            let mut out = Vec::with_capacity(tpdu.len() + 16);
+            if let Some(sc) = smsc_tlv {
+                if sc.len() >= 2 && (sc[0] as usize) + 1 == sc.len() && (sc[1] & 0x80) != 0 {
+                    out.extend_from_slice(sc);
+                } else {
+                    out.push(0x00);
+                }
+            } else {
+                out.push(0x00);
+            }
+            out.extend_from_slice(tpdu);
+            out
+        } else {
+            tpdu.to_vec()
+        };
+        Some(WmsMtSms {
+            ack_needed,
+            sms_on_ims,
+            transaction_id,
+            format,
+            raw_pdu,
+        })
+    };
+
+    if let Some(tlv) = find_tlv(payload, 0x11) {
+        if let Some(mt) = parse_tlv(tlv) {
+            return Some(mt);
+        }
+    }
+    if let Some(tlv) = find_tlv(payload, 0x10) {
+        if let Some(mt) = parse_tlv(tlv) {
+            return Some(mt);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Wire Framing Codec
+// ============================================================================
+
+/// Decoded 24-byte `YIMS` frame header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub slot_id: i32,
+    pub opcode: u32,
+    pub token: u32,
+    pub payload_len: u32,
+}
+
+/// Decodes and validates a 24-byte big-endian `YIMS` header.
+pub fn decode_header(hdr: &[u8]) -> Option<FrameHeader> {
+    if hdr.len() < HEADER_SIZE {
+        return None;
+    }
+    let magic = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let version = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+    let slot_id = i32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let opcode = u32::from_be_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+    let token = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+    let payload_len = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
+
+    if magic != PROTOCOL_MAGIC
+        || version != PROTOCOL_VERSION
+        || (payload_len as usize) > MAX_PAYLOAD_BYTES
+    {
+        return None;
+    }
+
+    Some(FrameHeader {
+        slot_id,
+        opcode,
+        token,
+        payload_len,
+    })
+}
+
+/// Encodes a complete big-endian `YIMS` frame into `out`.
+pub fn encode_frame(slot_id: i32, opcode: u32, token: u32, payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return None;
+    }
+    let mut out = Vec::with_capacity(HEADER_SIZE + payload.len());
+    out.extend_from_slice(&PROTOCOL_MAGIC.to_be_bytes());
+    out.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    out.extend_from_slice(&slot_id.to_be_bytes());
+    out.extend_from_slice(&opcode.to_be_bytes());
+    out.extend_from_slice(&token.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    Some(out)
+}
+
+// ============================================================================
+// Native Event Callback & Stateful IMS Engine
+// ============================================================================
+
+/// C-ABI callback invoked by the engine when emitting `EVT_*` notifications.
+pub type YasvaraImsEventCallback = Option<
+    unsafe extern "C" fn(
+        user_ctx: *mut c_void,
+        slot_id: i32,
+        event_opcode: u32,
+        token: u32,
+        payload: *const u8,
+        payload_len: usize,
+    ),
+>;
+
+#[derive(Clone, Copy)]
+struct CallbackBinding {
+    cb: YasvaraImsEventCallback,
+    user_ctx: *mut c_void,
+}
+
+// SAFETY: The C++ IPC server guarantees `user_ctx` points to a process-lifetime
+// synchronized state struct and `cb` is thread-safe.
+unsafe impl Send for CallbackBinding {}
+
+#[derive(Debug, Clone)]
+struct OutboundEvent {
+    slot_id: i32,
+    opcode: u32,
+    token: u32,
+    payload: Vec<u8>,
+}
+
+struct ActiveCall {
+    dialog: CallDialog,
+    audio_rtp: RtpPacketizer,
+    _jitter_buf: AdaptiveJitterBuffer<ComfortNoisePlc>,
+    dtmf_gen: DtmfGenerator,
+    muted: bool,
+    held: bool,
+    rtp_packets_sent: u32,
+}
+
+/// Per-slot live QRTR/QMI clients (`QMI_IMSA`, `QMI_IMSS`, `QMI_WMS`).
+struct QmiSlotClients {
+    imsa: Option<QrtrServiceClient>,
+    imss: Option<QrtrServiceClient>,
+    wms: Option<QrtrServiceClient>,
+}
+
+impl QmiSlotClients {
+    fn new() -> Self {
+        Self {
+            imsa: None,
+            imss: None,
+            wms: None,
+        }
+    }
+
+    fn ensure_imsa(
+        &mut self,
+        slot_id: i32,
+        indications: &mut Vec<(QmiHeader, Vec<u8>)>,
+    ) -> Option<&mut QrtrServiceClient> {
+        if self.imsa.is_none() {
+            if let Ok(mut client) = QrtrServiceClient::open_and_discover(QMI_SVC_IMSA) {
+                let slot = slot_id.max(0) as u32;
+                let txn_bind = client.alloc_txn_id();
+                let req_bind = encode_imsa_bind_subscription(txn_bind, slot);
+                let _ = client.rpc(
+                    &req_bind,
+                    QMI_IMSA_BIND_SUBSCRIPTION,
+                    txn_bind,
+                    QMI_RPC_TIMEOUT_MS,
+                    indications,
+                );
+
+                let txn_ind = client.alloc_txn_id();
+                let req_ind = encode_imsa_ind_register(txn_ind);
+                let _ = client.rpc(
+                    &req_ind,
+                    QMI_IMSA_IND_REGISTER,
+                    txn_ind,
+                    QMI_RPC_TIMEOUT_MS,
+                    indications,
+                );
+                self.imsa = Some(client);
+            }
+        }
+        self.imsa.as_mut()
+    }
+
+    fn ensure_imss(&mut self, slot_id: i32) -> Option<&mut QrtrServiceClient> {
+        if self.imss.is_none() {
+            if let Ok(mut client) = QrtrServiceClient::open_and_discover(QMI_SVC_IMSS) {
+                let slot = slot_id.max(0) as u32;
+                let txn_bind = client.alloc_txn_id();
+                let req_bind = encode_imss_bind_subscription(txn_bind, slot);
+                let mut ignored_inds = Vec::new();
+                let _ = client.rpc(
+                    &req_bind,
+                    QMI_IMSS_BIND_SUBSCRIPTION,
+                    txn_bind,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut ignored_inds,
+                );
+                self.imss = Some(client);
+            }
+        }
+        self.imss.as_mut()
+    }
+
+    fn ensure_wms(&mut self, slot_id: i32) -> Option<&mut QrtrServiceClient> {
+        if self.wms.is_none() {
+            if let Ok(mut client) = QrtrServiceClient::open_and_discover(QMI_SVC_WMS) {
+                let slot = slot_id.max(0) as u8;
+                let mut ignored_inds = Vec::new();
+
+                let txn_bind = client.alloc_txn_id();
+                let req_bind = encode_wms_bind_subscription_ims(txn_bind, slot);
+                let _ = client.rpc(
+                    &req_bind,
+                    QMI_WMS_BIND_SUBSCRIPTION_IMS,
+                    txn_bind,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut ignored_inds,
+                );
+
+                let txn_evt = client.alloc_txn_id();
+                let req_evt = encode_wms_set_event_report(txn_evt, true);
+                let _ = client.rpc(
+                    &req_evt,
+                    QMI_WMS_SET_EVENT_REPORT,
+                    txn_evt,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut ignored_inds,
+                );
+
+                let txn_ind = client.alloc_txn_id();
+                let req_ind = encode_wms_ind_register(txn_ind, true);
+                let _ = client.rpc(
+                    &req_ind,
+                    QMI_WMS_IND_REGISTER,
+                    txn_ind,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut ignored_inds,
+                );
+
+                self.wms = Some(client);
+            }
+        }
+        self.wms.as_mut()
+    }
+}
+
+struct SlotState {
+    sub_id: i32,
+    registration: ImsRegistration,
+    modem_reg_status: ImsaRegStatus,
+    modem_reg_network: ImsaRatType,
+    modem_service_info: ImsaServiceInfo,
+    capabilities_mask: u32,
+    tty_mode: i32,
+    tb_call_waiting: bool,
+    sip_delegate_active: bool,
+    next_session_id: u64,
+    next_audio_port: u16,
+    next_video_port: u16,
+    calls: BTreeMap<String, ActiveCall>,
+    total_rtp_packets: u32,
+    last_mt_sms_txn_id: Option<u32>,
+    qmi: QmiSlotClients,
+}
+
+impl SlotState {
+    fn new(slot_id: i32) -> Self {
+        let home_domain = format!("ims.slot{slot_id}.yasvara.local");
+        let impi = format!("slot{slot_id}@{home_domain}");
+        let impu = format!("sip:slot{slot_id}@{home_domain}");
+        let config = ImsRegConfig {
+            impi,
+            impu,
+            home_domain,
+            local_ip: "fe80::1".to_string(),
+            local_port: 5060 + (slot_id.max(0) as u16) * 2,
+            transport: Transport::Udp,
+            access_network_info: PAccessNetworkInfo::e_utran_fdd("510010000000001"),
+            security_client: Vec::new(),
+            expires: DEFAULT_IMS_EXPIRES,
+            instance_id: None,
+            enable_vilte: true,
+            enable_smsoip: true,
+        };
+        let call_id = format!("reg-slot{slot_id}@yasvara");
+        let from_tag = format!("tag-slot{slot_id}");
+        Self {
+            sub_id: -1,
+            registration: ImsRegistration::new(config, call_id, from_tag),
+            modem_reg_status: ImsaRegStatus::NotRegistered,
+            modem_reg_network: ImsaRatType::Unknown,
+            modem_service_info: ImsaServiceInfo::default(),
+            capabilities_mask: 0,
+            tty_mode: 0,
+            tb_call_waiting: false,
+            sip_delegate_active: false,
+            next_session_id: 1,
+            next_audio_port: 49152 + (slot_id.max(0) as u16) * 100,
+            next_video_port: 49200 + (slot_id.max(0) as u16) * 100,
+            calls: BTreeMap::new(),
+            total_rtp_packets: 0,
+            last_mt_sms_txn_id: None,
+            qmi: QmiSlotClients::new(),
+        }
+    }
+
+    fn alloc_audio_port(&mut self) -> u16 {
+        let p = self.next_audio_port;
+        self.next_audio_port = self.next_audio_port.wrapping_add(2);
+        p
+    }
+
+    fn alloc_video_port(&mut self) -> u16 {
+        let p = self.next_video_port;
+        self.next_video_port = self.next_video_port.wrapping_add(2);
+        p
+    }
+
+    /// Apply a real modem `ImsaRegistrationInfo` (from `GET_REGISTRATION_STATUS` or
+    /// `REGISTRATION_STATUS_IND`) and produce an authentic `EVT_REG_STATE_CHANGED`
+    /// (plus `EVT_REG_URI_CHANGED` when `p_associated_uri` is present).
+    fn apply_modem_reg_status(
+        &mut self,
+        slot_id: i32,
+        token: u32,
+        info: &ImsaRegistrationInfo,
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        self.modem_reg_status = info.status;
+        self.modem_reg_network = info.network;
+        self.registration.state = info.status.to_sip_reg_state();
+        if info.status == ImsaRegStatus::NotRegistered {
+            self.modem_service_info = ImsaServiceInfo::default();
+            self.capabilities_mask = 0;
+        }
+
+        let mut body = format!(
+            "state={};rat={};subId={}",
+            info.status.as_str(),
+            info.network.to_android_reg_tech(),
+            self.sub_id
+        );
+        if info.status == ImsaRegStatus::LimitedRegistered {
+            body.push_str(";limited=true");
+        }
+        if let Some(code) = info.error_code {
+            body.push_str(&format!(";errCode={code}"));
+        }
+        if let Some(ref msg) = info.error_string {
+            body.push_str(&format!(";errMsg={msg}"));
+        }
+        events.push(OutboundEvent {
+            slot_id,
+            opcode: EVT_REG_STATE_CHANGED,
+            token,
+            payload: body.into_bytes(),
+        });
+        if !info.p_associated_uris.is_empty() {
+            let uri_body = format!("uri={}", info.p_associated_uris.join(","));
+            events.push(OutboundEvent {
+                slot_id,
+                opcode: EVT_REG_URI_CHANGED,
+                token,
+                payload: uri_body.into_bytes(),
+            });
+        }
+    }
+
+    /// Apply a real modem `ImsaServiceInfo` (from `GET_SERVICE_STATUS` or
+    /// `SERVICE_STATUS_IND`), merging partial updates, and produce an authentic
+    /// `EVT_CAPABILITY_STATUS`.
+    fn apply_modem_service_status(
+        &mut self,
+        slot_id: i32,
+        token: u32,
+        info: &ImsaServiceInfo,
+    ) -> OutboundEvent {
+        self.modem_service_info.merge_from(info);
+        let mask = self.modem_service_info.to_mmtel_caps_mask();
+        self.capabilities_mask = mask;
+        let voice = u8::from((mask & MMTEL_CAP_VOICE) != 0);
+        let video = u8::from((mask & MMTEL_CAP_VIDEO) != 0);
+        let ut = u8::from((mask & MMTEL_CAP_UT) != 0);
+        let sms = u8::from((mask & MMTEL_CAP_SMS) != 0);
+        let body = format!("caps={mask};voice={voice};video={video};ut={ut};sms={sms}");
+        OutboundEvent {
+            slot_id,
+            opcode: EVT_CAPABILITY_STATUS,
+            token,
+            payload: body.into_bytes(),
+        }
+    }
+
+    /// Dispatch a single decoded `QMI_IMSA` indication (`0x0023` or `0x0024`).
+    fn handle_imsa_indication(
+        &mut self,
+        slot_id: i32,
+        msg_id: u16,
+        payload: &[u8],
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        match msg_id {
+            QMI_IMSA_REGISTRATION_STATUS_IND => {
+                if let Some(info) = decode_imsa_registration_status_ind(payload) {
+                    self.apply_modem_reg_status(slot_id, 0, &info, events);
+                }
+            }
+            QMI_IMSA_SERVICE_STATUS_IND => {
+                if let Some(info) = decode_imsa_service_status(payload) {
+                    events.push(self.apply_modem_service_status(slot_id, 0, &info));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Dispatch a single decoded `QMI_WMS` indication (`0x0001` MT SMSoIP).
+    fn handle_wms_indication(
+        &mut self,
+        slot_id: i32,
+        msg_id: u16,
+        payload: &[u8],
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        if msg_id == QMI_WMS_EVENT_REPORT_IND {
+            if let Some(mt) = decode_wms_event_report_ind(payload) {
+                if mt.format == 0x06 && !mt.sms_on_ims {
+                    // CS MT SMS belongs to yasvara_rild (IRadioMessaging); do not hijack in IMS.
+                    return;
+                }
+                self.last_mt_sms_txn_id = Some(mt.transaction_id);
+                let hdr = format!(
+                    "txnId={};fmt=3gpp;ackNeeded={};pduLen={}",
+                    mt.transaction_id,
+                    mt.ack_needed,
+                    mt.raw_pdu.len()
+                );
+                let mut out = hdr.into_bytes();
+                out.push(0);
+                out.extend_from_slice(&mt.raw_pdu);
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_SMS_RECEIVED,
+                    token: mt.transaction_id,
+                    payload: out,
+                });
+            }
+        }
+    }
+}
+
+struct EngineInner {
+    callback: CallbackBinding,
+    slots: BTreeMap<i32, SlotState>,
+}
+
+/// Opaque C-ABI handle for the Yasvara OSS IMS engine.
+pub struct YasvaraImsEngine {
+    inner: Arc<Mutex<EngineInner>>,
+    shutdown: Arc<AtomicBool>,
+    ind_thread: Mutex<Option<JoinHandle<()>>>,
+    dcm_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+fn reg_state_code(state: RegState) -> u32 {
+    match state {
+        RegState::Unregistered => 0,
+        RegState::RegisteringInitial => 1,
+        RegState::Challenged401 => 2,
+        RegState::RegisteringAuth => 3,
+        RegState::Registered => 4,
+        RegState::ReRegistering => 5,
+        RegState::Deregistering => 6,
+        RegState::Failed => 7,
+    }
+}
+
+fn call_state_name(state: CallState) -> &'static str {
+    match state {
+        CallState::Idle => "IDLE",
+        CallState::Calling => "CALLING",
+        CallState::Incoming => "INCOMING",
+        CallState::EarlyMedia => "EARLY_MEDIA",
+        CallState::Ringing => "RINGING",
+        CallState::Established => "ESTABLISHED",
+        CallState::ReNegotiating => "RENEGOTIATING",
+        CallState::Terminating => "TERMINATING",
+        CallState::Terminated => "TERMINATED",
+    }
+}
+
+fn parse_kv(payload: &[u8]) -> BTreeMap<&str, &str> {
+    let mut map = BTreeMap::new();
+    let Ok(text) = core::str::from_utf8(payload) else {
+        return map;
+    };
+    for part in text.split(';') {
+        if let Some((k, v)) = part.split_once('=') {
+            map.insert(k.trim(), v.trim());
+        }
+    }
+    map
+}
+
+fn dispatch_events(binding: CallbackBinding, events: &[OutboundEvent]) {
+    if let Some(cb) = binding.cb {
+        for ev in events {
+            // SAFETY: Callback registered by caller; payload slice lives for this call.
+            unsafe {
+                cb(
+                    binding.user_ctx,
+                    ev.slot_id,
+                    ev.opcode,
+                    ev.token,
+                    ev.payload.as_ptr(),
+                    ev.payload.len(),
+                );
+            }
+        }
+    }
+}
+
+impl YasvaraImsEngine {
+    /// Lazily spawns the background QRTR indication listener thread once any live
+    /// `QMI_IMSA` or `QMI_WMS` socket is open.
+    fn ensure_indication_thread(&self) {
+        let has_live_fd = self
+            .inner
+            .lock()
+            .ok()
+            .map(|inner| {
+                inner
+                    .slots
+                    .values()
+                    .any(|s| s.qmi.imsa.is_some() || s.qmi.wms.is_some())
+            })
+            .unwrap_or(false);
+        if !has_live_fd {
+            return;
+        }
+
+        let Ok(mut guard) = self.ind_thread.lock() else {
+            return;
+        };
+        if guard.is_some() {
+            return;
+        }
+
+        let inner = Arc::clone(&self.inner);
+        let shutdown = Arc::clone(&self.shutdown);
+        let handle = thread::Builder::new()
+            .name("yasvara-ims-qmi-ind".to_string())
+            .spawn(move || qmi_indication_loop(inner, shutdown));
+        if let Ok(h) = handle {
+            *guard = Some(h);
+        }
+    }
+}
+
+fn qmi_indication_loop(inner: Arc<Mutex<EngineInner>>, shutdown: Arc<AtomicBool>) {
+    let mut rx_buf = [0u8; QMI_RX_BUF_SIZE];
+    while !shutdown.load(Ordering::Acquire) {
+        // Snapshot (slot_id, is_imsa, fd) without holding the mutex across poll().
+        let mut watch: Vec<(i32, bool, i32)> = Vec::new();
+        if let Ok(guard) = inner.lock() {
+            for (&slot_id, slot) in &guard.slots {
+                if let Some(ref imsa) = slot.qmi.imsa {
+                    if imsa.fd() >= 0 {
+                        watch.push((slot_id, true, imsa.fd()));
+                    }
+                }
+                if let Some(ref wms) = slot.qmi.wms {
+                    if wms.fd() >= 0 {
+                        watch.push((slot_id, false, wms.fd()));
+                    }
+                }
+            }
+        }
+
+        if watch.is_empty() {
+            thread::sleep(std::time::Duration::from_millis(QMI_IND_POLL_TIMEOUT_MS as u64));
+            continue;
+        }
+
+        let mut pfds: Vec<PollFd> = watch
+            .iter()
+            .map(|&(_, _, fd)| PollFd {
+                fd,
+                events: POLLIN,
+                revents: 0,
+            })
+            .collect();
+
+        let ready = unsafe { poll(pfds.as_mut_ptr(), pfds.len(), QMI_IND_POLL_TIMEOUT_MS) };
+        if ready <= 0 {
+            continue;
+        }
+
+        let mut events = Vec::new();
+        let mut binding = CallbackBinding {
+            cb: None,
+            user_ctx: core::ptr::null_mut(),
+        };
+
+        if let Ok(mut guard) = inner.lock() {
+            binding = guard.callback;
+            for (i, &(slot_id, is_imsa, expected_fd)) in watch.iter().enumerate() {
+                if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) == 0 {
+                    continue;
+                }
+                let Some(slot) = guard.slots.get_mut(&slot_id) else {
+                    continue;
+                };
+                if is_imsa {
+                    let mut dropped = false;
+                    if let Some(ref imsa) = slot.qmi.imsa {
+                        if imsa.fd() == expected_fd {
+                            match imsa.recv_nonblocking(&mut rx_buf) {
+                                Ok((len, src)) => {
+                                    if src.sq_port == QRTR_PORT_CTRL {
+                                        if let Some((cmd, _)) = parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                                        {
+                                            if cmd == QRTR_TYPE_DEL_SERVER || cmd == QRTR_TYPE_BYE {
+                                                dropped = true;
+                                            }
+                                        }
+                                    } else if let Some((hdr, payload)) =
+                                        decode_qmi_frame(&rx_buf[..len])
+                                    {
+                                        if hdr.ctrl_flags == QMI_CTRL_IND {
+                                            slot.handle_imsa_indication(
+                                                slot_id,
+                                                hdr.msg_id,
+                                                payload,
+                                                &mut events,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(ETIMEDOUT) => {}
+                                Err(_) => dropped = true,
+                            }
+                        }
+                    }
+                    if dropped {
+                        slot.qmi.imsa = None;
+                        let info = ImsaRegistrationInfo {
+                            status: ImsaRegStatus::NotRegistered,
+                            error_code: None,
+                            error_string: Some("modem_ssr".to_string()),
+                            network: ImsaRatType::Unknown,
+                            p_associated_uris: Vec::new(),
+                        };
+                        slot.apply_modem_reg_status(slot_id, 0, &info, &mut events);
+                    }
+                } else {
+                    let mut dropped = false;
+                    if let Some(ref wms) = slot.qmi.wms {
+                        if wms.fd() == expected_fd {
+                            match wms.recv_nonblocking(&mut rx_buf) {
+                                Ok((len, src)) => {
+                                    if src.sq_port == QRTR_PORT_CTRL {
+                                        if let Some((cmd, _)) = parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                                        {
+                                            if cmd == QRTR_TYPE_DEL_SERVER || cmd == QRTR_TYPE_BYE {
+                                                dropped = true;
+                                            }
+                                        }
+                                    } else if let Some((hdr, payload)) =
+                                        decode_qmi_frame(&rx_buf[..len])
+                                    {
+                                        if hdr.ctrl_flags == QMI_CTRL_IND {
+                                            slot.handle_wms_indication(
+                                                slot_id,
+                                                hdr.msg_id,
+                                                payload,
+                                                &mut events,
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(ETIMEDOUT) => {}
+                                Err(_) => dropped = true,
+                            }
+                        }
+                    }
+                    if dropped {
+                        slot.qmi.wms = None;
+                    }
+                }
+            }
+        }
+
+        if !events.is_empty() {
+            dispatch_events(binding, &events);
+        }
+    }
+}
+
+impl EngineInner {
+    fn slot_mut(&mut self, slot_id: i32) -> &mut SlotState {
+        self.slots
+            .entry(slot_id)
+            .or_insert_with(|| SlotState::new(slot_id))
+    }
+
+    fn query_imsa_status(slot: &mut SlotState, slot_id: i32, token: u32) -> Vec<OutboundEvent> {
+        let mut events = Vec::new();
+        let mut pending_inds = Vec::new();
+
+        let (reg_resp, svc_resp) = {
+            let Some(imsa) = slot.qmi.ensure_imsa(slot_id, &mut pending_inds) else {
+                return events;
+            };
+            let txn_reg = imsa.alloc_txn_id();
+            let req_reg = encode_imsa_get_registration_status(txn_reg);
+            let reg_resp = imsa
+                .rpc(
+                    &req_reg,
+                    QMI_IMSA_GET_REGISTRATION_STATUS,
+                    txn_reg,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut pending_inds,
+                )
+                .ok();
+
+            let txn_svc = imsa.alloc_txn_id();
+            let req_svc = encode_imsa_get_service_status(txn_svc);
+            let svc_resp = imsa
+                .rpc(
+                    &req_svc,
+                    QMI_IMSA_GET_SERVICE_STATUS,
+                    txn_svc,
+                    QMI_RPC_TIMEOUT_MS,
+                    &mut pending_inds,
+                )
+                .ok();
+            (reg_resp, svc_resp)
+        };
+
+        if let Some(payload) = reg_resp {
+            if let Some(info) = decode_imsa_get_registration_status_resp(&payload) {
+                slot.apply_modem_reg_status(slot_id, token, &info, &mut events);
+            }
+        }
+        if let Some(payload) = svc_resp {
+            if let Some(info) = decode_imsa_service_status(&payload) {
+                events.push(slot.apply_modem_service_status(slot_id, token, &info));
+            }
+        }
+        for (hdr, payload) in pending_inds {
+            slot.handle_imsa_indication(slot_id, hdr.msg_id, &payload, &mut events);
+        }
+        events
+    }
+
+    fn handle_command(
+        &mut self,
+        slot_id: i32,
+        opcode: u32,
+        token: u32,
+        payload: &[u8],
+    ) -> (i32, Vec<OutboundEvent>) {
+        let mut events = Vec::new();
+        let slot = self.slot_mut(slot_id);
+
+        match opcode {
+            CMD_ENABLE_IMS => {
+                let kv = parse_kv(payload);
+                if let Some(sub) = kv.get("subId").and_then(|s| s.parse::<i32>().ok()) {
+                    slot.sub_id = sub;
+                }
+                // Bind QMI_IMSS and enable IMS + VoLTE/ViLTE/UT/SMSoIP on modem (0x008F).
+                if let Some(imss) = slot.qmi.ensure_imss(slot_id) {
+                    let txn = imss.alloc_txn_id();
+                    let cfg = ImssServiceEnableConfig {
+                        ims_service_enable: Some(true),
+                        volte_enabled: Some(true),
+                        vilte_enabled: Some(true),
+                        mobile_data_enabled: Some(true),
+                        ut_enabled: Some(true),
+                        smsoip_enabled: Some(true),
+                        ..ImssServiceEnableConfig::default()
+                    };
+                    let req = encode_imss_set_service_enable_config(txn, &cfg);
+                    let mut ignored = Vec::new();
+                    match imss.rpc(
+                        &req,
+                        QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    ) {
+                        Ok(resp) => {
+                            let res = parse_qmi_result(&resp);
+                            ims_log(&format!(
+                                "QMI_IMSS SET_SERVICE_ENABLE (0x008F) slot={} res={:?}",
+                                slot_id, res
+                            ));
+                        }
+                        Err(e) => {
+                            ims_log(&format!(
+                                "QMI_IMSS SET_SERVICE_ENABLE (0x008F) slot={} rpc err={}",
+                                slot_id, e
+                            ));
+                        }
+                    }
+                }
+                // Pre-bind QMI_WMS for SMSoIP if available.
+                let _ = slot.qmi.ensure_wms(slot_id);
+                // Bind QMI_IMSA, register indications, and query real modem reg & service status.
+                // Never emit fake/synthetic REGISTERED or SMS capabilities!
+                events.extend(Self::query_imsa_status(slot, slot_id, token));
+            }
+            CMD_DISABLE_IMS => {
+                if let Some(imss) = slot.qmi.ensure_imss(slot_id) {
+                    let txn = imss.alloc_txn_id();
+                    let cfg = ImssServiceEnableConfig {
+                        ims_service_enable: Some(false),
+                        ..ImssServiceEnableConfig::default()
+                    };
+                    let req = encode_imss_set_service_enable_config(txn, &cfg);
+                    let mut ignored = Vec::new();
+                    let _ = imss.rpc(
+                        &req,
+                        QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    );
+                }
+                slot.calls.clear();
+                let info = ImsaRegistrationInfo {
+                    status: ImsaRegStatus::NotRegistered,
+                    error_code: None,
+                    error_string: None,
+                    network: ImsaRatType::Unknown,
+                    p_associated_uris: Vec::new(),
+                };
+                slot.apply_modem_reg_status(slot_id, token, &info, &mut events);
+            }
+            CMD_RESET_IMS => {
+                *slot = SlotState::new(slot_id);
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_REG_STATE_CHANGED,
+                    token,
+                    payload: b"state=UNREGISTERED;rat=-1;reset=true".to_vec(),
+                });
+            }
+            CMD_TRIGGER_FULL_REG => {
+                if let Some(imss) = slot.qmi.ensure_imss(slot_id) {
+                    let txn = imss.alloc_txn_id();
+                    let cfg = ImssServiceEnableConfig {
+                        ims_service_enable: Some(true),
+                        volte_enabled: Some(true),
+                        vilte_enabled: Some(true),
+                        mobile_data_enabled: Some(true),
+                        ut_enabled: Some(true),
+                        smsoip_enabled: Some(true),
+                        ..ImssServiceEnableConfig::default()
+                    };
+                    let req = encode_imss_set_service_enable_config(txn, &cfg);
+                    let mut ignored = Vec::new();
+                    let _ = imss.rpc(
+                        &req,
+                        QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    );
+                }
+                events.extend(Self::query_imsa_status(slot, slot_id, token));
+            }
+            CMD_TRIGGER_DEREG => {
+                if let Some(imss) = slot.qmi.ensure_imss(slot_id) {
+                    let txn = imss.alloc_txn_id();
+                    let cfg = ImssServiceEnableConfig {
+                        ims_service_enable: Some(false),
+                        ..ImssServiceEnableConfig::default()
+                    };
+                    let req = encode_imss_set_service_enable_config(txn, &cfg);
+                    let mut ignored = Vec::new();
+                    let _ = imss.rpc(
+                        &req,
+                        QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    );
+                }
+                events.extend(Self::query_imsa_status(slot, slot_id, token));
+            }
+            CMD_UPDATE_CAPABILITIES => {
+                let kv = parse_kv(payload);
+                let cap = kv
+                    .get("cap")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let rat = kv
+                    .get("rat")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let enabled = kv.get("enabled").copied() == Some("true");
+
+                let mut cfg = ImssServiceEnableConfig::default();
+                if (cap & MMTEL_CAP_VOICE) != 0 {
+                    match rat {
+                        0 => cfg.volte_enabled = Some(enabled),
+                        1 => cfg.wifi_calling_enabled = Some(enabled),
+                        3 => cfg.vonr_enabled = Some(enabled),
+                        _ => {} // Do not let CROSS_SIM (rat == 2) clobber volte_enabled
+                    }
+                }
+                if (cap & MMTEL_CAP_VIDEO) != 0 && (rat == 0 || rat == 3) {
+                    cfg.vilte_enabled = Some(enabled);
+                }
+                if (cap & MMTEL_CAP_UT) != 0 {
+                    cfg.ut_enabled = Some(enabled);
+                }
+                if (cap & MMTEL_CAP_SMS) != 0 {
+                    cfg.smsoip_enabled = Some(enabled);
+                }
+
+                // Drive modem via QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG (0x0069).
+                // Do NOT synthetically emit EVT_CAPABILITY_STATUS — wait for real
+                // QMI_IMSA_SERVICE_STATUS_IND (0x0024) from the modem!
+                if let Some(imss) = slot.qmi.ensure_imss(slot_id) {
+                    let txn = imss.alloc_txn_id();
+                    let req = encode_imss_set_service_enable_config(txn, &cfg);
+                    let mut ignored = Vec::new();
+                    let _ = imss.rpc(
+                        &req,
+                        QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    );
+                }
+            }
+            CMD_UPDATE_SIP_DELEGATE_REG | CMD_DEREG_SIP_DELEGATE => {
+                slot.sip_delegate_active = opcode == CMD_UPDATE_SIP_DELEGATE_REG;
+            }
+            CMD_CALL_START | CMD_CALL_START_CONF => {
+                let kv = parse_kv(payload);
+                let call_id = kv
+                    .get("callId")
+                    .copied()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("call-0")
+                    .to_string();
+                let callee = kv.get("callee").copied().unwrap_or("sip:conference@ims");
+                let call_type = kv
+                    .get("callType")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(2);
+                // Android ImsCallProfile.CALL_TYPE_VT = 4 (and >= 4 for video variants)
+                let is_video = call_type >= 4;
+
+                let audio_port = slot.alloc_audio_port();
+                let session_id = slot.next_session_id;
+                slot.next_session_id = slot.next_session_id.wrapping_add(1);
+                let local_ip = slot.registration.config.local_ip.clone();
+                let sdp_offer = if is_video {
+                    let video_port = slot.alloc_video_port();
+                    SdpSession::build_vilte_offer(&local_ip, audio_port, video_port, session_id)
+                } else {
+                    SdpSession::build_volte_offer(&local_ip, audio_port, session_id)
+                };
+
+                let remote_uri = if callee.starts_with("sip:") || callee.starts_with("tel:") {
+                    callee.to_string()
+                } else {
+                    format!("tel:{callee}")
+                };
+
+                let params = OutgoingCallParams {
+                    call_id: call_id.clone(),
+                    local_tag: format!("tag-{session_id}"),
+                    local_uri: slot.registration.preferred_identity().to_string(),
+                    remote_uri,
+                    local_contact: slot.registration.config.local_contact_uri(),
+                    local_via_host: slot.registration.config.local_via_host(),
+                    transport: slot.registration.config.transport,
+                    route_set: slot.registration.service_route_uris(),
+                    access_network_info: Some(slot.registration.config.access_network_info.clone()),
+                    sdp_offer,
+                    is_video,
+                };
+
+                let (dialog, invite_req) = CallDialog::start_outgoing(params);
+                let sip_len = invite_req.to_bytes().len();
+                let state_str = call_state_name(dialog.state);
+
+                let ssrc = 0x5956_0000u32 ^ (session_id as u32);
+                let active_call = ActiveCall {
+                    dialog,
+                    audio_rtp: RtpPacketizer::new(ssrc, 107, 1, 0),
+                    _jitter_buf: AdaptiveJitterBuffer::with_default_plc(JitterConfig::default()),
+                    dtmf_gen: DtmfGenerator::new(16_000, 20),
+                    muted: false,
+                    held: false,
+                    rtp_packets_sent: 0,
+                };
+                slot.calls.insert(call_id.clone(), active_call);
+
+                let body = format!(
+                    "callId={call_id};state={state_str};video={is_video};sipLen={sip_len}"
+                );
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_CALL_STATE_CHANGED,
+                    token,
+                    payload: body.into_bytes(),
+                });
+            }
+            CMD_CALL_ACCEPT => {
+                let kv = parse_kv(payload);
+                if let Some(call_id) = kv.get("callId").copied() {
+                    if let Some(call) = slot.calls.get_mut(call_id) {
+                        call.dialog.state = CallState::Established;
+                        let body = format!(
+                            "callId={call_id};state={}",
+                            call_state_name(call.dialog.state)
+                        );
+                        events.push(OutboundEvent {
+                            slot_id,
+                            opcode: EVT_CALL_STATE_CHANGED,
+                            token,
+                            payload: body.into_bytes(),
+                        });
+                    }
+                }
+            }
+            CMD_CALL_REJECT | CMD_CALL_TERMINATE => {
+                let kv = parse_kv(payload);
+                if let Some(call_id) = kv.get("callId").copied() {
+                    let mut sip_len = 0usize;
+                    let mut rtcp_len = 0usize;
+                    if let Some(mut call) = slot.calls.remove(call_id) {
+                        let req = if call.dialog.state == CallState::Established {
+                            call.dialog.create_bye()
+                        } else {
+                            call.dialog.create_cancel()
+                        };
+                        sip_len = req.to_bytes().len();
+                        let bye = RtcpPacket::Goodbye(ByePacket {
+                            ssrcs: vec![call.audio_rtp.ssrc()],
+                            reason: Some("call terminated".to_string()),
+                        });
+                        if let Ok(bytes) = RtcpPacket::serialize_compound(&[bye]) {
+                            rtcp_len = bytes.len();
+                        }
+                    }
+                    let body = format!(
+                        "callId={call_id};state=TERMINATED;sipLen={sip_len};rtcpLen={rtcp_len}"
+                    );
+                    events.push(OutboundEvent {
+                        slot_id,
+                        opcode: EVT_CALL_STATE_CHANGED,
+                        token,
+                        payload: body.into_bytes(),
+                    });
+                }
+            }
+            CMD_CALL_HOLD | CMD_CALL_RESUME => {
+                let kv = parse_kv(payload);
+                if let Some(call_id) = kv.get("callId").copied() {
+                    if let Some(call) = slot.calls.get_mut(call_id) {
+                        call.held = opcode == CMD_CALL_HOLD;
+                        let body = format!(
+                            "callId={call_id};state={};held={}",
+                            call_state_name(call.dialog.state),
+                            call.held
+                        );
+                        events.push(OutboundEvent {
+                            slot_id,
+                            opcode: EVT_CALL_STATE_CHANGED,
+                            token,
+                            payload: body.into_bytes(),
+                        });
+                    }
+                }
+            }
+            CMD_CALL_MUTE => {
+                let kv = parse_kv(payload);
+                if let Some(call_id) = kv.get("callId").copied() {
+                    if let Some(call) = slot.calls.get_mut(call_id) {
+                        call.muted = kv.get("muted").copied() == Some("true");
+                    }
+                }
+            }
+            CMD_CALL_DTMF => {
+                let kv = parse_kv(payload);
+                let digit = kv
+                    .get("digit")
+                    .and_then(|s| s.chars().next())
+                    .unwrap_or('0');
+                if let Some(call_id) = kv.get("callId").copied() {
+                    if let Some(call) = slot.calls.get_mut(call_id) {
+                        if let Ok(events_seq) = call.dtmf_gen.generate_digit(digit, 10, 100) {
+                            let mut sent = 0u32;
+                            for (marker, ev) in events_seq {
+                                if let Ok(ev_bytes) = ev.to_bytes() {
+                                    let pkt = call.audio_rtp.packetize(
+                                        ev_bytes.to_vec(),
+                                        marker,
+                                        320,
+                                    );
+                                    if pkt.to_bytes().is_ok() {
+                                        sent = sent.saturating_add(1);
+                                    }
+                                }
+                            }
+                            call.rtp_packets_sent = call.rtp_packets_sent.saturating_add(sent);
+                            slot.total_rtp_packets = slot.total_rtp_packets.saturating_add(sent);
+                        }
+                    }
+                }
+            }
+            CMD_SMS_SEND => {
+                // NativeImsBridge.sendSms packs: UTF-8 header + '\0' + raw TPDU bytes
+                let (hdr_bytes, pdu_bytes) = match payload.iter().position(|&b| b == 0) {
+                    Some(nul) => (&payload[..nul], &payload[nul + 1..]),
+                    None => (payload, &[][..]),
+                };
+                let kv = parse_kv(hdr_bytes);
+                let msg_ref = kv
+                    .get("ref")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let smsc = kv.get("smsc").copied().unwrap_or("");
+
+                let mut pending_inds = Vec::new();
+                let body = match slot.qmi.ensure_wms(slot_id) {
+                    Some(wms) => {
+                        let txn = wms.alloc_txn_id();
+                        match encode_wms_raw_send_ims(txn, smsc, pdu_bytes) {
+                            Some(req) => match wms.rpc(
+                                &req,
+                                QMI_WMS_RAW_SEND,
+                                txn,
+                                QMI_WMS_SEND_TIMEOUT_MS,
+                                &mut pending_inds,
+                            ) {
+                                Ok(resp_payload) => {
+                                    let resp = decode_wms_raw_send_resp(&resp_payload);
+                                    let out_ref = resp
+                                        .message_id
+                                        .map(u32::from)
+                                        .unwrap_or(msg_ref);
+                                    if resp.qmi_result == QMI_RESULT_SUCCESS {
+                                        format!(
+                                            "status={IMS_SMS_SEND_STATUS_OK};ref={out_ref};reason=0;networkError=-1;pduLen={}",
+                                            pdu_bytes.len()
+                                        )
+                                    } else {
+                                        let rp = resp.rp_cause.map(|c| c as i32).unwrap_or(-1);
+                                        let tp = resp.tp_cause.map(|c| c as i32).unwrap_or(-1);
+                                        format!(
+                                            "status={IMS_SMS_SEND_STATUS_ERROR_FALLBACK};ref={out_ref};reason=4;qmiErr={};rpCause={rp};tpCause={tp};networkError={rp};pduLen={}",
+                                            resp.qmi_error,
+                                            pdu_bytes.len()
+                                        )
+                                    }
+                                }
+                                Err(errno) => format!(
+                                    "status={IMS_SMS_SEND_STATUS_ERROR_FALLBACK};ref={msg_ref};reason=4;errno={errno};networkError=-1;pduLen={}",
+                                    pdu_bytes.len()
+                                ),
+                            },
+                            None => format!(
+                                "status={IMS_SMS_SEND_STATUS_ERROR_FALLBACK};ref={msg_ref};reason=1;networkError=-1;pduLen={}",
+                                pdu_bytes.len()
+                            ),
+                        }
+                    }
+                    None => format!(
+                        "status={IMS_SMS_SEND_STATUS_ERROR_FALLBACK};ref={msg_ref};reason=4;networkError=-1;pduLen={}",
+                        pdu_bytes.len()
+                    ),
+                };
+
+                for (hdr, ind_payload) in pending_inds {
+                    slot.handle_wms_indication(slot_id, hdr.msg_id, &ind_payload, &mut events);
+                }
+
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_SMS_SEND_RESULT,
+                    token,
+                    payload: body.into_bytes(),
+                });
+            }
+            CMD_SMS_ACK => {
+                // NativeImsBridge.acknowledgeSms packs: ref=<msgRef>;result=<result>;pduLen=<len>
+                let kv = parse_kv(payload);
+                let msg_ref = kv
+                    .get("ref")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let result = kv
+                    .get("result")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(1);
+                let success = result == 1; // ImsSmsImplBase.DELIVER_STATUS_OK = 1
+                let mt_txn_id = slot.last_mt_sms_txn_id.take().unwrap_or(msg_ref);
+                let (rp_cause, tp_cause) = if success {
+                    (None, None)
+                } else if result == 3 {
+                    // DELIVER_STATUS_ERROR_NO_MEMORY -> RP-Cause 0x16, TP-Cause 0xD3
+                    (Some(0x0016), Some(0xD3))
+                } else {
+                    (Some(0x006F), Some(0xFF))
+                };
+
+                if let Some(wms) = slot.qmi.ensure_wms(slot_id) {
+                    let txn = wms.alloc_txn_id();
+                    let req =
+                        encode_wms_send_ack_ims(txn, mt_txn_id, success, rp_cause, tp_cause);
+                    let mut ignored = Vec::new();
+                    let _ = wms.rpc(
+                        &req,
+                        QMI_WMS_SEND_ACK,
+                        txn,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored,
+                    );
+                }
+            }
+            CMD_CALL_MERGE
+            | CMD_CALL_UPDATE
+            | CMD_CALL_DEFLECT
+            | CMD_CALL_TRANSFER
+            | CMD_CALL_USSD
+            | CMD_CALL_RTT
+            | CMD_CALL_RTP_EXT
+            | CMD_CALL_ANBR
+            | CMD_CALL_CONF_PARTICIPANTS
+            | CMD_VIDEO_CONTROL
+            | CMD_SMS_ACK_REPORT
+            | CMD_SMS_MEMORY_AVAILABLE
+            | CMD_SRVCC_EVENT => {}
+            CMD_UT_REQUEST => {
+                let kv = parse_kv(payload);
+                let op = kv.get("op").copied().unwrap_or("unknown");
+                let body = format!("op={op};status=QUEUED");
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_UT_RESPONSE,
+                    token,
+                    payload: body.into_bytes(),
+                });
+            }
+            CMD_SIP_DELEGATE_CREATE => {
+                slot.sip_delegate_active = true;
+            }
+            CMD_SIP_DELEGATE_DESTROY => {
+                slot.sip_delegate_active = false;
+            }
+            CMD_SIP_DELEGATE_SEND => {
+                let parsed_ok = SipMessage::parse(payload).is_ok();
+                let body = format!("parsed={parsed_ok};len={}", payload.len());
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_SIP_DELEGATE_MESSAGE,
+                    token,
+                    payload: body.into_bytes(),
+                });
+            }
+            CMD_TTY_MODE => {
+                let kv = parse_kv(payload);
+                if let Some(m) = kv.get("mode").and_then(|s| s.parse::<i32>().ok()) {
+                    slot.tty_mode = m;
+                }
+            }
+            CMD_TB_CALL_WAITING => {
+                let kv = parse_kv(payload);
+                slot.tb_call_waiting = kv.get("enabled").copied() == Some("true");
+            }
+            _ => {
+                return (YIMS_ERR_UNKNOWN_OPCODE, events);
+            }
+        }
+
+        (YIMS_OK, events)
+    }
+}
+
+// ============================================================================
+// C-ABI FFI Entrypoints
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn yasvara_ims_engine_create() -> *mut YasvaraImsEngine {
+    let engine = Box::new(YasvaraImsEngine {
+        inner: Arc::new(Mutex::new(EngineInner {
+            callback: CallbackBinding {
+                cb: None,
+                user_ctx: core::ptr::null_mut(),
+            },
+            slots: BTreeMap::new(),
+        })),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        ind_thread: Mutex::new(None),
+        dcm_thread: Mutex::new(None),
+    });
+    #[cfg(target_os = "android")]
+    {
+        let shutdown = Arc::clone(&engine.shutdown);
+        if let Ok(handle) = thread::Builder::new()
+            .name("yasvara-ims-dcm".to_string())
+            .spawn(move || ims_dcm_server_loop(shutdown))
+        {
+            if let Ok(mut g) = engine.dcm_thread.lock() {
+                *g = Some(handle);
+            }
+        }
+    }
+    Box::into_raw(engine)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_destroy(engine: *mut YasvaraImsEngine) {
+    if !engine.is_null() {
+        // SAFETY: `engine` was allocated via `Box::into_raw` in `yasvara_ims_engine_create`.
+        let boxed = unsafe { Box::from_raw(engine) };
+        boxed.shutdown.store(true, Ordering::Release);
+        if let Ok(mut guard) = boxed.ind_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        if let Ok(mut guard) = boxed.dcm_thread.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+        drop(boxed);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_set_event_callback(
+    engine: *mut YasvaraImsEngine,
+    cb: YasvaraImsEventCallback,
+    user_ctx: *mut c_void,
+) {
+    if engine.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes a valid `YasvaraImsEngine` pointer from `create`.
+    let eng = unsafe { &*engine };
+    if let Ok(mut inner) = eng.inner.lock() {
+        inner.callback = CallbackBinding { cb, user_ctx };
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_handle_command(
+    engine: *mut YasvaraImsEngine,
+    slot_id: i32,
+    opcode: u32,
+    token: u32,
+    payload: *const u8,
+    payload_len: usize,
+) -> i32 {
+    if engine.is_null() || payload_len > MAX_PAYLOAD_BYTES || (payload_len > 0 && payload.is_null())
+    {
+        return YIMS_ERR_INVALID_ARG;
+    }
+
+    let payload_slice: &[u8] = if payload_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `payload` is valid for `payload_len` bytes.
+        unsafe { slice::from_raw_parts(payload, payload_len) }
+    };
+
+    // SAFETY: Caller guarantees `engine` is a live `YasvaraImsEngine`.
+    let eng = unsafe { &*engine };
+    let (rc, events, binding) = match eng.inner.lock() {
+        Ok(mut inner) => {
+            let (rc, events) = inner.handle_command(slot_id, opcode, token, payload_slice);
+            (rc, events, inner.callback)
+        }
+        Err(_) => return YIMS_ERR_INTERNAL,
+    };
+
+    eng.ensure_indication_thread();
+    dispatch_events(binding, &events);
+    rc
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_handle_frame(
+    engine: *mut YasvaraImsEngine,
+    frame: *const u8,
+    frame_len: usize,
+) -> i32 {
+    if engine.is_null() || frame.is_null() || frame_len < HEADER_SIZE {
+        return YIMS_ERR_INVALID_FRAME;
+    }
+    // SAFETY: Caller guarantees `frame` is readable for `frame_len` bytes.
+    let bytes = unsafe { slice::from_raw_parts(frame, frame_len) };
+    let Some(hdr) = decode_header(bytes) else {
+        return YIMS_ERR_INVALID_FRAME;
+    };
+    let expected_len = HEADER_SIZE + (hdr.payload_len as usize);
+    if frame_len < expected_len {
+        return YIMS_ERR_INVALID_FRAME;
+    }
+    let payload = &bytes[HEADER_SIZE..expected_len];
+    // SAFETY: `payload` is a valid slice within `frame`.
+    unsafe {
+        yasvara_ims_engine_handle_command(
+            engine,
+            hdr.slot_id,
+            hdr.opcode,
+            hdr.token,
+            payload.as_ptr(),
+            payload.len(),
+        )
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_encode_frame(
+    slot_id: i32,
+    opcode: u32,
+    token: u32,
+    payload: *const u8,
+    payload_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_buf.is_null()
+        || payload_len > MAX_PAYLOAD_BYTES
+        || (payload_len > 0 && payload.is_null())
+        || out_cap < HEADER_SIZE + payload_len
+    {
+        return 0;
+    }
+    let payload_slice: &[u8] = if payload_len == 0 {
+        &[]
+    } else {
+        // SAFETY: Caller guarantees `payload` is readable for `payload_len` bytes.
+        unsafe { slice::from_raw_parts(payload, payload_len) }
+    };
+    let Some(encoded) = encode_frame(slot_id, opcode, token, payload_slice) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `out_buf` is writable for `out_cap >= encoded.len()` bytes.
+    let out_slice = unsafe { slice::from_raw_parts_mut(out_buf, encoded.len()) };
+    out_slice.copy_from_slice(&encoded);
+    encoded.len()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_decode_header(
+    hdr: *const u8,
+    hdr_len: usize,
+    out_slot_id: *mut i32,
+    out_opcode: *mut u32,
+    out_token: *mut u32,
+    out_payload_len: *mut u32,
+) -> i32 {
+    if hdr.is_null()
+        || hdr_len < HEADER_SIZE
+        || out_slot_id.is_null()
+        || out_opcode.is_null()
+        || out_token.is_null()
+        || out_payload_len.is_null()
+    {
+        return YIMS_ERR_INVALID_ARG;
+    }
+    // SAFETY: Caller guarantees `hdr` is readable for `hdr_len` bytes.
+    let bytes = unsafe { slice::from_raw_parts(hdr, hdr_len) };
+    let Some(parsed) = decode_header(bytes) else {
+        return YIMS_ERR_INVALID_FRAME;
+    };
+    // SAFETY: Output pointers were checked non-null above.
+    unsafe {
+        *out_slot_id = parsed.slot_id;
+        *out_opcode = parsed.opcode;
+        *out_token = parsed.token;
+        *out_payload_len = parsed.payload_len;
+    }
+    YIMS_OK
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_slot_reg_state(
+    engine: *const YasvaraImsEngine,
+    slot_id: i32,
+) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `engine` is valid.
+    let eng = unsafe { &*engine };
+    eng.inner
+        .lock()
+        .ok()
+        .and_then(|inner| {
+            inner
+                .slots
+                .get(&slot_id)
+                .map(|s| reg_state_code(s.registration.state))
+        })
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_active_call_count(
+    engine: *const YasvaraImsEngine,
+    slot_id: i32,
+) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `engine` is valid.
+    let eng = unsafe { &*engine };
+    eng.inner
+        .lock()
+        .ok()
+        .and_then(|inner| inner.slots.get(&slot_id).map(|s| s.calls.len() as u32))
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_ims_engine_rtp_packet_count(
+    engine: *const YasvaraImsEngine,
+    slot_id: i32,
+) -> u32 {
+    if engine.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `engine` is valid.
+    let eng = unsafe { &*engine };
+    eng.inner
+        .lock()
+        .ok()
+        .and_then(|inner| inner.slots.get(&slot_id).map(|s| s.total_rtp_packets))
+        .unwrap_or(0)
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct CapturedEvent {
+        slot_id: i32,
+        opcode: u32,
+        token: u32,
+        payload: String,
+    }
+
+    unsafe extern "C" fn test_callback(
+        user_ctx: *mut c_void,
+        slot_id: i32,
+        event_opcode: u32,
+        token: u32,
+        payload: *const u8,
+        payload_len: usize,
+    ) {
+        let log = unsafe { &mut *(user_ctx as *mut Vec<CapturedEvent>) };
+        let bytes = if payload_len == 0 || payload.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(payload, payload_len) }
+        };
+        log.push(CapturedEvent {
+            slot_id,
+            opcode: event_opcode,
+            token,
+            payload: String::from_utf8_lossy(bytes).into_owned(),
+        });
+    }
+
+    #[test]
+    fn frame_codec_roundtrip_and_validation() {
+        let payload = b"subId=42";
+        let frame = encode_frame(0, CMD_ENABLE_IMS, 7, payload).expect("encode");
+        assert_eq!(frame.len(), HEADER_SIZE + payload.len());
+        assert_eq!(&frame[0..4], b"YIMS");
+
+        let hdr = decode_header(&frame).expect("decode");
+        assert_eq!(hdr.slot_id, 0);
+        assert_eq!(hdr.opcode, CMD_ENABLE_IMS);
+        assert_eq!(hdr.token, 7);
+        assert_eq!(hdr.payload_len as usize, payload.len());
+
+        let mut bad_magic = frame.clone();
+        bad_magic[0] = b'X';
+        assert!(decode_header(&bad_magic).is_none());
+
+        let mut bad_ver = frame.clone();
+        bad_ver[7] = 2;
+        assert!(decode_header(&bad_ver).is_none());
+
+        let mut huge = frame.clone();
+        huge[20..24].copy_from_slice(&((MAX_PAYLOAD_BYTES as u32) + 1).to_be_bytes());
+        assert!(decode_header(&huge).is_none());
+
+        assert!(decode_header(&frame[..12]).is_none());
+    }
+
+    #[test]
+    fn no_synthetic_reg_or_caps_when_modem_unregistered() {
+        let engine = yasvara_ims_engine_create();
+        let mut events: Vec<CapturedEvent> = Vec::new();
+        unsafe {
+            yasvara_ims_engine_set_event_callback(
+                engine,
+                Some(test_callback),
+                (&mut events as *mut Vec<CapturedEvent>).cast::<c_void>(),
+            );
+
+            // Offline (no QRTR modem): CMD_ENABLE_IMS must NOT emit fake REGISTERED
+            let enable = encode_frame(0, CMD_ENABLE_IMS, 1, b"subId=101").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, enable.as_ptr(), enable.len()),
+                YIMS_OK
+            );
+            assert_eq!(yasvara_ims_engine_slot_reg_state(engine, 0), 0); // Unregistered
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| e.opcode == EVT_REG_STATE_CHANGED && e.payload.contains("REGISTERED")),
+                "must not synthesize REGISTERED when modem is offline"
+            );
+
+            // CMD_UPDATE_CAPABILITIES must NOT emit synthetic EVT_CAPABILITY_STATUS(SMS)
+            let cap = encode_frame(0, CMD_UPDATE_CAPABILITIES, 2, b"cap=8;rat=0;enabled=true")
+                .unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, cap.as_ptr(), cap.len()),
+                YIMS_OK
+            );
+            assert!(
+                !events.iter().any(|e| e.opcode == EVT_CAPABILITY_STATUS),
+                "must not synthesize EVT_CAPABILITY_STATUS without QMI_IMSA_SERVICE_STATUS_IND"
+            );
+
+            // CMD_DISABLE_IMS reports honest UNREGISTERED
+            let dereg = encode_frame(0, CMD_DISABLE_IMS, 3, b"subId=101").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, dereg.as_ptr(), dereg.len()),
+                YIMS_OK
+            );
+            assert_eq!(yasvara_ims_engine_slot_reg_state(engine, 0), 0);
+            let last = events.last().unwrap();
+            assert_eq!(last.slot_id, 0);
+            assert_eq!(last.token, 3);
+            assert_eq!(last.opcode, EVT_REG_STATE_CHANGED);
+            assert!(last.payload.contains("state=UNREGISTERED"));
+
+            yasvara_ims_engine_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn qmi_imsa_indications_drive_real_reg_and_capability_events() {
+        let mut slot = SlotState::new(0);
+        let mut events = Vec::new();
+
+        // Build real QMI_IMSA_REGISTRATION_STATUS_IND (0x0023): Registered over LTE (IMSA_WWAN = 1)
+        // with p_associated_uri TLV 0x14 (exact Qualcomm QMI_IMSA wire layout).
+        let mut reg_ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMSA_REGISTRATION_STATUS_IND, 96);
+        reg_ind.push_u8(0x01, 1);
+        reg_ind.push_u32(0x11, 2); // Registered
+        reg_ind.push_u32(0x13, 1); // IMSA_WWAN_V01 (LTE)
+        let uri1 = b"sip:+6285717611301@ims.mnc001.mcc510.3gppnetwork.org";
+        let uri2 = b"sip:+6285717611301@ims.indosat.com;user=phone";
+        let mut uri_tlv = Vec::new();
+        uri_tlv.push(2u8);
+        uri_tlv.push(uri1.len() as u8);
+        uri_tlv.extend_from_slice(uri1);
+        uri_tlv.push(uri2.len() as u8);
+        uri_tlv.extend_from_slice(uri2);
+        reg_ind.push_raw(0x14, &uri_tlv);
+        let reg_frame = reg_ind.finish();
+        let (hdr, payload) = decode_qmi_frame(&reg_frame).unwrap();
+        assert_eq!(hdr.msg_id, QMI_IMSA_REGISTRATION_STATUS_IND);
+        slot.handle_imsa_indication(0, hdr.msg_id, payload, &mut events);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].opcode, EVT_REG_STATE_CHANGED);
+        let reg_text = String::from_utf8(events[0].payload.clone()).unwrap();
+        assert!(reg_text.contains("state=REGISTERED"));
+        assert!(reg_text.contains("rat=0")); // REGISTRATION_TECH_LTE
+        assert_eq!(slot.registration.state, RegState::Registered);
+
+        assert_eq!(events[1].opcode, EVT_REG_URI_CHANGED);
+        let uri_text = String::from_utf8(events[1].payload.clone()).unwrap();
+        assert!(uri_text.contains("sip:+6285717611301@ims.mnc001.mcc510.3gppnetwork.org"));
+        assert!(uri_text.contains("sip:+6285717611301@ims.indosat.com;user=phone"));
+
+        // Verify RAT enum mapping: WLAN(0)/IWLAN(2) -> 1, WWAN(1) -> 0, CROSS_SIM(3) -> 2
+        assert_eq!(ImsaRatType::from_u32(0).to_android_reg_tech(), 1);
+        assert_eq!(ImsaRatType::from_u32(1).to_android_reg_tech(), 0);
+        assert_eq!(ImsaRatType::from_u32(2).to_android_reg_tech(), 1);
+        assert_eq!(ImsaRatType::from_u32(3).to_android_reg_tech(), 2);
+
+        // Build real QMI_IMSA_SERVICE_STATUS_IND (0x0024): VoIP Full, SMS Full, VT Full, UT Full
+        let mut svc_ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMSA_SERVICE_STATUS_IND, 32);
+        svc_ind.push_u32(0x10, 2); // SMS FullService
+        svc_ind.push_u32(0x11, 2); // VoIP FullService
+        svc_ind.push_u32(0x12, 2); // VT FullService
+        svc_ind.push_u32(0x16, 2); // UT FullService
+        let svc_frame = svc_ind.finish();
+        let (shdr, spayload) = decode_qmi_frame(&svc_frame).unwrap();
+        slot.handle_imsa_indication(0, shdr.msg_id, spayload, &mut events);
+
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[2].opcode, EVT_CAPABILITY_STATUS);
+        let cap_text = String::from_utf8(events[2].payload.clone()).unwrap();
+        assert!(cap_text.contains("caps=15")); // VOICE(1)|VIDEO(2)|UT(4)|SMS(8)
+        assert!(cap_text.contains("voice=1"));
+        assert!(cap_text.contains("video=1"));
+        assert!(cap_text.contains("ut=1"));
+        assert!(cap_text.contains("sms=1"));
+        assert_eq!(
+            slot.capabilities_mask,
+            MMTEL_CAP_VOICE | MMTEL_CAP_VIDEO | MMTEL_CAP_UT | MMTEL_CAP_SMS
+        );
+
+        // Subsequent partial SERVICE_STATUS_IND omitting UT (0x16) must preserve UT capability.
+        let mut partial_ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMSA_SERVICE_STATUS_IND, 24);
+        partial_ind.push_u32(0x10, 2); // SMS FullService
+        partial_ind.push_u32(0x11, 2); // VoIP FullService
+        let partial_frame = partial_ind.finish();
+        let (phdr, ppayload) = decode_qmi_frame(&partial_frame).unwrap();
+        slot.handle_imsa_indication(0, phdr.msg_id, ppayload, &mut events);
+        assert_eq!(
+            slot.capabilities_mask,
+            MMTEL_CAP_VOICE | MMTEL_CAP_VIDEO | MMTEL_CAP_UT | MMTEL_CAP_SMS
+        );
+    }
+
+    #[test]
+    fn qmi_imsa_imss_wms_wire_encodings() {
+        // QMI_IMSA_BIND_SUBSCRIPTION (0x0033): TLV 0x10 u32 LE = slot
+        let imsa_bind = encode_imsa_bind_subscription(1, 1);
+        let (h, p) = decode_qmi_frame(&imsa_bind).unwrap();
+        assert_eq!(h.msg_id, QMI_IMSA_BIND_SUBSCRIPTION);
+        assert_eq!(find_tlv(p, 0x10), Some(&1u32.to_le_bytes()[..]));
+
+        // QMI_IMSA_IND_REGISTER (0x0022)
+        let imsa_ind = encode_imsa_ind_register(2);
+        let (h, p) = decode_qmi_frame(&imsa_ind).unwrap();
+        assert_eq!(h.msg_id, QMI_IMSA_IND_REGISTER);
+        assert_eq!(find_tlv(p, 0x10), Some(&[1u8][..]));
+        assert_eq!(find_tlv(p, 0x11), Some(&[1u8][..]));
+
+        // QMI_IMSS_BIND_SUBSCRIPTION (0x0098): TLV 0x01 u32 LE = slot
+        let imss_bind = encode_imss_bind_subscription(3, 1);
+        let (h, p) = decode_qmi_frame(&imss_bind).unwrap();
+        assert_eq!(h.msg_id, QMI_IMSS_BIND_SUBSCRIPTION);
+        assert_eq!(find_tlv(p, 0x01), Some(&1u32.to_le_bytes()[..]));
+
+        // QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG (0x008F, SM8735 IDL v1.110)
+        let imss_cfg = encode_imss_set_service_enable_config(
+            4,
+            &ImssServiceEnableConfig {
+                ims_service_enable: Some(true),
+                volte_enabled: Some(true),
+                vilte_enabled: Some(true),
+                mobile_data_enabled: Some(true),
+                ut_enabled: Some(true),
+                smsoip_enabled: Some(true),
+                ..ImssServiceEnableConfig::default()
+            },
+        );
+        let (h, p) = decode_qmi_frame(&imss_cfg).unwrap();
+        assert_eq!(h.msg_id, QMI_IMSS_SET_IMS_SERVICE_ENABLE_CONFIG);
+        assert_eq!(h.msg_id, 0x008F);
+        assert_eq!(find_tlv(p, 0x10), Some(&[1u8][..])); // volte_enabled
+        assert_eq!(find_tlv(p, 0x11), Some(&[1u8][..])); // vilte_enabled
+
+        assert_eq!(find_tlv(p, 0x12), Some(&[1u8][..])); // mobile_data_enabled
+        assert_eq!(find_tlv(p, 0x18), Some(&[1u8][..])); // ims_service_enable
+        assert_eq!(find_tlv(p, 0x19), Some(&[1u8][..])); // ut_enabled
+        assert_eq!(find_tlv(p, 0x1A), Some(&[1u8][..])); // smsoip_enabled
+
+        // QMI_WMS bind via 0x004C (TLV 0x01 u8 = slot)
+        let wms_bind = encode_wms_bind_subscription_ims(5, 1);
+        let (h, p) = decode_qmi_frame(&wms_bind).unwrap();
+        assert_eq!(h.msg_id, QMI_WMS_BIND_SUBSCRIPTION_IMS);
+        assert_eq!(find_tlv(p, 0x01), Some(&[1u8][..]));
+
+        // QMI_WMS_RAW_SEND (0x0020): TLV 0x01 (format=0x06, len, SMSC||TPDU) + TLV 0x13 = 1
+        let raw_send = encode_wms_raw_send_ims(6, "", &[0x11, 0x00, 0x0A, 0x81]).unwrap();
+        let (h, p) = decode_qmi_frame(&raw_send).unwrap();
+        assert_eq!(h.msg_id, QMI_WMS_RAW_SEND);
+        let tlv01 = find_tlv(p, 0x01).unwrap();
+        assert_eq!(tlv01[0], WMS_FORMAT_GW_PP);
+        assert_eq!(u16::from_le_bytes([tlv01[1], tlv01[2]]), 5); // 0x00 + 4 bytes TPDU
+        assert_eq!(&tlv01[3..], &[0x00, 0x11, 0x00, 0x0A, 0x81]);
+        assert_eq!(find_tlv(p, 0x13), Some(&[1u8][..]));
+
+        // QMI_WMS_RAW_SEND response decoding (TLV 0x01 msg_id + TLV 0x12 rp_cause + tp_cause)
+        let mut resp_b = TlvBuilder::new(QMI_CTRL_RESP, 6, QMI_WMS_RAW_SEND, 24);
+        resp_b.push_raw(0x02, &[1, 0, 0x32, 0]); // failure, qmi_err=0x0032
+        resp_b.push_u16(0x01, 42);
+        resp_b.push_raw(0x12, &[0x29, 0x00, 0xD3]); // rp_cause=41, tp_cause=0xD3
+        let resp_frame = resp_b.finish();
+        let (_, rp) = decode_qmi_frame(&resp_frame).unwrap();
+        let parsed = decode_wms_raw_send_resp(rp);
+        assert_eq!(parsed.qmi_result, 1);
+        assert_eq!(parsed.qmi_error, 0x0032);
+        assert_eq!(parsed.message_id, Some(42));
+        assert_eq!(parsed.rp_cause, Some(41));
+        assert_eq!(parsed.tp_cause, Some(0xD3));
+
+        // QMI_WMS_SEND_ACK (0x0037): success (no TLV 0x11, TLV 0x12 = 1)
+        let ack_ok = encode_wms_send_ack_ims(7, 0x1234_5678, true, None, None);
+        let (h, p) = decode_qmi_frame(&ack_ok).unwrap();
+        assert_eq!(h.msg_id, QMI_WMS_SEND_ACK);
+        assert_eq!(
+            find_tlv(p, 0x01),
+            Some(&[0x78, 0x56, 0x34, 0x12, WMS_DOMAIN_GW, 1][..])
+        );
+        assert_eq!(find_tlv(p, 0x11), None);
+        assert_eq!(find_tlv(p, 0x12), Some(&[1u8][..]));
+
+        // QMI_WMS_SEND_ACK (0x0037): failure (TLV 0x11 present + TLV 0x12 = 1)
+        let ack_fail = encode_wms_send_ack_ims(8, 0x1234_5678, false, Some(0x0016), Some(0xD3));
+        let (h, p) = decode_qmi_frame(&ack_fail).unwrap();
+        assert_eq!(h.msg_id, QMI_WMS_SEND_ACK);
+        assert_eq!(find_tlv(p, 0x11), Some(&[0x16, 0xD3][..]));
+        assert_eq!(find_tlv(p, 0x12), Some(&[1u8][..]));
+    }
+
+    #[test]
+    fn sm8735_qmi_ims_dcm_server_and_proc_if_inet6_replica() {
+        // 1. Live SM8735 /proc/net/if_inet6 sample (deprecated + WDS permanent 0x82 + SLAAC 0x00)
+        let proc_sample = "\
+fe8000000000000010d544fffe404986 1e 40 20 80 rmnet_data3
+240700003d859880b4bd15fffe5582ef 1f 40 00 20 rmnet_data4
+240700003ee6d52729267565b19d45d2 21 40 00 82 rmnet_data6
+240700003ee6d527983fe7fffee71a97 21 40 00 00 rmnet_data6
+240700003cd21b17687469fffed8f77b 1d 40 00 20 rmnet_data2
+";
+        let ip = parse_proc_if_inet6_ims_ip(proc_sample).unwrap();
+        assert_eq!(ip, "2407:0:3ee6:d527:2926:7565:b19d:45d2");
+
+        // 2. MPSS -> AP QMI_IMS_DCM_PDP_ACTIVATE_REQ_V01 (0x0020) — exact live SM8735 wire replica
+        let mut req = TlvBuilder::new_request(0x0007, QMI_IMS_DCM_PDP_ACTIVATE, 64);
+        let mut t01 = Vec::new();
+        t01.push(3u8);
+        t01.extend_from_slice(b"ims");
+        t01.extend_from_slice(&0u32.to_le_bytes()); // apn_type = IMS (0)
+        t01.extend_from_slice(&2u32.to_le_bytes()); // rat_type = LTE (2)
+        t01.extend_from_slice(&1u32.to_le_bytes()); // family_type = IPv6 (1)
+        t01.extend_from_slice(&2u16.to_le_bytes()); // profile_num = 2
+        t01.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        req.push_raw(0x01, &t01);
+        req.push_u32(0x10, 100); // cookie = 100 (0x64)
+        req.push_u32(0x13, 1); // eInstID = 1
+        let req_frame = req.finish();
+
+        let replies = handle_ims_dcm_request(&req_frame, Some(&ip), None);
+        assert_eq!(replies.len(), 2);
+
+        // Verify PDP_ACTIVATE_RSP (0x0020) echoes pdp_id=1 (0x10), cookie=100 (0x11), eInstID=1 (0x12)
+        let (rh, rp) = decode_qmi_frame(&replies[0]).unwrap();
+        assert_eq!(rh.ctrl_flags, QMI_CTRL_RESP);
+        assert_eq!(rh.txn_id, 0x0007);
+        assert_eq!(rh.msg_id, QMI_IMS_DCM_PDP_ACTIVATE);
+        assert_eq!(parse_qmi_result(rp), Some((0, 0)));
+        assert_eq!(find_tlv(rp, 0x10), Some(&[1u8][..]));
+        assert_eq!(find_tlv(rp, 0x11), Some(&100u32.to_le_bytes()[..]));
+        assert_eq!(find_tlv(rp, 0x12), Some(&1u32.to_le_bytes()[..]));
+
+        // Verify PDP_ACTIVATE_IND (0x0020) carries pdp_id=1 (0x01), cookie=100 (0x10), TYPE[0] (0x11), eInstID=1 (0x12)
+        let (ih, ipay) = decode_qmi_frame(&replies[1]).unwrap();
+        assert_eq!(ih.ctrl_flags, QMI_CTRL_IND);
+        assert_eq!(ih.msg_id, QMI_IMS_DCM_PDP_ACTIVATE);
+        assert_eq!(parse_qmi_result(ipay), Some((0, 0)));
+        assert_eq!(find_tlv(ipay, 0x01), Some(&[1u8][..]));
+        assert_eq!(find_tlv(ipay, 0x10), Some(&100u32.to_le_bytes()[..]));
+        assert_eq!(find_tlv(ipay, 0x12), Some(&1u32.to_le_bytes()[..]));
+        let t11 = find_tlv(ipay, 0x11).unwrap();
+        assert_eq!(u32::from_le_bytes([t11[0], t11[1], t11[2], t11[3]]), 1);
+        let ip_len = t11[4] as usize;
+        assert_eq!(&t11[5..5 + ip_len], ip.as_bytes());
+
+        // 3. MPSS -> AP QMI_IMS_DCM_GET_IP_ADDRESS_REQ_V01 (0x0022)
+        let mut gip = TlvBuilder::new_request(0x0012, QMI_IMS_DCM_GET_IP_ADDRESS, 8);
+        gip.push_u8(0x01, 1);
+        let gip_replies = handle_ims_dcm_request(&gip.finish(), Some(&ip), None);
+        assert_eq!(gip_replies.len(), 2);
+        let (gh, gp) = decode_qmi_frame(&gip_replies[1]).unwrap();
+        assert_eq!(gh.ctrl_flags, QMI_CTRL_IND);
+        assert_eq!(gh.msg_id, QMI_IMS_DCM_GET_IP_ADDRESS);
+        assert_eq!(find_tlv(gp, 0x01), Some(&[1u8][..]));
+        assert!(find_tlv(gp, 0x10).is_some());
+
+        // 4. MPSS -> AP QMI_IMS_DCM_PDP_DEACTIVATE_REQ_V01 (0x0021)
+        let mut deact = TlvBuilder::new_request(0x0013, QMI_IMS_DCM_PDP_DEACTIVATE, 8);
+        deact.push_u8(0x01, 1);
+        let d_replies = handle_ims_dcm_request(&deact.finish(), Some(&ip), None);
+        assert_eq!(d_replies.len(), 1);
+        let (dh, dp) = decode_qmi_frame(&d_replies[0]).unwrap();
+        assert_eq!(dh.ctrl_flags, QMI_CTRL_RESP);
+        assert_eq!(dh.msg_id, QMI_IMS_DCM_PDP_DEACTIVATE);
+        assert_eq!(parse_qmi_result(dp), Some((0, 0)));
+    }
+
+    #[test]
+    fn ffi_volte_call_dtmf_and_terminate() {
+        let engine = yasvara_ims_engine_create();
+        let mut events: Vec<CapturedEvent> = Vec::new();
+        unsafe {
+            yasvara_ims_engine_set_event_callback(
+                engine,
+                Some(test_callback),
+                (&mut events as *mut Vec<CapturedEvent>).cast::<c_void>(),
+            );
+
+            let start = encode_frame(
+                0,
+                CMD_CALL_START,
+                10,
+                b"callId=c1;callee=+628123456789;serviceType=1;callType=2",
+            )
+            .unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, start.as_ptr(), start.len()),
+                YIMS_OK
+            );
+            assert_eq!(yasvara_ims_engine_active_call_count(engine, 0), 1);
+            assert!(events.last().unwrap().payload.contains("state=CALLING"));
+
+            let accept = encode_frame(0, CMD_CALL_ACCEPT, 11, b"callId=c1;callType=2").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, accept.as_ptr(), accept.len()),
+                YIMS_OK
+            );
+            assert!(events.last().unwrap().payload.contains("state=ESTABLISHED"));
+
+            let dtmf = encode_frame(0, CMD_CALL_DTMF, 12, b"callId=c1;mode=START;digit=5").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, dtmf.as_ptr(), dtmf.len()),
+                YIMS_OK
+            );
+            assert!(yasvara_ims_engine_rtp_packet_count(engine, 0) >= 3);
+
+            let term = encode_frame(0, CMD_CALL_TERMINATE, 13, b"callId=c1;reason=501").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, term.as_ptr(), term.len()),
+                YIMS_OK
+            );
+            assert_eq!(yasvara_ims_engine_active_call_count(engine, 0), 0);
+            assert!(events.last().unwrap().payload.contains("state=TERMINATED"));
+
+            yasvara_ims_engine_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn ffi_sms_fallback_on_qmi_unavailable_and_sip_delegate_send() {
+        let engine = yasvara_ims_engine_create();
+        let mut events: Vec<CapturedEvent> = Vec::new();
+        unsafe {
+            yasvara_ims_engine_set_event_callback(
+                engine,
+                Some(test_callback),
+                (&mut events as *mut Vec<CapturedEvent>).cast::<c_void>(),
+            );
+
+            let mut sms_payload = b"ref=7;fmt=3gpp;smsc=;retry=false;pduLen=4".to_vec();
+            sms_payload.push(0);
+            sms_payload.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+            let sms_frame = encode_frame(1, CMD_SMS_SEND, 20, &sms_payload).unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, sms_frame.as_ptr(), sms_frame.len()),
+                YIMS_OK
+            );
+            assert_eq!(events.last().unwrap().opcode, EVT_SMS_SEND_RESULT);
+            // Offline QMI must return SEND_STATUS_ERROR_FALLBACK (4) so Android falls back to CS SMS.
+            assert!(events.last().unwrap().payload.contains("status=4"));
+            assert!(events.last().unwrap().payload.contains("pduLen=4"));
+
+            let raw_sip = concat!(
+                "OPTIONS sip:ims.example.com SIP/2.0\r\n",
+                "Via: SIP/2.0/UDP [fe80::1]:5060;branch=z9hG4bKtest1\r\n",
+                "From: <sip:ue@ims.example.com>;tag=t1\r\n",
+                "To: <sip:ims.example.com>\r\n",
+                "Call-ID: opt-1@yasvara\r\n",
+                "CSeq: 1 OPTIONS\r\n",
+                "Content-Length: 0\r\n\r\n"
+            );
+            let del_frame =
+                encode_frame(1, CMD_SIP_DELEGATE_SEND, 21, raw_sip.as_bytes()).unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, del_frame.as_ptr(), del_frame.len()),
+                YIMS_OK
+            );
+            assert_eq!(events.last().unwrap().opcode, EVT_SIP_DELEGATE_MESSAGE);
+            assert!(events.last().unwrap().payload.contains("parsed=true"));
+
+            yasvara_ims_engine_destroy(engine);
+        }
+    }
+
+    #[test]
+    fn ffi_c_encode_decode_helpers() {
+        let payload = b"cap=1;rat=1;enabled=true";
+        let mut buf = [0u8; 128];
+        let written = unsafe {
+            yasvara_ims_encode_frame(
+                0,
+                CMD_UPDATE_CAPABILITIES,
+                99,
+                payload.as_ptr(),
+                payload.len(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            )
+        };
+        assert_eq!(written, HEADER_SIZE + payload.len());
+
+        let mut slot_id = -1;
+        let mut opcode = 0;
+        let mut token = 0;
+        let mut plen = 0;
+        let rc = unsafe {
+            yasvara_ims_decode_header(
+                buf.as_ptr(),
+                HEADER_SIZE,
+                &mut slot_id,
+                &mut opcode,
+                &mut token,
+                &mut plen,
+            )
+        };
+        assert_eq!(rc, YIMS_OK);
+        assert_eq!(slot_id, 0);
+        assert_eq!(opcode, CMD_UPDATE_CAPABILITIES);
+        assert_eq!(token, 99);
+        assert_eq!(plen as usize, payload.len());
+    }
+}

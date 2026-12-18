@@ -1,0 +1,30 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "nv_mac_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "nv_mac",
+    overrides: ["nv_mac"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "nv_mac.cpp",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+    ],
+}

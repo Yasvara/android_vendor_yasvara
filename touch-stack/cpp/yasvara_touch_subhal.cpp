@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 
-// Yasvara Spec 0 Touch Detect SubHAL (`/odm/lib64/sensors.touch.detect.so`).
+// Yasvara Touch Detect SubHAL (`/odm/lib64/sensors.touch.detect.so`).
 // Drop-in replacement for Xiaomi's proprietary 150 KB `sensors.touch.detect.so`
 // (`xiaomi.sensor.large_area_detect`, handle 1).
 // Eliminates protobuf-lite, QSH, snsapi, and dead fused-sensor threads.
@@ -269,6 +269,10 @@ private:
             }
 
             if (!is_enabled || pfd < 0) {
+                if (wake_fd_ < 0) {
+                    usleep(50000);
+                    continue;
+                }
                 struct pollfd fds[1] = {{wake_fd_, POLLIN, 0}};
                 int rc = poll(fds, 1, -1);
                 if (rc > 0 && (fds[0].revents & POLLIN)) {
@@ -281,11 +285,13 @@ private:
                 {pfd, POLLPRI | POLLERR, 0},
                 {wake_fd_, POLLIN, 0},
             };
-            int rc = poll(fds, 2, -1);
+            nfds_t nfds = (wake_fd_ >= 0) ? 2 : 1;
+            int timeout_ms = (wake_fd_ >= 0) ? -1 : 100;
+            int rc = poll(fds, nfds, timeout_ms);
             if (rc <= 0) {
                 continue;
             }
-            if (fds[1].revents & POLLIN) {
+            if (nfds == 2 && (fds[1].revents & POLLIN)) {
                 drainWake();
                 if (stop_.load(std::memory_order_acquire)) {
                     break;

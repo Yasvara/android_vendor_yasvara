@@ -1,0 +1,10 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+type yasvara_diagd, domain;
+type yasvara_diagd_exec, exec_type, vendor_file_type, file_type;
+
+init_daemon_domain(yasvara_diagd)
+
+allow yasvara_diagd self:unix_stream_socket create_stream_socket_perms;
+allow { domain -coredomain -hal_configstore -vendor_init } yasvara_diagd:unix_stream_socket connectto;

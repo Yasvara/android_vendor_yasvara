@@ -4,11 +4,26 @@
 [workspace]
 members = [
     "crates/pasang-core",
+    "crates/pulih-sys",
     "crates/pulih-gfx",
+    "crates/pulih-hot",
+    "crates/pulih-host",
     "crates/pulih",
     "crates/pulih-sim",
+    "crates/pulih-dev",
+    "crates/m3e-gen",
+    "crates/yasvara-m3e-core",
+    "crates/m3e-preview",
 ]
 resolver = "2"
+
+[profile.dev-fast]
+inherits = "dev"
+opt-level = 1
+debug = 1
+lto = false
+codegen-units = 16
+incremental = true
 
 [profile.release]
 opt-level = 3

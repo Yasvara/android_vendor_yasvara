@@ -1,0 +1,25 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "yasvara_hw"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "SoC-agnostic hardware optimization primitives, ISA capability detection, topology scheduling, and offload backends for Yasvara"
+
+[lib]
+name = "yasvara_hw"
+path = "src/lib.rs"
+
+[features]
+default = []
+std = []
+ffi = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,6 @@
+#
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+/vendor/bin/yasvara-diagd u:object_r:yasvara_diagd_exec:s0

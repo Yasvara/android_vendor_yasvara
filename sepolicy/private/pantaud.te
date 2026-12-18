@@ -72,8 +72,8 @@ allow pantaud sysfs_zram:file r_file_perms;
 allow pantaud sysfs:dir r_dir_perms;
 
 # Adaptive cgroup v2 per-UID CPU & memory accounting.
-allow pantaud cgroup_v2:dir r_dir_perms;
-allow pantaud cgroup_v2:file r_file_perms;
+allow pantaud { cgroup_v2 cgroup_app }:dir r_dir_perms;
+allow pantaud { cgroup_v2 cgroup_app }:file r_file_perms;
 
 # Self scheduling / niceness / affinity pinning on efficiency cluster.
 allow pantaud self:process { getsched setsched };

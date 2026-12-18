@@ -9,6 +9,9 @@ publish = false
 # Enables BoringSSL DoT socket worker for netd; host tests and Laras JNI build without libssl.
 netd = []
 
+[dependencies]
+yasvara_hw = { path = "../yasvara-hw/rust" }
+
 [lib]
 path = "src/lib.rs"
 

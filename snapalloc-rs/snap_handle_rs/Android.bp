@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// `#![no_std]` zero-allocation Rust hotpath for SnapAlloc Handle & Utility
+// (`SnapHandleInternal.cpp` and `SnapUtils.cpp`), linked via ThinLTO
+// `rust_ffi_static` into `vendor.qti.hardware.display.snapalloc-impl`.
+//
+// Omits custom `#[panic_handler]` on the default `rust_ffi_static` target so
+// Soong cleanly merges all 8 SnapAlloc Rust staticlibs into a single shared
+// library without duplicate `panic_impl` lang items.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_snap_handle_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_snap_handle_rs",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+}
+
+rust_test_host {
+    name: "yasvara_snap_handle_rs_test",
+    crate_name: "yasvara_snap_handle_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

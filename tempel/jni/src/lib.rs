@@ -5,7 +5,7 @@
 //! Loaded once inside `system_server`; zero threads, zero background allocations.
 
 use jni::objects::{JByteArray, JClass, JObjectArray, JString};
-use jni::sys::{jboolean, jbyteArray, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyte, jbyteArray, jint, jlong, jobjectArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::{Env, EnvUnowned, Outcome};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use tempel::apdu::{
@@ -535,9 +535,29 @@ pub extern "system" fn Java_com_android_server_yasvara_tempel_TempelNative_nativ
     apdu: JByteArray<'l>,
 ) -> jbyteArray {
     with_env_or(env, std::ptr::null_mut(), |env| {
-        let req = jbytes(env, &apdu);
         let mut out = [0u8; 260];
-        let n = vault().process_apdu_into(&req, &mut out);
+        let n = if apdu.is_null() {
+            vault().process_apdu_into(&[], &mut out)
+        } else {
+            let len = apdu.len(env).unwrap_or(0);
+            if len == 0 {
+                vault().process_apdu_into(&[], &mut out)
+            } else if len <= 261 {
+                let mut req = [0u8; 261];
+                // Safety: `jbyte` (i8) and `u8` have identical size and alignment (1 byte).
+                let req_i8 = unsafe {
+                    std::slice::from_raw_parts_mut(req.as_mut_ptr() as *mut jbyte, len)
+                };
+                if apdu.get_region(env, 0, req_i8).is_ok() {
+                    vault().process_apdu_into(&req[..len], &mut out)
+                } else {
+                    vault().process_apdu_into(&[], &mut out)
+                }
+            } else {
+                let req = jbytes(env, &apdu);
+                vault().process_apdu_into(&req, &mut out)
+            }
+        };
         to_jbytes(env, &out[..n])
     })
 }

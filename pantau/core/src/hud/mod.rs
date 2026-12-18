@@ -396,7 +396,22 @@ pub fn render_top_docked_bg(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn blend_8_ch_neon(
+    fg: core::arch::aarch64::uint8x8_t,
+    bg: core::arch::aarch64::uint8x8_t,
+    a: core::arch::aarch64::uint8x8_t,
+    inv: core::arch::aarch64::uint8x8_t,
+    c128: core::arch::aarch64::uint16x8_t,
+) -> core::arch::aarch64::uint8x8_t {
+    use core::arch::aarch64::{vaddhn_u16, vaddq_u16, vmlal_u8, vmull_u8, vshrq_n_u16};
+    let t = vaddq_u16(vmlal_u8(vmull_u8(fg, a), bg, inv), c128);
+    vaddhn_u16(t, vshrq_n_u16::<8>(t))
+}
+
 /// Alpha-blends a straight-alpha RGBA8888 sprite (e.g. cached 28×28 app icon) onto `dst`.
+/// Uses 8-pixel AArch64 NEON (`vld4_u8`/`vst4_u8`) for clipped spans with bit-exact parity.
 pub fn blit_rgba_sprite(
     dst: &mut [u8],
     dst_stride_px: usize,
@@ -411,35 +426,72 @@ pub fn blit_rgba_sprite(
     if sw == 0 || sh == 0 || src.len() < sw * sh * 4 {
         return;
     }
+    let sx0 = (-x0).max(0) as usize;
+    let sx1 = sw.min((dst_w as i32 - x0).max(0) as usize);
+    if sx0 >= sx1 {
+        return;
+    }
+    let dx0 = (x0 + sx0 as i32) as usize;
+    let span = sx1 - sx0;
+
     for sy in 0..sh {
         let dy = y0 + sy as i32;
         if dy < 0 || dy as usize >= dst_h {
             continue;
         }
-        let s_row = sy * sw * 4;
-        let d_row = (dy as usize) * dst_stride_px * 4;
-        for sx in 0..sw {
-            let dx = x0 + sx as i32;
-            if dx < 0 || dx as usize >= dst_w {
-                continue;
+        let s_row = sy * sw * 4 + sx0 * 4;
+        let d_row = (dy as usize) * dst_stride_px * 4 + dx0 * 4;
+        if d_row + span * 4 > dst.len() {
+            continue;
+        }
+        let mut i = 0usize;
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: Bounds checked (`d_row + span * 4 <= dst.len()`, `s_row + span * 4 <= src.len()`).
+            unsafe {
+                use core::arch::aarch64::{
+                    uint8x8x4_t, vdup_n_u8, vdupq_n_u16, vld4_u8, vst4_u8, vsub_u8,
+                };
+                let v255 = vdup_n_u8(255);
+                let c128 = vdupq_n_u16(128);
+                while i + 8 <= span {
+                    let sp = src.as_ptr().add(s_row + i * 4);
+                    let dp = dst.as_mut_ptr().add(d_row + i * 4);
+                    let s = vld4_u8(sp);
+                    let d = vld4_u8(dp);
+                    let a = s.3;
+                    let inv = vsub_u8(v255, a);
+                    let out = uint8x8x4_t(
+                        blend_8_ch_neon(s.0, d.0, a, inv, c128),
+                        blend_8_ch_neon(s.1, d.1, a, inv, c128),
+                        blend_8_ch_neon(s.2, d.2, a, inv, c128),
+                        blend_8_ch_neon(v255, d.3, a, inv, c128),
+                    );
+                    vst4_u8(dp, out);
+                    i += 8;
+                }
             }
-            let sp = s_row + sx * 4;
+        }
+
+        while i < span {
+            let sp = s_row + i * 4;
             let a = src[sp + 3];
-            if a == 0 {
-                continue;
+            if a != 0 {
+                let dp = d_row + i * 4;
+                if a == 255 {
+                    dst[dp] = src[sp];
+                    dst[dp + 1] = src[sp + 1];
+                    dst[dp + 2] = src[sp + 2];
+                    dst[dp + 3] = 255;
+                } else {
+                    dst[dp] = blend_chan(src[sp], dst[dp], a);
+                    dst[dp + 1] = blend_chan(src[sp + 1], dst[dp + 1], a);
+                    dst[dp + 2] = blend_chan(src[sp + 2], dst[dp + 2], a);
+                    dst[dp + 3] = blend_chan(255, dst[dp + 3], a);
+                }
             }
-            let dp = d_row + (dx as usize) * 4;
-            if a == 255 {
-                dst[dp] = src[sp];
-                dst[dp + 1] = src[sp + 1];
-                dst[dp + 2] = src[sp + 2];
-                dst[dp + 3] = 255;
-            } else {
-                dst[dp] = blend_chan(src[sp], dst[dp], a);
-                dst[dp + 1] = blend_chan(src[sp + 1], dst[dp + 1], a);
-                dst[dp + 2] = blend_chan(src[sp + 2], dst[dp + 2], a);
-                dst[dp + 3] = blend_chan(255, dst[dp + 3], a);
-            }
+            i += 1;
         }
     }
 }

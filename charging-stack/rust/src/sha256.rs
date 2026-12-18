@@ -102,6 +102,99 @@ impl Sha256 {
 
     #[inline(always)]
     fn compress(&mut self, block: &[u8; 64]) {
+        #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+        {
+            // SAFETY: `sha2` (and NEON) target features are enabled at compile time.
+            unsafe {
+                self.compress_aarch64_sha2(block);
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+        {
+            self.compress_scalar(block);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "sha2")]
+    unsafe fn compress_aarch64_sha2(&mut self, block: &[u8; 64]) {
+        use core::arch::aarch64::{
+            vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+            vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+        };
+
+        macro_rules! round4 {
+            ($abcd:ident, $efgh:ident, $m:expr, $k_idx:expr) => {{
+                let k = vld1q_u32(K.as_ptr().add($k_idx));
+                let wk = vaddq_u32($m, k);
+                let prev_abcd = $abcd;
+                $abcd = vsha256hq_u32($abcd, $efgh, wk);
+                $efgh = vsha256h2q_u32($efgh, prev_abcd, wk);
+            }};
+        }
+
+        macro_rules! schedule4 {
+            ($m0:ident, $m1:ident, $m2:ident, $m3:ident) => {{
+                $m0 = vsha256su0q_u32($m0, $m1);
+                $m0 = vsha256su1q_u32($m0, $m2, $m3);
+            }};
+        }
+
+        let mut abcd = vld1q_u32(self.state.as_ptr());
+        let mut efgh = vld1q_u32(self.state.as_ptr().add(4));
+        let abcd_orig = abcd;
+        let efgh_orig = efgh;
+
+        let mut m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+        let mut m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+        let mut m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+        let mut m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+        // Rounds 0..15
+        round4!(abcd, efgh, m0, 0);
+        schedule4!(m0, m1, m2, m3);
+        round4!(abcd, efgh, m1, 4);
+        schedule4!(m1, m2, m3, m0);
+        round4!(abcd, efgh, m2, 8);
+        schedule4!(m2, m3, m0, m1);
+        round4!(abcd, efgh, m3, 12);
+        schedule4!(m3, m0, m1, m2);
+
+        // Rounds 16..31
+        round4!(abcd, efgh, m0, 16);
+        schedule4!(m0, m1, m2, m3);
+        round4!(abcd, efgh, m1, 20);
+        schedule4!(m1, m2, m3, m0);
+        round4!(abcd, efgh, m2, 24);
+        schedule4!(m2, m3, m0, m1);
+        round4!(abcd, efgh, m3, 28);
+        schedule4!(m3, m0, m1, m2);
+
+        // Rounds 32..47
+        round4!(abcd, efgh, m0, 32);
+        schedule4!(m0, m1, m2, m3);
+        round4!(abcd, efgh, m1, 36);
+        schedule4!(m1, m2, m3, m0);
+        round4!(abcd, efgh, m2, 40);
+        schedule4!(m2, m3, m0, m1);
+        round4!(abcd, efgh, m3, 44);
+        schedule4!(m3, m0, m1, m2);
+
+        // Rounds 48..63
+        round4!(abcd, efgh, m0, 48);
+        round4!(abcd, efgh, m1, 52);
+        round4!(abcd, efgh, m2, 56);
+        round4!(abcd, efgh, m3, 60);
+
+        abcd = vaddq_u32(abcd, abcd_orig);
+        efgh = vaddq_u32(efgh, efgh_orig);
+        vst1q_u32(self.state.as_mut_ptr(), abcd);
+        vst1q_u32(self.state.as_mut_ptr().add(4), efgh);
+    }
+
+    #[cfg(any(not(all(target_arch = "aarch64", target_feature = "sha2")), test))]
+    #[inline(always)]
+    fn compress_scalar(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         let mut i = 0usize;
         while i < 16 {

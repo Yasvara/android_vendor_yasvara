@@ -104,14 +104,50 @@ pub fn parse_u64(b: &[u8]) -> Option<u64> {
     scan_u64(b, &mut i)
 }
 
+/// Finds the first occurrence of `needle` in `b`, using an ARM64 NEON 16-byte scanner on aarch64
+/// (accelerating `/proc/stat` `intr` tail skipping and `/proc/meminfo` line scanning).
+#[inline]
+pub(crate) fn memchr_byte(b: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    let n = b.len();
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+        // SAFETY: `i + 16 <= n` guarantees 16 readable bytes; NEON (ASIMD) is mandatory on aarch64.
+        unsafe {
+            let v_needle = vdupq_n_u8(needle);
+            while i + 16 <= n {
+                let v = vld1q_u8(b.as_ptr().add(i));
+                if vmaxvq_u8(vceqq_u8(v, v_needle)) != 0 {
+                    for j in 0..16 {
+                        if *b.get_unchecked(i + j) == needle {
+                            return Some(i + j);
+                        }
+                    }
+                }
+                i += 16;
+            }
+        }
+    }
+
+    while i < n {
+        if b[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 #[inline(always)]
 fn skip_line(b: &[u8], i: &mut usize) {
-    while *i < b.len() {
-        let c = b[*i];
-        *i += 1;
-        if c == b'\n' {
-            break;
-        }
+    if *i >= b.len() {
+        return;
+    }
+    match memchr_byte(&b[*i..], b'\n') {
+        Some(rel) => *i += rel + 1,
+        None => *i = b.len(),
     }
 }
 
@@ -251,15 +287,15 @@ pub fn parse_trans_stat(b: &[u8], out: &mut GpuTransRaw) -> bool {
 
     while i < n && out.count < MAX_GPU_FREQS {
         let line_start = i;
-        let mut line_end = i;
-        while line_end < n && b[line_end] != b'\n' {
-            line_end += 1;
-        }
+        let line_end = match memchr_byte(&b[i..], b'\n') {
+            Some(rel) => i + rel,
+            None => n,
+        };
         let line = &b[line_start..line_end];
         i = if line_end < n { line_end + 1 } else { n };
 
         // Data rows look like: " 1162000000:   0 3 ... 1310" or "* 515000000: ... 3162210".
-        let Some(colon) = line.iter().position(|&c| c == b':') else {
+        let Some(colon) = memchr_byte(line, b':') else {
             continue;
         };
         let lhs = &line[..colon];
@@ -382,10 +418,10 @@ pub fn parse_psi(b: &[u8], out: &mut PsiRaw) -> bool {
         let is_full = !is_some && rem.starts_with(b"full ");
         if is_some || is_full {
             let line_start = i;
-            let mut line_end = i;
-            while line_end < n && b[line_end] != b'\n' {
-                line_end += 1;
-            }
+            let line_end = match memchr_byte(&b[i..], b'\n') {
+                Some(rel) => i + rel,
+                None => n,
+            };
             let line = &b[line_start..line_end];
             if let Some(avg10) = extract_psi_fixed2(line, b"avg10=") {
                 if is_some {
@@ -411,10 +447,22 @@ pub fn parse_psi(b: &[u8], out: &mut PsiRaw) -> bool {
 }
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > hay.len() {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > hay.len() {
         return None;
     }
-    hay.windows(needle.len()).position(|w| w == needle)
+    let first = needle[0];
+    let mut off = 0usize;
+    let limit = hay.len() - nlen + 1;
+    while off < limit {
+        let rel = memchr_byte(&hay[off..limit], first)?;
+        let pos = off + rel;
+        if &hay[pos..pos + nlen] == needle {
+            return Some(pos);
+        }
+        off = pos + 1;
+    }
+    None
 }
 
 fn extract_psi_fixed2(line: &[u8], key: &[u8]) -> Option<u16> {

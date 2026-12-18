@@ -61,6 +61,7 @@ pub fn is_safe_zip_path(name: &str) -> bool {
 }
 
 /// Compile-time slice-by-8 IEEE 802.3 CRC-32 lookup tables (8 KiB rodata, zero init cost).
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "crc"))))]
 const CRC32_T: [[u32; 256]; 8] = {
     let mut t = [[0u32; 256]; 8];
     let mut i = 0usize;
@@ -87,7 +88,8 @@ const CRC32_T: [[u32; 256]; 8] = {
     t
 };
 
-pub fn crc32(data: &[u8]) -> u32 {
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "crc"))))]
+fn crc32_slice_by_8(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
     let mut chunks = data.chunks_exact(8);
     for ch in &mut chunks {
@@ -106,6 +108,48 @@ pub fn crc32(data: &[u8]) -> u32 {
         crc = (crc >> 8) ^ CRC32_T[0][((crc ^ byte as u32) & 0xff) as usize];
     }
     !crc
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[allow(unsafe_code)]
+fn crc32_hw(data: &[u8]) -> u32 {
+    use core::arch::aarch64::{__crc32b, __crc32d, __crc32h, __crc32w};
+    let mut crc = 0xffff_ffffu32;
+    let mut chunks = data.chunks_exact(8);
+    // SAFETY: `target_feature = "crc"` is statically guaranteed by the `cfg` gate, and
+    // ARMv8 `__crc32*` intrinsics are pure register arithmetic with no memory side effects.
+    unsafe {
+        for ch in &mut chunks {
+            let word = u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+            crc = __crc32d(crc, word);
+        }
+        let mut rem = chunks.remainder();
+        if rem.len() >= 4 {
+            let word = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]);
+            crc = __crc32w(crc, word);
+            rem = &rem[4..];
+        }
+        if rem.len() >= 2 {
+            let half = u16::from_le_bytes([rem[0], rem[1]]);
+            crc = __crc32h(crc, half);
+            rem = &rem[2..];
+        }
+        if let Some(&byte) = rem.first() {
+            crc = __crc32b(crc, byte);
+        }
+    }
+    !crc
+}
+
+pub fn crc32(data: &[u8]) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        crc32_hw(data)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        crc32_slice_by_8(data)
+    }
 }
 
 impl<'a> ZipArchive<'a> {
@@ -652,7 +696,7 @@ mod tests {
     }
 
     #[test]
-    fn crc32_slice_by_8_matches_reference() {
+    fn crc32_matches_reference_and_slice_by_8() {
         fn ref_crc32(data: &[u8]) -> u32 {
             let mut crc = 0xffff_ffffu32;
             for &b in data {
@@ -668,9 +712,18 @@ mod tests {
         assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
         let data: Vec<u8> = (0..1024).map(|i| ((i * 131 + 17) & 0xff) as u8).collect();
         for len in 0..=64 {
-            assert_eq!(crc32(&data[..len]), ref_crc32(&data[..len]), "len={len}");
+            let expected = ref_crc32(&data[..len]);
+            assert_eq!(crc32(&data[..len]), expected, "len={len}");
+            assert_eq!(crc32_slice_by_8(&data[..len]), expected, "slice_by_8 len={len}");
+        }
+        for off in 1..8 {
+            let slice = &data[off..off + 37];
+            let expected = ref_crc32(slice);
+            assert_eq!(crc32(slice), expected, "unaligned off={off}");
+            assert_eq!(crc32_slice_by_8(slice), expected, "slice_by_8 unaligned off={off}");
         }
         assert_eq!(crc32(&data), ref_crc32(&data));
+        assert_eq!(crc32(&data), crc32_slice_by_8(&data));
     }
 
     #[test]

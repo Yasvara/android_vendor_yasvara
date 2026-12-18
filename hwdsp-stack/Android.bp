@@ -12,8 +12,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_hwdsp_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_hwdsp",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -22,12 +22,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -46,9 +40,11 @@ cc_library_shared {
     relative_install_path: "soundfx",
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
+    defaults: [
+        "yasvara_hw_cc_defaults",
+        "latest_android_hardware_audio_effect_ndk_shared",
+        "latest_android_media_audio_common_types_ndk_shared",
+    ],
     srcs: [
         "cpp/hwdsp_aidl_effect.cpp",
     ],
@@ -56,10 +52,8 @@ cc_library_shared {
         "libyasvara_hwdsp_rs",
     ],
     shared_libs: [
-        "android.hardware.audio.effect-V2-ndk",
         "android.hardware.common-V2-ndk",
         "android.hardware.common.fmq-V1-ndk",
-        "android.media.audio.common.types-V3-ndk",
         "libbinder_ndk",
         "liblog",
     ],
@@ -67,20 +61,14 @@ cc_library_shared {
         "-std=c++20",
         "-fno-exceptions",
         "-fno-rtti",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }
 
 cc_library_shared {
     name: "libdmshal",
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/dmshal_shim.cpp",
     ],
@@ -88,9 +76,5 @@ cc_library_shared {
         "-std=c++20",
         "-fno-exceptions",
         "-fno-rtti",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

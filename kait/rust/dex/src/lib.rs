@@ -407,9 +407,15 @@ impl DexBuilder {
         let mut string_data_offs = Vec::with_capacity(tables.strings.len());
         for s in &tables.strings {
             string_data_offs.push(buf.len() as u32);
-            let utf16_len = s.encode_utf16().count() as u32;
-            push_uleb128(&mut buf, utf16_len);
-            push_mutf8(&mut buf, s);
+            let bytes = s.as_bytes();
+            if is_clean_ascii(bytes) {
+                push_uleb128(&mut buf, bytes.len() as u32);
+                buf.extend_from_slice(bytes);
+            } else {
+                let utf16_len = s.encode_utf16().count() as u32;
+                push_uleb128(&mut buf, utf16_len);
+                push_mutf8(&mut buf, s);
+            }
             buf.push(0);
         }
         if !tables.strings.is_empty() {
@@ -1017,7 +1023,46 @@ fn push_uleb128(buf: &mut Vec<u8>, mut v: u32) {
     }
 }
 
+/// Fast check that every byte is non-NUL 7-bit ASCII (`0x01..=0x7f`), where MUTF-8 == UTF-8
+/// and UTF-16 code-unit length == byte length. Uses ARM64 NEON 16-byte vector min/max.
+#[inline]
+fn is_clean_ascii(bytes: &[u8]) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64; loads are strictly within `bytes`.
+        unsafe { is_clean_ascii_neon(bytes) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        bytes.iter().all(|&b| b != 0 && b < 0x80)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn is_clean_ascii_neon(bytes: &[u8]) -> bool {
+    use core::arch::aarch64::{vld1q_u8, vmaxvq_u8, vminvq_u8};
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 16 {
+        let v = unsafe { vld1q_u8(ptr) };
+        if unsafe { vminvq_u8(v) == 0 || vmaxvq_u8(v) >= 0x80 } {
+            return false;
+        }
+        ptr = unsafe { ptr.add(16) };
+        rem -= 16;
+    }
+    let tail = unsafe { core::slice::from_raw_parts(ptr, rem) };
+    tail.iter().all(|&b| b != 0 && b < 0x80)
+}
+
 fn push_mutf8(buf: &mut Vec<u8>, s: &str) {
+    let bytes = s.as_bytes();
+    if is_clean_ascii(bytes) {
+        buf.extend_from_slice(bytes);
+        return;
+    }
     for unit in s.encode_utf16() {
         match unit {
             0x0001..=0x007f => buf.push(unit as u8),
@@ -1035,7 +1080,21 @@ fn push_mutf8(buf: &mut Vec<u8>, s: &str) {
 }
 
 /// Standard Adler-32 checksum used in DEX headers.
+/// Uses ARM64 NEON 16-byte widening multiply-accumulate on AArch64.
 pub fn adler32(data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64; loads stay within `data`.
+        unsafe { adler32_neon(data) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        adler32_scalar(data)
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn adler32_scalar(data: &[u8]) -> u32 {
     const MOD: u32 = 65521;
     let mut a: u32 = 1;
     let mut b: u32 = 0;
@@ -1050,70 +1109,282 @@ pub fn adler32(data: &[u8]) -> u32 {
     (b << 16) | a
 }
 
-/// FIPS 180-4 SHA-1 used exclusively for DEX header integrity signatures.
-pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xefcd_ab89;
-    let mut h2: u32 = 0x98ba_dcfe;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xc3d2_e1f0;
+#[cfg(target_arch = "aarch64")]
+unsafe fn adler32_neon(data: &[u8]) -> u32 {
+    use core::arch::aarch64::{
+        vaddq_u32, vaddvq_u32, vdupq_n_u32, vld1q_u8, vsetq_lane_u32,
+    };
+    #[cfg(target_feature = "dotprod")]
+    use core::arch::aarch64::vdupq_n_u8;
+    #[cfg(not(target_feature = "dotprod"))]
+    use core::arch::aarch64::{vget_high_u8, vget_low_u8, vld1_u8, vmull_u8, vpadalq_u16, vpaddlq_u8};
 
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = Vec::with_capacity(((data.len() + 9 + 63) / 64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
+    const MOD: u32 = 65521;
+    // 160 * 16 = 2560 bytes keeps every u32 NEON lane and `(sum(v_s2) << 4) + sum(v_weighted)`
+    // strictly below 2^31 (max ~1.84e9), avoiding any overflow without per-block modulo.
+    const NMAX_NEON: usize = 2560;
+    #[cfg(target_feature = "dotprod")]
+    const WEIGHTS_16: [u8; 16] = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
+    #[cfg(not(target_feature = "dotprod"))]
+    const WEIGHTS_LO: [u8; 8] = [16, 15, 14, 13, 12, 11, 10, 9];
+    #[cfg(not(target_feature = "dotprod"))]
+    const WEIGHTS_HI: [u8; 8] = [8, 7, 6, 5, 4, 3, 2, 1];
+
+    #[cfg(target_feature = "dotprod")]
+    let (w_all, ones) = unsafe { (vld1q_u8(WEIGHTS_16.as_ptr()), vdupq_n_u8(1)) };
+    #[cfg(not(target_feature = "dotprod"))]
+    let (w_lo, w_hi) = unsafe { (vld1_u8(WEIGHTS_LO.as_ptr()), vld1_u8(WEIGHTS_HI.as_ptr())) };
+
+    let mut a: u32 = 1;
+    let mut b: u32 = 0;
+
+    for chunk in data.chunks(NMAX_NEON) {
+        let n_blocks = chunk.len() / 16;
+        if n_blocks > 0 {
+            let mut v_s1 = unsafe { vsetq_lane_u32(a, vdupq_n_u32(0), 0) };
+            let mut v_s2 = unsafe { vdupq_n_u32(0) };
+            let mut v_weighted = unsafe { vdupq_n_u32(0) };
+
+            let mut ptr = chunk.as_ptr();
+            for _ in 0..n_blocks {
+                let v = unsafe { vld1q_u8(ptr) };
+                ptr = unsafe { ptr.add(16) };
+
+                // Accumulate prior `a` (scaled by 16 at chunk end).
+                v_s2 = unsafe { vaddq_u32(v_s2, v_s1) };
+
+                #[cfg(target_feature = "dotprod")]
+                unsafe {
+                    // Single-instruction ARMv8.2-A UDOT: 16 MACs per cycle (stable asm!).
+                    core::arch::asm!(
+                        "udot {wacc:v}.4s, {src:v}.16b, {wt:v}.16b",
+                        "udot {sacc:v}.4s, {src:v}.16b, {one:v}.16b",
+                        wacc = inout(vreg) v_weighted,
+                        sacc = inout(vreg) v_s1,
+                        src = in(vreg) v,
+                        wt = in(vreg) w_all,
+                        one = in(vreg) ones,
+                        options(pure, nomem, nostack),
+                    );
+                }
+
+                #[cfg(not(target_feature = "dotprod"))]
+                unsafe {
+                    let prod_lo = vmull_u8(vget_low_u8(v), w_lo);
+                    let prod_hi = vmull_u8(vget_high_u8(v), w_hi);
+                    v_weighted = vpadalq_u16(v_weighted, prod_lo);
+                    v_weighted = vpadalq_u16(v_weighted, prod_hi);
+                    v_s1 = vpadalq_u16(v_s1, vpaddlq_u8(v));
+                }
+            }
+
+            a = unsafe { vaddvq_u32(v_s1) };
+            let s2_blocks = unsafe { vaddvq_u32(v_s2) };
+            let w_sum = unsafe { vaddvq_u32(v_weighted) };
+            b = b.wrapping_add(s2_blocks << 4).wrapping_add(w_sum);
+        }
+
+        for &byte in &chunk[n_blocks * 16..] {
+            a += byte as u32;
+            b += a;
+        }
+        a %= MOD;
+        b %= MOD;
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 80];
-    for block in padded.chunks_exact(64) {
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+    (b << 16) | a
+}
+
+/// Zero-allocation streaming SHA-1 block compressor (ARMv8 Crypto SHA-1 on AArch64+sha2,
+/// scalar 80-round fallback otherwise).
+#[inline]
+fn sha1_compress_block(state: &mut [u32; 5], block: &[u8; 64]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "sha2"))]
+    {
+        use core::arch::aarch64::{
+            vaddq_u32, vdupq_n_u32, vgetq_lane_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8,
+            vrev32q_u8, vsha1cq_u32, vsha1h_u32, vsha1mq_u32, vsha1pq_u32, vsha1su0q_u32,
+            vsha1su1q_u32, vst1q_u32,
+        };
+
+        macro_rules! sha1_round {
+            ($op:ident, $abcd:ident, $e:ident, $msg:expr, $k:expr) => {{
+                let next_e = vsha1h_u32(vgetq_lane_u32($abcd, 0));
+                $abcd = $op($abcd, $e, vaddq_u32($msg, $k));
+                $e = next_e;
+            }};
+        }
+
+        macro_rules! sha1_sched {
+            ($m0:ident, $m1:ident, $m2:ident, $m3:ident) => {{
+                $m0 = vsha1su1q_u32(vsha1su0q_u32($m0, $m1, $m2), $m3);
+            }};
+        }
+
+        unsafe {
+            let k0 = vdupq_n_u32(0x5a82_7999);
+            let k1 = vdupq_n_u32(0x6ed9_eba1);
+            let k2 = vdupq_n_u32(0x8f1b_bcdc);
+            let k3 = vdupq_n_u32(0xca62_c1d6);
+
+            let abcd_saved = vld1q_u32(state.as_ptr());
+            let mut abcd = abcd_saved;
+            let mut e0 = state[4];
+
+            // Load 16 big-endian u32 message words as 4 NEON vectors (byte-swapped to LE lanes).
+            let mut msg0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr())));
+            let mut msg1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(16))));
+            let mut msg2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(32))));
+            let mut msg3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(48))));
+
+            // Rounds 0..20 (Choose)
+            sha1_round!(vsha1cq_u32, abcd, e0, msg0, k0);
+            sha1_sched!(msg0, msg1, msg2, msg3);
+            sha1_round!(vsha1cq_u32, abcd, e0, msg1, k0);
+            sha1_sched!(msg1, msg2, msg3, msg0);
+            sha1_round!(vsha1cq_u32, abcd, e0, msg2, k0);
+            sha1_sched!(msg2, msg3, msg0, msg1);
+            sha1_round!(vsha1cq_u32, abcd, e0, msg3, k0);
+            sha1_sched!(msg3, msg0, msg1, msg2);
+            sha1_round!(vsha1cq_u32, abcd, e0, msg0, k0);
+            sha1_sched!(msg0, msg1, msg2, msg3);
+
+            // Rounds 20..40 (Parity)
+            sha1_round!(vsha1pq_u32, abcd, e0, msg1, k1);
+            sha1_sched!(msg1, msg2, msg3, msg0);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg2, k1);
+            sha1_sched!(msg2, msg3, msg0, msg1);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg3, k1);
+            sha1_sched!(msg3, msg0, msg1, msg2);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg0, k1);
+            sha1_sched!(msg0, msg1, msg2, msg3);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg1, k1);
+            sha1_sched!(msg1, msg2, msg3, msg0);
+
+            // Rounds 40..60 (Majority)
+            sha1_round!(vsha1mq_u32, abcd, e0, msg2, k2);
+            sha1_sched!(msg2, msg3, msg0, msg1);
+            sha1_round!(vsha1mq_u32, abcd, e0, msg3, k2);
+            sha1_sched!(msg3, msg0, msg1, msg2);
+            sha1_round!(vsha1mq_u32, abcd, e0, msg0, k2);
+            sha1_sched!(msg0, msg1, msg2, msg3);
+            sha1_round!(vsha1mq_u32, abcd, e0, msg1, k2);
+            sha1_sched!(msg1, msg2, msg3, msg0);
+            sha1_round!(vsha1mq_u32, abcd, e0, msg2, k2);
+            sha1_sched!(msg2, msg3, msg0, msg1);
+
+            // Rounds 60..80 (Parity)
+            sha1_round!(vsha1pq_u32, abcd, e0, msg3, k3);
+            sha1_sched!(msg3, msg0, msg1, msg2);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg0, k3);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg1, k3);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg2, k3);
+            sha1_round!(vsha1pq_u32, abcd, e0, msg3, k3);
+
+            abcd = vaddq_u32(abcd, abcd_saved);
+            vst1q_u32(state.as_mut_ptr(), abcd);
+            state[4] = state[4].wrapping_add(e0);
+        }
+        return;
+    }
+
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "sha2")))]
+    {
+        let mut w = [0u32; 80];
+        #[cfg(target_arch = "aarch64")]
+        {
+            use core::arch::aarch64::{vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vst1q_u32};
+            // Load 4 big-endian u32 words per NEON vector (4 x 16B = 64B).
+            for chunk_idx in 0..4 {
+                unsafe {
+                    let raw = vld1q_u8(block.as_ptr().add(chunk_idx * 16));
+                    let be = vreinterpretq_u32_u8(vrev32q_u8(raw));
+                    vst1q_u32(w.as_mut_ptr().add(chunk_idx * 4), be);
+                }
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    block[i * 4],
+                    block[i * 4 + 1],
+                    block[i * 4 + 2],
+                    block[i * 4 + 3],
+                ]);
+            }
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
         }
 
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5a82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ed9_eba1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1b_bcdcu32),
-                _ => (b ^ c ^ d, 0xca62_c1d6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
+        let (mut a, mut b, mut c, mut d, mut e) = (state[0], state[1], state[2], state[3], state[4]);
+
+        for &wi in &w[0..20] {
+            let f = (b & c) | ((!b) & d);
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x5a82_7999).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = temp;
         }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
+        for &wi in &w[20..40] {
+            let f = b ^ c ^ d;
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x6ed9_eba1).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = temp;
+        }
+        for &wi in &w[40..60] {
+            let f = (b & c) | (b & d) | (c & d);
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0x8f1b_bcdc).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = temp;
+        }
+        for &wi in &w[60..80] {
+            let f = b ^ c ^ d;
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(0xca62_c1d6).wrapping_add(wi);
+            e = d; d = c; c = b.rotate_left(30); b = a; a = temp;
+        }
+
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+    }
+}
+
+/// FIPS 180-4 SHA-1 used exclusively for DEX header integrity signatures.
+/// Zero heap allocations (streams 64-byte blocks directly with a 128-byte stack tail).
+pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut state: [u32; 5] = [
+        0x6745_2301,
+        0xefcd_ab89,
+        0x98ba_dcfe,
+        0x1032_5476,
+        0xc3d2_e1f0,
+    ];
+
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        sha1_compress_block(&mut state, block);
+    }
+
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let total_tail_len = if rem.len() < 56 { 64 } else { 128 };
+    let bit_len = (data.len() as u64) * 8;
+    tail[total_tail_len - 8..total_tail_len].copy_from_slice(&bit_len.to_be_bytes());
+
+    let first: &[u8; 64] = tail[0..64].try_into().unwrap();
+    sha1_compress_block(&mut state, first);
+    if total_tail_len == 128 {
+        let second: &[u8; 64] = tail[64..128].try_into().unwrap();
+        sha1_compress_block(&mut state, second);
     }
 
     let mut out = [0u8; 20];
-    out[0..4].copy_from_slice(&h0.to_be_bytes());
-    out[4..8].copy_from_slice(&h1.to_be_bytes());
-    out[8..12].copy_from_slice(&h2.to_be_bytes());
-    out[12..16].copy_from_slice(&h3.to_be_bytes());
-    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    for (i, &word) in state.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
     out
 }
 
@@ -1397,5 +1668,30 @@ mod tests {
                 DexError::InvalidSimpleName
             );
         }
+    }
+
+    #[test]
+    fn test_sha1_fips_180_4_vectors() {
+        assert_eq!(
+            sha1_digest(b""),
+            [
+                0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55,
+                0xbf, 0xef, 0x95, 0x60, 0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09,
+            ]
+        );
+        assert_eq!(
+            sha1_digest(b"abc"),
+            [
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e,
+                0x25, 0x71, 0x78, 0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
+            ]
+        );
+        assert_eq!(
+            sha1_digest(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            [
+                0x84, 0x98, 0x3e, 0x44, 0x1c, 0x3b, 0xd2, 0x6e, 0xba, 0xae,
+                0x4a, 0xa1, 0xf9, 0x51, 0x29, 0xe5, 0xe5, 0x46, 0x70, 0xf1,
+            ]
+        );
     }
 }

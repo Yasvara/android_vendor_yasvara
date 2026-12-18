@@ -48,12 +48,76 @@ CachedSensorService& sensorServiceCache() {
     return sCache;
 }
 
+struct ControlMeta {
+    const SensorControl* ctrl;
+    SensorEventCallbackFn cb;
+    void* cookie;
+    bool wakeup;
+};
+
+struct ControlMetaRegistry {
+    std::mutex lock;
+    std::vector<ControlMeta> entries;
+};
+
+ControlMetaRegistry& controlMetaRegistry() {
+    static ControlMetaRegistry sRegistry;
+    return sRegistry;
+}
+
+void saveControlMeta(const SensorControl* ctrl,
+                     SensorEventCallbackFn cb,
+                     void* cookie,
+                     bool wakeup) {
+    auto& reg = controlMetaRegistry();
+    std::lock_guard<std::mutex> lock(reg.lock);
+    for (auto& e : reg.entries) {
+        if (e.ctrl == ctrl) {
+            e.cb = cb;
+            e.cookie = cookie;
+            e.wakeup = wakeup;
+            return;
+        }
+    }
+    reg.entries.push_back(ControlMeta{ctrl, cb, cookie, wakeup});
+}
+
+bool loadControlMeta(const SensorControl* ctrl, ControlMeta* out) {
+    auto& reg = controlMetaRegistry();
+    std::lock_guard<std::mutex> lock(reg.lock);
+    for (const auto& e : reg.entries) {
+        if (e.ctrl == ctrl) {
+            *out = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+void eraseControlMeta(const SensorControl* ctrl) {
+    auto& reg = controlMetaRegistry();
+    std::lock_guard<std::mutex> lock(reg.lock);
+    for (auto it = reg.entries.begin(); it != reg.entries.end(); ++it) {
+        if (it->ctrl == ctrl) {
+            reg.entries.erase(it);
+            return;
+        }
+    }
+}
+
 bool findSensorInCache(int sensorType,
                        bool wakeup,
                        std::shared_ptr<ISensorManager>* outMgr,
-                       SensorInfo* outInfo) {
+                       SensorInfo* outInfo,
+                       bool forceRefresh = false) {
     auto& cache = sensorServiceCache();
     std::lock_guard<std::mutex> lock(cache.lock);
+
+    if (forceRefresh) {
+        cache.mgr.reset();
+        cache.sensorList.clear();
+        cache.listValid = false;
+    }
 
     if (cache.mgr != nullptr) {
         auto binder = cache.mgr->asBinder();
@@ -135,6 +199,7 @@ SensorControl::~SensorControl() {
     if (mStatus == 0) {
         stop();
     }
+    eraseControlMeta(this);
 }
 
 int SensorControl::set(int sensorType, SensorEventCallbackFn cb, void* cookie) {
@@ -157,25 +222,77 @@ int SensorControl::set(int sensorType, SensorEventCallbackFn cb, void* cookie, b
         return -1;
     }
 
+    std::lock_guard<std::mutex> lock(mLock);
     mSensorManager = std::move(mgr);
     mEventQueue = std::move(queue);
     mSensorInfo = std::move(matched);
     mSensorType = static_cast<int>(mSensorInfo.type);
     mStatus = 0;
+    saveControlMeta(this, cb, cookie, wakeup);
     return 0;
 }
 
 int SensorControl::start(int samplingPeriodUs, int /*reserved*/, bool /*wakeup*/) {
     std::lock_guard<std::mutex> lock(mLock);
-    if (mStatus != 0 || mEventQueue == nullptr) {
-        return mStatus != 0 ? mStatus : -1;
+    if (mStatus != 0) {
+        return mStatus;
     }
-    ndk::ScopedAStatus st = mEventQueue->enableSensor(mSensorInfo.sensorHandle,
-                                                      samplingPeriodUs, 0);
-    if (!st.isOk()) {
-        ALOGE("enableSensor(type=0x%x) failed", mSensorType);
+
+    auto reinitQueueLocked = [&]() -> bool {
+        ControlMeta meta{};
+        if (!loadControlMeta(this, &meta)) {
+            return false;
+        }
+        mEventQueue.reset();
+        mSensorManager.reset();
+
+        std::shared_ptr<ISensorManager> mgr;
+        SensorInfo matched{};
+        if (!findSensorInCache(mSensorType, meta.wakeup, &mgr, &matched, /*forceRefresh=*/true)) {
+            return false;
+        }
+
+        auto callback = ndk::SharedRefBase::make<SensorCallback>(meta.cb, meta.cookie);
+        std::shared_ptr<IEventQueue> queue;
+        ndk::ScopedAStatus createSt = mgr->createEventQueue(callback, &queue);
+        if (!createSt.isOk() || queue == nullptr) {
+            ALOGE("createEventQueue failed during re-init for type=0x%x", mSensorType);
+            return false;
+        }
+
+        mSensorManager = std::move(mgr);
+        mEventQueue = std::move(queue);
+        mSensorInfo = std::move(matched);
+        mSensorType = static_cast<int>(mSensorInfo.type);
+        return true;
+    };
+
+    if (mEventQueue == nullptr && !reinitQueueLocked()) {
+        ALOGE("enableSensor(type=0x%x) failed: event queue unavailable", mSensorType);
         return -1;
     }
+
+    ndk::ScopedAStatus st = mEventQueue->enableSensor(mSensorInfo.sensorHandle,
+                                                      samplingPeriodUs, 0);
+    if (st.isOk()) {
+        return 0;
+    }
+
+    ALOGW("enableSensor(type=0x%x) failed (%s); re-initializing stale event queue",
+          mSensorType, st.getDescription().c_str());
+    if (!reinitQueueLocked()) {
+        ALOGE("enableSensor(type=0x%x) re-init failed", mSensorType);
+        return -1;
+    }
+
+    st = mEventQueue->enableSensor(mSensorInfo.sensorHandle, samplingPeriodUs, 0);
+    if (!st.isOk()) {
+        ALOGE("enableSensor(type=0x%x) failed after re-init (%s)",
+              mSensorType, st.getDescription().c_str());
+        mEventQueue.reset();
+        return -1;
+    }
+    ALOGI("Re-initialized event queue and enabled sensor type=0x%x", mSensorType);
     return 0;
 }
 

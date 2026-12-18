@@ -1,0 +1,52 @@
+rust_ffi_static {
+    name: "libyasvara_xiaomi_qcril_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_xiaomi_qcril_rs",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_xiaomi_qcril_test",
+    crate_name: "yasvara_xiaomi_qcril_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libxiaomi_qcril_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libxiaomi_qcril",
+    overrides: ["libxiaomi_qcril"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: ["cpp/xiaomi_qcril_abi.cpp"],
+    version_script: "libxiaomi_qcril.map.txt",
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libdl",
+    ],
+    static_libs: [
+        "libyasvara_xiaomi_qcril_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

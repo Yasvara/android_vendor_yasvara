@@ -1,0 +1,27 @@
+# Dedicated vendor HAL domain for yasvara_rild (AOSP Android 15/16/17 compliant)
+type yasvara_rild, domain;
+hal_server_domain(yasvara_rild, hal_telephony)
+
+type yasvara_rild_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(yasvara_rild)
+
+# Minimal QRTR IPC for QMI modem communication
+allow yasvara_rild self:qipcrtr_socket create_socket_perms_no_ioctl;
+allow yasvara_rild self:socket ioctl;
+allowxperm yasvara_rild self:socket ioctl msm_sock_ipc_ioctls;
+
+# Netlink route socket, UDP ioctl socket (if_nametoindex, SIOCSIFFLAGS, SIOCSIFMTU, SIOCETHTOOL, RMNET_IOCTL_EXTENDED/0x89fd),
+# and capabilities for rmnet / cellular data interface management
+allow yasvara_rild self:capability { net_admin net_raw };
+allow yasvara_rild self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow yasvara_rild self:udp_socket create_socket_perms;
+allowxperm yasvara_rild self:udp_socket ioctl priv_sock_ioctls;
+allowxperm yasvara_rild self:udp_socket ioctl rmnet_sock_ioctls;
+
+# Read /sys/class/net/<name>/flags (iface_is_up) and configure /proc/sys/net/ipv6/conf/*/{accept_ra,disable_ipv6}
+r_dir_file(yasvara_rild, sysfs_net)
+allow yasvara_rild proc_net:dir r_dir_perms;
+allow yasvara_rild proc_net:file rw_file_perms;
+
+# Fallback for seccomp
+crash_dump_fallback(yasvara_rild)

@@ -17,9 +17,9 @@ license {
 
 rust_ffi_shared {
     name: "libyasvara_zygisk",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_zygisk",
     srcs: ["src/lib.rs"],
-    edition: "2021",
     system_ext_specific: true,
     compile_multilib: "64",
     prefer_rlib: true,
@@ -41,8 +41,8 @@ rust_ffi_shared {
 
 rust_binary {
     name: "yasvara_zygisk_companion",
+    defaults: ["yasvara_hw_rust_defaults"],
     srcs: ["src/companion_bin.rs"],
-    edition: "2021",
     install_in_xbin: true,
     compile_multilib: "64",
     rustlibs: [

@@ -21,17 +21,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-#[cfg(target_os = "android")]
-extern "C" {
-    fn pulih_http_fetch(
-        url: *const std::ffi::c_char,
-        out_buf: *mut u8,
-        out_cap: usize,
-        out_len: *mut usize,
-        err_buf: *mut u8,
-        err_cap: usize,
-    ) -> i32;
-}
+// Pure-Rust HTTP/HTTPS client via `pulih_sys::net::http_fetch` (zero C++ shim).
 
 const VENDOR_LD_PATH: &str = "/mnt/vendor_ro/lib64:/mnt/system_ro/system/lib64:/system/lib64";
 const WPA_CTRL_DIR: &str = "/tmp/wpa_ctrl";
@@ -509,39 +499,16 @@ pub fn fetch_jelajah_url(url: &str) -> Result<ParsedPage, String> {
 
     #[cfg(target_os = "android")]
     if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-        use std::ffi::CString;
-        let c_url = CString::new(trimmed).map_err(|_| "invalid URL")?;
-        let mut out_buf = vec![0u8; 512 * 1024];
-        let mut out_len: usize = 0;
-        let mut err_buf = vec![0u8; 256];
-        let rc = unsafe {
-            pulih_http_fetch(
-                c_url.as_ptr(),
-                out_buf.as_mut_ptr(),
-                out_buf.len(),
-                &mut out_len,
-                err_buf.as_mut_ptr(),
-                err_buf.len(),
-            )
-        };
-        if rc == 0 {
-            let body = String::from_utf8_lossy(&out_buf[..out_len]);
-            let mut page = parse_html(&body);
-            if page.title.is_empty() {
-                page.title = trimmed.to_string();
-            }
-            for link in &mut page.links {
-                link.href = resolve_url(trimmed, &link.href);
-            }
-            return Ok(page);
+        let raw = pulih_sys::net::http_fetch(trimmed, 512 * 1024)?;
+        let body = String::from_utf8_lossy(&raw);
+        let mut page = parse_html(&body);
+        if page.title.is_empty() {
+            page.title = trimmed.to_string();
         }
-        let end = err_buf.iter().position(|&b| b == 0).unwrap_or(err_buf.len());
-        let msg = String::from_utf8_lossy(&err_buf[..end]).trim().to_string();
-        return Err(if msg.is_empty() {
-            format!("Fetch failed (err={rc}) - connect Wi-Fi 7 first")
-        } else {
-            msg
-        });
+        for link in &mut page.links {
+            link.href = resolve_url(trimmed, &link.href);
+        }
+        return Ok(page);
     }
 
     if let Some(rest) = trimmed.strip_prefix("http://") {

@@ -6,7 +6,19 @@
 //! and abnormal event sanitization.
 
 const CACHE_SLOTS: usize = 64;
-const PKG_BUF_CAP: usize = 128;
+const STR_SLOTS: usize = 8;
+const STR_BUF_CAP: usize = 1024;
+
+const DEFAULT_WHITELIST_MODES: &[i32] = &[
+    crate::uapi::MODE_GAME,
+    crate::uapi::MODE_PANEL_ORIENTATION,
+    crate::uapi::MODE_GAMETURBO_BASE,
+    crate::uapi::MODE_GAMETURBO_PACKAGE,
+    crate::uapi::MODE_GAMETURBO_GAME_START,
+    crate::uapi::MODE_YASVARA_INTERP_HZ,
+    crate::uapi::MODE_YASVARA_PRED_DAMPING,
+    crate::uapi::MODE_YASVARA_PROFILE,
+];
 
 #[derive(Copy, Clone)]
 struct ModeSlot {
@@ -27,11 +39,32 @@ impl ModeSlot {
     }
 }
 
+#[derive(Copy, Clone)]
+struct StringSlot {
+    used: bool,
+    touch_id: i8,
+    mode: u16,
+    len: usize,
+    buf: [u8; STR_BUF_CAP],
+}
+
+impl StringSlot {
+    const fn empty() -> Self {
+        Self {
+            used: false,
+            touch_id: 0,
+            mode: 0,
+            len: 0,
+            buf: [0; STR_BUF_CAP],
+        }
+    }
+}
+
 pub struct TouchFeatureEngine {
     slots: [ModeSlot; CACHE_SLOTS],
     next_evict: usize,
-    pkg_buf: [u8; PKG_BUF_CAP],
-    pkg_len: usize,
+    str_slots: [StringSlot; STR_SLOTS],
+    next_str_evict: usize,
 }
 
 impl TouchFeatureEngine {
@@ -39,16 +72,44 @@ impl TouchFeatureEngine {
         Self {
             slots: [ModeSlot::empty(); CACHE_SLOTS],
             next_evict: 0,
-            pkg_buf: [0; PKG_BUF_CAP],
-            pkg_len: 0,
+            str_slots: [StringSlot::empty(); STR_SLOTS],
+            next_str_evict: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.slots = [ModeSlot::empty(); CACHE_SLOTS];
         self.next_evict = 0;
-        self.pkg_buf = [0; PKG_BUF_CAP];
-        self.pkg_len = 0;
+        self.str_slots = [StringSlot::empty(); STR_SLOTS];
+        self.next_str_evict = 0;
+    }
+
+    pub fn invalidate_mode(&mut self, touch_id: i32, mode: i32) {
+        if !(0..=127).contains(&touch_id) || !(0..=u16::MAX as i32).contains(&mode) {
+            return;
+        }
+        let tid = touch_id as i8;
+        let m = mode as u16;
+
+        let mut i = 0;
+        while i < CACHE_SLOTS {
+            if self.slots[i].used && self.slots[i].touch_id == tid && self.slots[i].mode == m {
+                self.slots[i] = ModeSlot::empty();
+            }
+            i += 1;
+        }
+
+        let mut j = 0;
+        while j < STR_SLOTS {
+            if self.str_slots[j].used
+                && self.str_slots[j].touch_id == tid
+                && self.str_slots[j].mode == m
+            {
+                self.str_slots[j].used = false;
+                self.str_slots[j].len = 0;
+            }
+            j += 1;
+        }
     }
 
     pub fn record_mode(&mut self, touch_id: i32, mode: i32, value: i32) {
@@ -105,37 +166,121 @@ impl TouchFeatureEngine {
         None
     }
 
-    pub fn set_package(&mut self, _touch_id: i32, _mode: i32, pkg: &[u8], out: &mut [u8]) -> usize {
-        self.pkg_len = 0;
-        for &b in pkg {
-            if self.pkg_len >= PKG_BUF_CAP {
+    pub fn set_package(&mut self, touch_id: i32, mode: i32, payload: &[u8], out: &mut [u8]) -> usize {
+        if !(0..=127).contains(&touch_id) || !(0..=u16::MAX as i32).contains(&mode) {
+            return 0;
+        }
+        let tid = touch_id as i8;
+        let m = mode as u16;
+
+        let mut target_idx: Option<usize> = None;
+        let mut free_idx: Option<usize> = None;
+        let mut i = 0;
+        while i < STR_SLOTS {
+            if self.str_slots[i].used {
+                if self.str_slots[i].touch_id == tid && self.str_slots[i].mode == m {
+                    target_idx = Some(i);
+                    break;
+                }
+            } else if free_idx.is_none() {
+                free_idx = Some(i);
+            }
+            i += 1;
+        }
+
+        let idx = match target_idx.or(free_idx) {
+            Some(slot) => slot,
+            None => {
+                let ev = self.next_str_evict;
+                self.next_str_evict = (self.next_str_evict + 1) % STR_SLOTS;
+                ev
+            }
+        };
+
+        let slot = &mut self.str_slots[idx];
+        slot.used = true;
+        slot.touch_id = tid;
+        slot.mode = m;
+        slot.len = 0;
+
+        let sanitize_as_package = mode == crate::uapi::MODE_GAMETURBO_PACKAGE;
+        for &b in payload {
+            if slot.len >= STR_BUF_CAP {
                 break;
             }
-            // Accept standard Android package name chars plus `:`, `-`, `/`.
-            if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/') {
-                self.pkg_buf[self.pkg_len] = b;
-                self.pkg_len += 1;
+            if sanitize_as_package {
+                // Accept standard Android package name chars plus `:`, `-`, `/`.
+                if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/') {
+                    slot.buf[slot.len] = b;
+                    slot.len += 1;
+                }
+            } else if b != 0 {
+                // Preserve non-package structured payloads (e.g. mode 1097 APP_AREA_INFO)
+                // verbatim, stripping only embedded NUL bytes for C-string safety.
+                slot.buf[slot.len] = b;
+                slot.len += 1;
             }
         }
-        copy_bytes(&self.pkg_buf[..self.pkg_len], out)
+        copy_bytes(&slot.buf[..slot.len], out)
+    }
+
+    pub fn get_mode_string(&self, touch_id: i32, mode: i32, out: &mut [u8]) -> usize {
+        if !(0..=127).contains(&touch_id) || !(0..=u16::MAX as i32).contains(&mode) {
+            return 0;
+        }
+        let tid = touch_id as i8;
+        let m = mode as u16;
+        let mut i = 0;
+        while i < STR_SLOTS {
+            if self.str_slots[i].used
+                && self.str_slots[i].touch_id == tid
+                && self.str_slots[i].mode == m
+            {
+                return copy_bytes(&self.str_slots[i].buf[..self.str_slots[i].len], out);
+            }
+            i += 1;
+        }
+        0
     }
 
     pub fn get_package(&self, out: &mut [u8]) -> usize {
-        copy_bytes(&self.pkg_buf[..self.pkg_len], out)
+        self.get_mode_string(0, crate::uapi::MODE_GAMETURBO_PACKAGE, out)
     }
 }
 
 /// Format a minimal valid JSON whitelist object: `{"modes":[...]}`
-/// Zero-alloc, safe against small output buffers.
+/// Zero-alloc, safe against small output buffers. Filters invalid modes,
+/// deduplicates entries, and emits default supported modes when `modes` is empty.
 pub fn format_whitelist(modes: &[i32], out: &mut [u8]) -> usize {
+    let source = if modes.is_empty() {
+        DEFAULT_WHITELIST_MODES
+    } else {
+        modes
+    };
     let mut pos = 0;
     pos += write_slice(out, pos, b"{\"modes\":[");
+    let mut emitted = 0usize;
     let mut i = 0;
-    while i < modes.len() {
-        if i > 0 {
-            pos += write_slice(out, pos, b",");
+    while i < source.len() {
+        let m = source[i];
+        if (0..=u16::MAX as i32).contains(&m) {
+            let mut dup = false;
+            let mut j = 0;
+            while j < i {
+                if source[j] == m {
+                    dup = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !dup {
+                if emitted > 0 {
+                    pos += write_slice(out, pos, b",");
+                }
+                pos += write_i32(out, pos, m);
+                emitted += 1;
+            }
         }
-        pos += write_i32(out, pos, modes[i]);
         i += 1;
     }
     pos += write_slice(out, pos, b"]}");
@@ -206,9 +351,7 @@ fn write_i32(dst: &mut [u8], pos: usize, val: i32) -> usize {
         let mut l = 0;
         let mut r = len - 1;
         while l < r {
-            let t = tmp[l];
-            tmp[l] = tmp[r];
-            tmp[r] = t;
+            tmp.swap(l, r);
             l += 1;
             r -= 1;
         }

@@ -76,16 +76,65 @@ impl Question {
     /// 64-bit cache key combining the domain hash, QTYPE and netId.
     #[inline]
     pub fn cache_key(&self, netid: u32) -> u64 {
-        let mut h = self.domain_key() ^ (u64::from(self.qtype) << 1) ^ (u64::from(netid) << 32);
-        h ^= h >> 33;
-        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        h ^ (h >> 33)
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            // SAFETY: `target_feature = "crc"` is enabled on ARM64 builds (`+crc`).
+            unsafe {
+                use core::arch::aarch64::__crc32cd;
+                let dom = self.domain_key();
+                let lo = __crc32cd(netid, dom ^ u64::from(self.qtype));
+                let hi = __crc32cd(
+                    lo ^ u32::from(self.qtype),
+                    dom.rotate_right(32) ^ u64::from(netid),
+                );
+                (u64::from(hi) << 32) | u64::from(lo)
+            }
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            let mut h =
+                self.domain_key() ^ (u64::from(self.qtype) << 1) ^ (u64::from(netid) << 32);
+            h ^= h >> 33;
+            h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            h ^ (h >> 33)
+        }
     }
 
     /// Evaluates Saring's name table using the already-computed suffix keys.
     #[inline]
     pub fn blocked_by(&self, names: &Names<'_>) -> bool {
         names.blocked_keys(&self.keys[..self.key_count], self.whole)
+    }
+}
+
+/// Copies `src` into `dst`, lowercasing ASCII `A-Z` 16 bytes at a time via NEON on AArch64.
+#[inline]
+fn copy_ascii_lowercase(src: &[u8], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), dst.len());
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64; `i + 16 <= src.len() == dst.len()` guarantees
+        // valid 16-byte unaligned loads and stores.
+        unsafe {
+            use core::arch::aarch64::{
+                vandq_u8, vbslq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8, vst1q_u8,
+            };
+            let upper_a = vdupq_n_u8(b'A');
+            let upper_z = vdupq_n_u8(b'Z');
+            let bit5 = vdupq_n_u8(0x20);
+            while i + 16 <= src.len() {
+                let v = vld1q_u8(src.as_ptr().add(i));
+                let is_upper = vandq_u8(vcgeq_u8(v, upper_a), vcleq_u8(v, upper_z));
+                let lowered = vorrq_u8(v, bit5);
+                vst1q_u8(dst.as_mut_ptr().add(i), vbslq_u8(is_upper, lowered, v));
+                i += 16;
+            }
+        }
+    }
+    while i < src.len() {
+        dst[i] = src[i].to_ascii_lowercase();
+        i += 1;
     }
 }
 
@@ -121,10 +170,8 @@ pub fn parse_question(msg: &[u8]) -> Option<Question> {
             name[len] = b'.';
             len += 1;
         }
-        for &b in label {
-            name[len] = b.to_ascii_lowercase();
-            len += 1;
-        }
+        copy_ascii_lowercase(label, &mut name[len..len + n]);
+        len += n;
         at += n + 1;
     }
     if len == 0 || at + 4 > msg.len() {

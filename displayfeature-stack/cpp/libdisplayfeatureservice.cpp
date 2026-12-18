@@ -45,21 +45,29 @@ std::shared_ptr<IDisplayFeature> getAidlService() {
     static std::mutex sAidlLock;
     static std::shared_ptr<IDisplayFeature> sAidlSvc;
 
-    std::lock_guard<std::mutex> lock(sAidlLock);
-    if (sAidlSvc != nullptr) {
-        auto binder = sAidlSvc->asBinder();
-        if (binder.get() != nullptr && AIBinder_isAlive(binder.get())) {
-            return sAidlSvc;
+    {
+        std::lock_guard<std::mutex> lock(sAidlLock);
+        if (sAidlSvc != nullptr) {
+            auto binder = sAidlSvc->asBinder();
+            if (binder.get() != nullptr && AIBinder_isAlive(binder.get())) {
+                return sAidlSvc;
+            }
+            sAidlSvc.reset();
         }
-        sAidlSvc.reset();
     }
 
-    ndk::SpAIBinder binder(AServiceManager_getService(kAidlInstanceName));
+    ndk::SpAIBinder binder(AServiceManager_checkService(kAidlInstanceName));
     if (binder.get() == nullptr) {
         ALOGE("Query DisplayFeature AIDL service returned null");
         return nullptr;
     }
-    sAidlSvc = IDisplayFeature::fromBinder(binder);
+    auto svc = IDisplayFeature::fromBinder(binder);
+    if (svc == nullptr) {
+        return nullptr;
+    }
+
+    std::lock_guard<std::mutex> lock(sAidlLock);
+    sAidlSvc = svc;
     return sAidlSvc;
 }
 
@@ -145,7 +153,6 @@ void DisplayFeatureService::instantiate() {
 }
 
 int DisplayFeatureService::setFeatureEnable(int displayId, int caseId, int modeId, int cookie) {
-    std::lock_guard<std::mutex> lock(mLock);
     DisplayEffect& effect = DisplayEffect::getInstance();
     effect.set_displayId(displayId);
 
@@ -157,13 +164,25 @@ int DisplayFeatureService::setFeatureEnable(int displayId, int caseId, int modeI
     const int ret = effect.handleDisplayRequest(cmd.display_id, cmd.case_id, cmd.mode_id,
                                                 cmd.cookie);
     if (ret == 0 && cmd.update_status != 0) {
-        effect.setEffectStatus(static_cast<int>(cmd.status_mask));
+        std::lock_guard<std::mutex> lock(mLock);
+        constexpr int kNightModeBit = 0x400;
+        const int currentStatus = effect.getEffectStatus();
+        int nextStatus = currentStatus;
+        if (cmd.case_id == 9) {
+            if (cmd.mode_id != 0) {
+                nextStatus = currentStatus | kNightModeBit;
+            } else {
+                nextStatus = currentStatus & ~kNightModeBit;
+            }
+        } else {
+            nextStatus = (currentStatus & kNightModeBit) | static_cast<int>(cmd.status_mask);
+        }
+        effect.setEffectStatus(nextStatus);
     }
     return ret;
 }
 
 int DisplayFeatureService::setFunctionEnable(int displayId, int caseId, int modeId, int cookie) {
-    std::lock_guard<std::mutex> lock(mLock);
     (void)DisplayEffect::getInstance();
 
     if (!property_get_bool(kEntryEnableProp, false) || caseId == 99) {

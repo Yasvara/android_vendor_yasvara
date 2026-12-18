@@ -317,6 +317,11 @@ bool SDMDisplayBuiltIn::CanSkipCommit() {
     sdm_layer->ResetBufferFlip();
     needs_validation |= sdm_layer->NeedsValidation();
   }
+  if (client_target_) {
+    buffers_latched |= client_target_->BufferLatched();
+    client_target_->ResetBufferFlip();
+    needs_validation |= client_target_->NeedsValidation();
+  }
 
   bool vsync_source = (event_handler_->GetVsyncSource() == id_);
 

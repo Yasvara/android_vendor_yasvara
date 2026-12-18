@@ -118,6 +118,7 @@ fn read_ab_ota_partitions() -> Vec<String> {
         "/system/build.prop",
         "/system_ext/etc/build.prop",
         "/vendor/build.prop",
+        "/prop.default",
     ] {
         if let Ok(txt) = fs::read_to_string(f) {
             if let Some(v) = txt.lines().find_map(|l| l.strip_prefix(KEY)) {

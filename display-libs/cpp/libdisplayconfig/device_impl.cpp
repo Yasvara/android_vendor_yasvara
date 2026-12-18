@@ -116,12 +116,20 @@ Return<void> DeviceImpl::registerClient(const hidl_string &client_name,
 
   if (!intf_) {
     ALOGW("ConfigInterface is invalid");
+    if (callback) {
+      callback->unlinkToDeath(this);
+    }
+    error = -EINVAL;
     _hidl_cb(error, 0);
     return Void();
   }
 
   if (!device_client) {
     ALOGW("Failed to initialize device client:%s", client_name.c_str());
+    if (callback) {
+      callback->unlinkToDeath(this);
+    }
+    error = -ENOMEM;
     _hidl_cb(error, 0);
     return Void();
   }
@@ -130,7 +138,10 @@ Return<void> DeviceImpl::registerClient(const hidl_string &client_name,
   error = intf_->RegisterClientContext(device_client, &intf);
 
   if (error) {
-    callback->unlinkToDeath(this);
+    if (callback) {
+      callback->unlinkToDeath(this);
+    }
+    _hidl_cb(error, 0);
     return Void();
   }
 
@@ -395,7 +406,7 @@ void DeviceImpl::DeviceClientContext::ParseGetHdrCapabilities(const ByteStream &
   data_output = reinterpret_cast<int32_t *>(malloc(sizeof(int32_t) *
                 hdr_caps.supported_hdr_types.size() + 3 * sizeof(float)));
   if (data_output != NULL) {
-    for (int i = 0; i < hdr_caps.supported_hdr_types.size(); i++) {
+    for (size_t i = 0; i < hdr_caps.supported_hdr_types.size(); i++) {
       data_output[i] = hdr_caps.supported_hdr_types[i];
     }
     float *lum = reinterpret_cast<float *>(&data_output[hdr_caps.supported_hdr_types.size()]);
@@ -649,7 +660,7 @@ void DeviceImpl::DeviceClientContext::ParseGetSupportedDsiBitclks(const ByteStre
     _hidl_cb(-EINVAL, {}, {});
     return;
   }
-  for (int i = 0; i < bit_clks.size(); i++) {
+  for (size_t i = 0; i < bit_clks.size(); i++) {
     bit_clks_data[i] = bit_clks[i];
   }
   output_params.setToExternal(reinterpret_cast<uint8_t*>(bit_clks_data),
@@ -829,7 +840,7 @@ void DeviceImpl::DeviceClientContext::ParseGetSupportedDisplayRefreshRates(
   uint32_t *refresh_rates_data =
       reinterpret_cast<uint32_t *>(malloc(sizeof(uint32_t) * refresh_rates.size()));
   if (refresh_rates_data) {
-    for (int i = 0; i < refresh_rates.size(); i++) {
+    for (size_t i = 0; i < refresh_rates.size(); i++) {
       refresh_rates_data[i] = refresh_rates[i];
     }
     output_params.setToExternal(reinterpret_cast<uint8_t *>(refresh_rates_data),

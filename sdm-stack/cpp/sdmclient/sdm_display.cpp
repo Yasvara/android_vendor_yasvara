@@ -1065,7 +1065,6 @@ void SDMDisplay::BuildLayerStack() {
     layer->flags.compatible = sdm_layer->IsLayerCompatible();
 
     layer->layer_id = sdm_layer->GetId();
-    layer->layer_name = sdm_layer->GetName();
     layer->geometry_changes = sdm_layer->GetGeometryChanges();
 
     const auto &ds = layer->input_buffer.dataspace;
@@ -1084,11 +1083,10 @@ void SDMDisplay::BuildLayerStack() {
         gamut_state = 12;
       }
     }
-    if (layer->layer_name.find("screenshot") != std::string::npos) {
+    if (sdm_layer->IsScreenshotLayer()) {
       has_screenshot = true;
     }
-    if (hdr_type != 0 && mi_sdm_display_ &&
-        layer->layer_name.find("SurfaceView") != std::string::npos) {
+    if (hdr_type != 0 && mi_sdm_display_ && sdm_layer->IsSurfaceViewLayer()) {
       bool updating = layer->flags.updating;
       if (!prev_hdr_updating_ && updating) {
         mi_sdm_display_->GetPanelBrightness(&hdr_start_bl_);
@@ -1133,7 +1131,6 @@ void SDMDisplay::BuildLayerStack() {
   sdm_client_target->layer_id = client_target_->GetId();
   sdm_client_target->geometry_changes = client_target_->GetGeometryChanges();
   sdm_client_target->flags.updating = IsLayerUpdating(client_target_);
-  sdm_client_target->layer_name = client_target_->GetName();
 
   // Derive client target dataspace based on the color mode - bug/115482728
   uint32_t client_target_dataspace = 0;
@@ -2190,6 +2187,8 @@ void SDMDisplay::RetrieveFences(shared_ptr<Fence> *out_retire_fence) {
         // queued to MDP for composition. In those scenarios, release fence of
         // buffer should have mdp and gpu sync points merged.
         sdm_layer->SetReleaseFence(layer_buffer->release_fence);
+      } else {
+        sdm_layer->SetReleaseFence(nullptr);
       }
     } else {
       // In case of flush or display paused, we don't return an error to f/w, so
@@ -2198,6 +2197,7 @@ void SDMDisplay::RetrieveFences(shared_ptr<Fence> *out_retire_fence) {
       sdm_layer->SetReleaseFence(nullptr);
     }
 
+    layer_buffer->release_fence = nullptr;
     layer_buffer->acquire_fence = nullptr;
   }
 
@@ -2206,6 +2206,7 @@ void SDMDisplay::RetrieveFences(shared_ptr<Fence> *out_retire_fence) {
   if (!swap_interval_zero_) {
     *out_retire_fence = layer_stack_.retire_fence;
   }
+  layer_stack_.retire_fence = nullptr;
 }
 
 void SDMDisplay::SetIdleTimeoutMs(uint32_t timeout_ms, uint32_t inactive_ms) {
@@ -3690,7 +3691,7 @@ DisplayError SDMDisplay::TryDrawMethod(DisplayDrawMethod client_drawMethod) {
        kErrorNone)
           ? prop_val
           : YAS_PROP_UNSET;
-  dp_in.is_video_mode = supports_unified_draw ? 1u : 0u;
+  dp_in.is_video_mode = fixed_config.is_cmdmode ? 0u : 1u;
   dp_in.display_type = (type_ == kBuiltIn)
                            ? YAS_DISP_TYPE_BUILTIN
                            : ((type_ == kVirtual) ? YAS_DISP_TYPE_VIRTUAL

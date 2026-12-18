@@ -1,0 +1,2 @@
+/(vendor|system/vendor)/bin/hw/yasvara_rild    u:object_r:yasvara_rild_exec:s0
+/(vendor|system/vendor)/bin/yasvara_rild       u:object_r:yasvara_rild_exec:s0

@@ -8,6 +8,44 @@
 //! `utm_*`) in one pass into the caller's output buffer. Returns 0 when nothing changed.
 
 use crate::host_of;
+use core::mem::MaybeUninit;
+
+/// Finds the first occurrence of `needle` in `haystack`, scanning 16 bytes/iter with NEON on
+/// AArch64.
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64; `i + 16 <= haystack.len()` guarantees valid
+        // 16-byte unaligned loads from `haystack`.
+        unsafe {
+            use core::arch::aarch64::{
+                vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8,
+                vreinterpretq_u16_u8, vshrn_n_u16,
+            };
+            let target = vdupq_n_u8(needle);
+            let ptr = haystack.as_ptr();
+            while i + 16 <= haystack.len() {
+                let v = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(v, target);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                    let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                    return Some(i + ((mask.trailing_zeros() as usize) >> 2));
+                }
+                i += 16;
+            }
+        }
+    }
+    while i < haystack.len() {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
 
 const TRACKING_KEYS: [&[u8]; 18] = [
     b"ved",
@@ -78,7 +116,7 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(src: &[u8], dst: &mut [u8]) -> Option<usize> {
+fn percent_decode(src: &[u8], dst: &mut [MaybeUninit<u8>]) -> Option<usize> {
     let mut i = 0usize;
     let mut o = 0usize;
     while i < src.len() {
@@ -99,43 +137,54 @@ fn percent_decode(src: &[u8], dst: &mut [u8]) -> Option<usize> {
         if o >= dst.len() {
             return None;
         }
-        dst[o] = b;
+        dst[o].write(b);
         o += 1;
     }
     Some(o)
 }
 
 /// Attempts to unwrap a Google click-tracker URL (`https://www.google.*/url?q=...` or `url=...`)
-/// into `scratch`. Returns `Some(len)` if unwrapped to an `http://` or `https://` target.
-fn unwrap_google_redirect(url: &[u8], scratch: &mut [u8; 2048]) -> Option<usize> {
+/// into `scratch`. Returns `Some(len)` if unwrapped to an `http://` or `https://` target,
+/// guaranteeing `scratch[..len]` is initialized.
+fn unwrap_google_redirect(url: &[u8], scratch: &mut [MaybeUninit<u8>; 2048]) -> Option<usize> {
     let host = host_of(url)?;
     if !is_google_host(host) {
         return None;
     }
-    let q_pos = url.iter().position(|&b| b == b'?')?;
+    let q_pos = find_byte(url, b'?')?;
     let before_q = &url[..q_pos];
     if !before_q.ends_with(b"/url") {
         return None;
     }
     let after_q = &url[q_pos + 1..];
-    let query = match after_q.iter().position(|&b| b == b'#') {
+    let query = match find_byte(after_q, b'#') {
         Some(h) => &after_q[..h],
         None => after_q,
     };
-    for pair in query.split(|&b| b == b'&') {
-        let Some(eq) = pair.iter().position(|&b| b == b'=') else {
-            continue;
+    let mut rem = query;
+    loop {
+        let (pair, next) = match find_byte(rem, b'&') {
+            Some(amp) => (&rem[..amp], Some(&rem[amp + 1..])),
+            None => (rem, None),
         };
-        let k = &pair[..eq];
-        let v = &pair[eq + 1..];
-        if (k.eq_ignore_ascii_case(b"q") || k.eq_ignore_ascii_case(b"url")) && !v.is_empty() {
-            let len = percent_decode(v, scratch)?;
-            let target = &scratch[..len];
-            if target.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
-                || target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
-            {
-                return Some(len);
+        if let Some(eq) = find_byte(pair, b'=') {
+            let k = &pair[..eq];
+            let v = &pair[eq + 1..];
+            if (k.eq_ignore_ascii_case(b"q") || k.eq_ignore_ascii_case(b"url")) && !v.is_empty() {
+                let len = percent_decode(v, scratch)?;
+                // SAFETY: `percent_decode` initialized every byte in `scratch[..len]`.
+                let target =
+                    unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), len) };
+                if target.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+                    || target.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+                {
+                    return Some(len);
+                }
             }
+        }
+        match next {
+            Some(r) => rem = r,
+            None => break,
         }
     }
     None
@@ -145,13 +194,18 @@ fn unwrap_google_redirect(url: &[u8], scratch: &mut [u8; 2048]) -> Option<usize>
 /// `out`. Returns `Some(written_len)` when the URL changed, or `None` when the URL is already
 /// clean (or `out` is too small).
 pub fn clean_url(url: &[u8], out: &mut [u8]) -> Option<usize> {
-    let mut scratch = [0u8; 2048];
+    // Defer buffer initialization: `scratch` is only written when unwrapping a Google redirect.
+    let mut scratch = [MaybeUninit::<u8>::uninit(); 2048];
     let (work, unwrapped) = match unwrap_google_redirect(url, &mut scratch) {
-        Some(n) => (&scratch[..n], true),
+        Some(n) => {
+            // SAFETY: `unwrap_google_redirect` only returns `Some(n)` after initializing `..n`.
+            let s = unsafe { core::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), n) };
+            (s, true)
+        }
         None => (url, false),
     };
 
-    let Some(q_pos) = work.iter().position(|&b| b == b'?') else {
+    let Some(q_pos) = find_byte(work, b'?') else {
         if unwrapped && work.len() <= out.len() {
             out[..work.len()].copy_from_slice(work);
             return Some(work.len());
@@ -161,21 +215,30 @@ pub fn clean_url(url: &[u8], out: &mut [u8]) -> Option<usize> {
 
     let prefix = &work[..q_pos];
     let rest = &work[q_pos + 1..];
-    let (query, frag) = match rest.iter().position(|&b| b == b'#') {
+    let (query, frag) = match find_byte(rest, b'#') {
         Some(h) => (&rest[..h], &rest[h..]),
         None => (rest, &b""[..]),
     };
 
     // Fast path: scan first to avoid copying untouched URLs.
     let mut any_stripped = false;
-    for pair in query.split(|&b| b == b'&') {
-        let key = match pair.iter().position(|&b| b == b'=') {
+    let mut rem = query;
+    loop {
+        let (pair, next) = match find_byte(rem, b'&') {
+            Some(amp) => (&rem[..amp], Some(&rem[amp + 1..])),
+            None => (rem, None),
+        };
+        let key = match find_byte(pair, b'=') {
             Some(eq) => &pair[..eq],
             None => pair,
         };
         if is_tracking_param(key) {
             any_stripped = true;
             break;
+        }
+        match next {
+            Some(r) => rem = r,
+            None => break,
         }
     }
 
@@ -191,26 +254,33 @@ pub fn clean_url(url: &[u8], out: &mut [u8]) -> Option<usize> {
     w += prefix.len();
 
     let mut kept_any = false;
-    for pair in query.split(|&b| b == b'&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let key = match pair.iter().position(|&b| b == b'=') {
-            Some(eq) => &pair[..eq],
-            None => pair,
+    let mut rem = query;
+    loop {
+        let (pair, next) = match find_byte(rem, b'&') {
+            Some(amp) => (&rem[..amp], Some(&rem[amp + 1..])),
+            None => (rem, None),
         };
-        if is_tracking_param(key) {
-            continue;
+        if !pair.is_empty() {
+            let key = match find_byte(pair, b'=') {
+                Some(eq) => &pair[..eq],
+                None => pair,
+            };
+            if !is_tracking_param(key) {
+                let sep = if kept_any { b'&' } else { b'?' };
+                if w + 1 + pair.len() > out.len() {
+                    return None;
+                }
+                out[w] = sep;
+                w += 1;
+                out[w..w + pair.len()].copy_from_slice(pair);
+                w += pair.len();
+                kept_any = true;
+            }
         }
-        let sep = if kept_any { b'&' } else { b'?' };
-        if w + 1 + pair.len() > out.len() {
-            return None;
+        match next {
+            Some(r) => rem = r,
+            None => break,
         }
-        out[w] = sep;
-        w += 1;
-        out[w..w + pair.len()].copy_from_slice(pair);
-        w += pair.len();
-        kept_any = true;
     }
 
     if !frag.is_empty() {

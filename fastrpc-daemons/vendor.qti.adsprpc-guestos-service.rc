@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+
+service vendor.adsprpcd /vendor/bin/adsprpcd rootpd adsp
+    class main
+    user system
+    group media

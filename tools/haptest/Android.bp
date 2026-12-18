@@ -8,11 +8,7 @@ package {
 // Haptic drive and accelerometer bench for the sih688x LRA; pushed by haptest.sh, never shipped.
 cc_binary {
     name: "haptest",
+    defaults: ["yasvara_hw_cc_defaults"],
     srcs: ["haptest.cpp"],
-    cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wextra",
-    ],
     shared_libs: ["libandroid"],
 }

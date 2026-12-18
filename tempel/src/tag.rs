@@ -660,12 +660,14 @@ pub fn parse_mct(text: &str) -> Result<ParsedCardDump, TagError> {
             if cur_sector.is_none() || line.len() != 32 {
                 return Err(TagError::InvalidFormat);
             }
-            let sanitized: String = line
-                .bytes()
-                .map(|b| if b == b'-' { '0' } else { b as char })
-                .collect();
+            let mut sanitized = [0u8; 32];
+            for (dst, &b) in sanitized.iter_mut().zip(line.as_bytes()) {
+                *dst = if b == b'-' { b'0' } else { b };
+            }
+            let sanitized_str =
+                core::str::from_utf8(&sanitized).map_err(|_| TagError::InvalidHex)?;
             let mut blk = [0u8; 16];
-            if hex_decode_into(&sanitized, &mut blk) != Some(16) {
+            if hex_decode_into(sanitized_str, &mut blk) != Some(16) {
                 return Err(TagError::InvalidHex);
             }
             blocks.push(blk);
@@ -804,13 +806,27 @@ pub fn parse_flipper_nfc(text: &str) -> Result<ParsedCardDump, TagError> {
             }
             k if k.starts_with("Block ") => {
                 if let Ok(idx) = k[6..].trim().parse::<usize>() {
-                    let clean: String = val
-                        .bytes()
-                        .map(|b| if b == b'?' { '0' } else { b as char })
-                        .collect();
-                    let mut blk = [0u8; 16];
-                    if hex_decode_into(&clean, &mut blk) == Some(16) {
-                        mfc_blocks.push((idx, blk));
+                    let mut clean = [0u8; 32];
+                    let mut n = 0usize;
+                    let mut overflow = false;
+                    for b in val.bytes() {
+                        if b.is_ascii_whitespace() || b == b':' || b == b'-' {
+                            continue;
+                        }
+                        if n >= clean.len() {
+                            overflow = true;
+                            break;
+                        }
+                        clean[n] = if b == b'?' { b'0' } else { b };
+                        n += 1;
+                    }
+                    if !overflow && n == 32 {
+                        if let Ok(clean_str) = core::str::from_utf8(&clean) {
+                            let mut blk = [0u8; 16];
+                            if hex_decode_into(clean_str, &mut blk) == Some(16) {
+                                mfc_blocks.push((idx, blk));
+                            }
+                        }
                     }
                 }
             }

@@ -27,7 +27,10 @@ use crate::crypto::{
 use crate::lp::{
     merge_intervals, parse_geometry, parse_slot_metadata, LP_SECTOR_SIZE, LP_TARGET_TYPE_LINEAR,
 };
-use crate::overlay::{clean_overlays, inspect_overlays, DEFAULT_OVERLAY_ROOT, DEFAULT_PROC_MOUNTS};
+use crate::overlay::{
+    audit_overlay_mismatches, clean_overlays, default_lower_roots, inspect_overlays,
+    remove_overlay_file, DEFAULT_OVERLAY_ROOT, DEFAULT_PROC_MOUNTS,
+};
 use crate::slot::{
     json_escape, write_recovery_theme_atomic, BootControlOps, OtaOptions, RecoveryThemeSeed,
     DEFAULT_RECOVERY_THEME_PATH,
@@ -507,22 +510,60 @@ fn run_cli_args(args: &[String]) -> i32 {
     let env = OtaEnvironment::android_default();
     match cmd {
         "slot" | "status" => {
+            if let Some(target) = args.get(1).map(|s| s.as_str()) {
+                let slot_idx = match target.to_ascii_lowercase().as_str() {
+                    "a" | "_a" | "0" => Some(0u32),
+                    "b" | "_b" | "1" => Some(1u32),
+                    _ => None,
+                };
+                if let Some(idx) = slot_idx {
+                    if let Err(e) = FfiBootControl.set_active_boot_slot(idx) {
+                        eprintln!("error: failed to switch active slot to {target}: {e}");
+                        return 1;
+                    }
+                } else {
+                    eprintln!("error: invalid slot target '{target}' (expected a, b, 0, or 1)");
+                    return 2;
+                }
+            }
             println!("{}", build_slot_info_json(&env, &FfiBootControl));
             0
         }
         "overlay" => match args.get(1).map(|s| s.as_str()) {
+            Some("check") => {
+                let lowers = default_lower_roots();
+                let rep = audit_overlay_mismatches(Path::new(DEFAULT_OVERLAY_ROOT), &lowers);
+                println!("{}", rep.to_json());
+                if rep.has_vintf_conflicts() { 1 } else { 0 }
+            }
             Some("clean") => {
                 let rep = clean_overlays(Path::new(DEFAULT_OVERLAY_ROOT), None);
                 println!("{}", rep.to_json());
                 if rep.errors.is_empty() { 0 } else { 1 }
             }
+            Some("rm") => match args.get(2) {
+                Some(spec) => match remove_overlay_file(Path::new(DEFAULT_OVERLAY_ROOT), spec) {
+                    Ok(rep) => {
+                        println!("{}", rep.to_json());
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        1
+                    }
+                },
+                None => {
+                    eprintln!("usage: pasang overlay rm <partition>/<rel_path>");
+                    2
+                }
+            },
             _ => {
                 let st = inspect_overlays(Path::new(DEFAULT_PROC_MOUNTS), Path::new(DEFAULT_OVERLAY_ROOT));
                 println!("{}", st.to_json());
                 0
             }
         },
-        "plan" | "apply" => {
+        "plan" | "apply" | "install" => {
             let mut opts = OtaOptions {
                 dry_run: cmd == "plan",
                 ..Default::default()

@@ -18,3 +18,4 @@ path = "src/bin/pasang_cli.rs"
 
 # Strict SPEC-0000: std + core only, zero external crates.
 [dependencies]
+yasvara_hw = { path = "../../../yasvara-hw/rust" }

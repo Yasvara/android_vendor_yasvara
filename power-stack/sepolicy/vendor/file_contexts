@@ -1,0 +1,1 @@
+/(vendor|system/vendor)/bin/hw/android\.hardware\.power-service\.yasvara u:object_r:hal_power_default_exec:s0

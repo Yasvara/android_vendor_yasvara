@@ -66,19 +66,35 @@ fn find_after(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
         return None;
     }
+    let first = needle[0];
     let limit = haystack.len() - needle.len();
     let mut i = 0usize;
-    while i <= limit {
-        let mut matched = true;
-        let mut j = 0usize;
-        while j < needle.len() {
-            if haystack[i + j] != needle[j] {
-                matched = false;
-                break;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8};
+        // SAFETY: NEON is mandatory on AArch64.
+        let vfirst = unsafe { vdupq_n_u8(first) };
+        while i + 16 <= limit + 1 {
+            // SAFETY: `i + 16 <= limit + 1 <= haystack.len()`.
+            let chunk = unsafe { vld1q_u8(haystack.as_ptr().add(i)) };
+            let cmp = unsafe { vceqq_u8(chunk, vfirst) };
+            if unsafe { vmaxvq_u8(cmp) } == 0 {
+                i += 16;
+                continue;
             }
-            j += 1;
+            let end = i + 16;
+            while i < end {
+                if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
+                    return Some(i + needle.len());
+                }
+                i += 1;
+            }
         }
-        if matched {
+    }
+
+    while i <= limit {
+        if haystack[i] == first && haystack[i..i + needle.len()] == *needle {
             return Some(i + needle.len());
         }
         i += 1;

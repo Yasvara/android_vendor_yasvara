@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// `#![no_std]` zero-alloc Rust UBWC/UBWCP policy & tile/meta alignment hotpath
+// for SnapAlloc (`UBWCPolicy.cpp`) and Gralloc (`gr_ubwcp_utils.cpp`) on
+// SM8735 (Snapdragon 8s Gen 4 / Adreno 825 / ARMv9.2-A).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_snap_ubwc_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_snap_ubwc",
+    srcs: ["src/lib.rs"],
+    flags: [
+        "-C", "panic=abort",
+    ],
+    export_include_dirs: ["include"],
+    vendor_available: true,
+}
+
+rust_test_host {
+    name: "yasvara_snap_ubwc_rs_test",
+    crate_name: "yasvara_snap_ubwc",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

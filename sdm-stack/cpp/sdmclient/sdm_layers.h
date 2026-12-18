@@ -114,7 +114,9 @@ public:
   ~SDMLayer();
   uint32_t GetZ() const { return z_; }
   LayerId GetId() const { return id_; }
-  std::string GetName() const { return name_; }
+  const std::string &GetName() const { return name_; }
+  bool IsScreenshotLayer() const { return is_screenshot_; }
+  bool IsSurfaceViewLayer() const { return is_surface_view_; }
   SDMLayerTypes GetType() const { return type_; }
   Layer *GetSDMLayer() { return layer_; }
   void ResetPerFrameData();
@@ -195,6 +197,8 @@ private:
   uint32_t z_ = 0;
   const LayerId id_;
   std::string name_;
+  bool is_screenshot_ = false;
+  bool is_surface_view_ = false;
   const Display display_id_;
   static std::atomic<LayerId> next_id_;
   shared_ptr<Fence> release_fence_;
@@ -250,6 +254,8 @@ private:
                          bool *has_dynamic_md = nullptr,
                          bool *used_snapalloc_csc = nullptr);
   void SetDirtyRegions(const SDMRegion& surface_damage);
+  void UpdateLayerName(const char *data, size_t len);
+  void UpdateLayerName(std::string &&name);
 };
 
 struct SortLayersByZ {

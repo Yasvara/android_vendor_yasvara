@@ -19,6 +19,7 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_drm_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
     edition: "2021",
     crate_name: "yasvara_drm",
@@ -29,6 +30,9 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
+    lto: {
+        thin: true,
+    },
     flags: [
         "-C", "opt-level=3",
         "-C", "codegen-units=1",
@@ -54,6 +58,7 @@ cc_library_headers {
 
 cc_library_shared {
     name: "libsdedrm_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libsdedrm",
     overrides: ["libsdedrm"],
     vendor: true,

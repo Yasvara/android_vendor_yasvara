@@ -1,0 +1,29 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// `#![no_std]` zero-alloc ARMv9.2-A (NEON + HW CRC32C) hotpath for `mapper.qti.so` (AIMapper v5).
+// Strictly 0 SVE/SVE2, 0 runtime `getauxval`, 0 heap allocations.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_mapper5_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_mapper5",
+    srcs: ["src/lib.rs"],
+    flags: [
+        "-C", "panic=abort",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_test_host {
+    name: "yasvara_mapper5_rs_test",
+    crate_name: "yasvara_mapper5",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

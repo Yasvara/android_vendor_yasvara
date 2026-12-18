@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+aidl_interface {
+    name: "vendor.yasvara.touch",
+    srcs: ["vendor/yasvara/touch/*.aidl"],
+    stability: "vintf",
+    owner: "yasvara",
+    vendor_available: true,
+    host_supported: false,
+    frozen: false,
+    backend: {
+        cpp: {
+            enabled: false,
+        },
+        java: {
+            enabled: false,
+        },
+        ndk: {
+            enabled: true,
+        },
+        rust: {
+            enabled: false,
+        },
+    },
+}

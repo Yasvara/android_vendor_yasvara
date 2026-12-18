@@ -1398,14 +1398,14 @@ void AidlComposerClient::CommandEngine::executePresentOrValidateDisplay(
   executeSetFrameIntervalNsInternal(display, frameIntervalNs);
 
   // Handle unified commit.
-  bool needsCommit = false;
+  bool needsCommit = true;
   shared_ptr<Fence> presentFence = nullptr;
   uint32_t typesCount = 0;
   uint32_t reqsCount = 0;
   bool validate_only = false;
   auto status = mClient.drawcycle_->CommitOrPrepare(display, validate_only, &presentFence,
                                                     &typesCount, &reqsCount, &needsCommit);
-  if (needsCommit) {
+  if (needsCommit || (status != sdm::kErrorNone && status != sdm::kErrorNeedsCommit)) {
     if (status != sdm::kErrorNone && status != sdm::kErrorNeedsCommit) {
       sdm::ReportMievent(0x364cc996, static_cast<int>(status));
       ALOGE("%s: CommitOrPrepare failed %d", __FUNCTION__, status);

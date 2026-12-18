@@ -1,0 +1,51 @@
+rust_ffi_static {
+    name: "libyasvara_qmi_cci_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qmi_cci",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qmi_cci_test",
+    crate_name: "yasvara_qmi_cci_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqmi_cci_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqmi_cci",
+    overrides: ["libqmi_cci"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["cpp/qmi_cci_shim.c"],
+    version_script: "libqmi_cci.map.txt",
+    shared_libs: [
+        "libqmi_encdec",
+        "liblog",
+    ],
+    static_libs: [
+        "libyasvara_qmi_cci_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

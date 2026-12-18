@@ -949,11 +949,6 @@ fdo_profile {
     incomplete_coverage: true,
 }
 
-fdo_profile {
-    name: "vendor.qti.hardware.vibratorOL.impl",
-    profile: "vendor.qti.hardware.vibratorOL.impl.afdo",
-    incomplete_coverage: true,
-}
 
 fdo_profile {
     name: "wpa_supplicant",

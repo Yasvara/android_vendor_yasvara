@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Zero-alloc `#![no_std]` Rust hotpath for SnapAlloc `SnapMetadataManager`.
+// Linked via ThinLTO `rust_ffi_static` into `vendor.qti.hardware.display.snapalloc-impl`.
+// Omits unconditional `#[panic_handler]` so Soong merges cleanly alongside sibling
+// `snapalloc-rs` staticlibs without duplicate panic symbols.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_snap_meta_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_snap_meta_rs",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+    vendor_available: true,
+}
+
+rust_test_host {
+    name: "yasvara_snap_meta_rs_test",
+    crate_name: "yasvara_snap_meta_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

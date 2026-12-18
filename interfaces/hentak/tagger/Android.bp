@@ -4,14 +4,11 @@
 // tagger service (vendor.yasvara.hentak.ITagger/default), hosted by the vibrator HAL.
 cc_library_static {
     name: "libhentak_tagger",
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     srcs: ["Tagger.cpp"],
     export_include_dirs: ["."],
     local_include_dirs: ["include"],
-    cflags: [
-        "-Wall",
-        "-Werror",
-    ],
     shared_libs: [
         "libbase",
         "libbinder_ndk",

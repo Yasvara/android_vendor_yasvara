@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_binary {
+    name: "irsc_util_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "irsc_util",
+    overrides: ["irsc_util"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["irsc_util.cpp"],
+    cpp_std: "c++20",
+    shared_libs: ["liblog"],
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+}

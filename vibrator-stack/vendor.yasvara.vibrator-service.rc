@@ -1,0 +1,7 @@
+service vendor.yasvara.vibrator /vendor/bin/hw/vendor.yasvara.vibrator-service
+    class hal
+    user system
+    group system input wakelock
+    capabilities BLOCK_SUSPEND
+    # Hentak's tagger: QNN 2.42 dlopens its own stub by name; onyx's 2.29 lives in /vendor/lib64.
+    setenv LD_LIBRARY_PATH /vendor/lib64/hentak

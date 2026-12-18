@@ -22,8 +22,49 @@ pub const CMD_SET_CMD_FOR_DRIVER: u8 = 11;
 
 pub const MODE_GAME: i32 = 0;
 pub const MODE_PANEL_ORIENTATION: i32 = 8;
+pub const MODE_APP_AREA_INFO: i32 = 1097;
 pub const MODE_GAMETURBO_BASE: i32 = 10000;
 pub const MODE_GAMETURBO_PACKAGE: i32 = 10100;
+pub const MODE_GAMETURBO_GAME_START: i32 = 10101;
+pub const MODE_GAMETURBO_FOLLOWUP_LEVEL: i32 = 10102;
+
+// Reserved custom Yasvara THP control modes (non-colliding with stock 0..10102).
+pub const MODE_YASVARA_BASE: i32 = 20000;
+pub const MODE_YASVARA_MAX: i32 = 20015;
+pub const MODE_YASVARA_INTERP_HZ: i32 = 20000;
+pub const MODE_YASVARA_PRED_DAMPING: i32 = 20001;
+pub const MODE_YASVARA_TELEMETRY_FLAGS: i32 = 20002;
+pub const MODE_YASVARA_PROFILE: i32 = 20002;
+
+/// Returns `true` if `mode` falls within the reserved Yasvara THP control range (`20000..=20015`).
+pub const fn is_yasvara_mode(mode: i32) -> bool {
+    mode >= MODE_YASVARA_BASE && mode <= MODE_YASVARA_MAX
+}
+
+/// Validate values for reserved Yasvara THP control modes.
+/// Non-Yasvara modes always return `true` so stock Xiaomi modes remain unaffected.
+pub const fn validate_yasvara_mode_value(mode: i32, value: i32) -> bool {
+    match mode {
+        MODE_YASVARA_INTERP_HZ => {
+            matches!(value, 0 | 240 | 480 | 720 | 960 | 1000 | 1920 | 3840 | 7680 | 15360)
+        }
+        MODE_YASVARA_PRED_DAMPING => value >= 0 && value <= 100,
+        MODE_YASVARA_PROFILE => value >= 0 && value <= 2,
+        m if is_yasvara_mode(m) => value >= 0,
+        _ => true,
+    }
+}
+
+/// Return `(default, min, max)` bounds for reserved Yasvara THP control modes.
+pub const fn yasvara_mode_bounds(mode: i32) -> Option<(i32, i32, i32)> {
+    match mode {
+        MODE_YASVARA_INTERP_HZ => Some((0, 0, 15360)),
+        MODE_YASVARA_PRED_DAMPING => Some((50, 0, 100)),
+        MODE_YASVARA_PROFILE => Some((0, 0, 2)),
+        m if is_yasvara_mode(m) => Some((0, 0, i32::MAX)),
+        _ => None,
+    }
+}
 
 /// Exact C ABI match for `common_data_t` in `uapi/touch/xiaomi_touch.h`.
 ///
@@ -34,6 +75,7 @@ pub const MODE_GAMETURBO_PACKAGE: i32 = 10100;
 /// - `data_len`: offset 4 (2B)
 /// - implicit pad: offset 6 (2B)
 /// - `data_buf`: offset 8 (1024B)
+///
 /// Total size: 1032 bytes.
 #[repr(C)]
 #[derive(Copy, Clone)]

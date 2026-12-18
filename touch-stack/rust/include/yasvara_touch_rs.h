@@ -56,10 +56,18 @@ enum yas_touch_mode {
     YAS_TOUCH_MODE_GRIP = 15,
     YAS_TOUCH_MODE_NONUI = 17,
     YAS_TOUCH_MODE_PALM_SENSOR = 26,
+    YAS_TOUCH_MODE_APP_AREA_INFO = 1097,
     YAS_TOUCH_MODE_GAMETURBO_BASE = 10000,
     YAS_TOUCH_MODE_GAMETURBO_PACKAGE = 10100,
     YAS_TOUCH_MODE_GAMETURBO_GAME_START = 10101,
     YAS_TOUCH_MODE_GAMETURBO_FOLLOWUP_LEVEL = 10102,
+    // Reserved custom Yasvara THP control modes (non-colliding with stock 0..10102).
+    YAS_TOUCH_MODE_YASVARA_BASE = 20000,
+    YAS_TOUCH_MODE_YASVARA_INTERP_HZ = 20000,
+    YAS_TOUCH_MODE_YASVARA_PRED_DAMPING = 20001,
+    YAS_TOUCH_MODE_YASVARA_TELEMETRY_FLAGS = 20002,
+    YAS_TOUCH_MODE_YASVARA_PROFILE = 20002,
+    YAS_TOUCH_MODE_YASVARA_MAX = 20015,
 };
 
 // --- TouchFeature UAPI Builders ---
@@ -89,9 +97,28 @@ size_t yas_touch_extract_mode_values(
     int32_t* out_values,
     size_t max_out);
 
+// --- Yasvara Custom THP Control Mode Helpers ---
+
+// Returns 1 if `mode` is in the reserved Yasvara range (20000..=20015), 0 otherwise.
+int32_t yas_touch_is_yasvara_mode(int32_t mode);
+
+// Returns 1 if `value` is valid for `mode` (always 1 for non-Yasvara stock modes), 0 otherwise.
+int32_t yas_touch_validate_mode_value(int32_t mode, int32_t value);
+
+// Query (default, min, max) metadata for a reserved Yasvara mode.
+// Returns 1 if `mode` is a Yasvara mode, 0 otherwise.
+int32_t yas_touch_yasvara_mode_meta(
+    int32_t mode,
+    int32_t* out_def,
+    int32_t* out_min,
+    int32_t* out_max);
+
 // --- TouchFeature State Engine (GameTurbo / Shadow Cache / Whitelist) ---
 
 void yas_touch_feature_reset(void);
+
+// Invalidate cached integer and string entries for (touch_id, mode) on modeReset.
+void yas_touch_feature_invalidate_mode(int32_t touch_id, int32_t mode);
 
 // Record a successfully set mode value in the zero-alloc shadow cache.
 void yas_touch_feature_record_mode(int32_t touch_id, int32_t mode, int32_t value);
@@ -100,7 +127,8 @@ void yas_touch_feature_record_mode(int32_t touch_id, int32_t mode, int32_t value
 // Returns 1 if found (writes *out_value), 0 if not cached.
 int32_t yas_touch_feature_lookup_mode(int32_t touch_id, int32_t mode, int32_t* out_value);
 
-// Store active game/app package name (sanitized ASCII) and write response string.
+// Store per-(touch_id, mode) string payload. Applies package-name sanitization only
+// for mode 10100 (GAMETURBO_PACKAGE); preserves structured payloads verbatim for other modes.
 // Returns bytes written to out_buf (excluding NUL terminator).
 size_t yas_touch_feature_set_package(
     int32_t touch_id,
@@ -110,8 +138,15 @@ size_t yas_touch_feature_set_package(
     uint8_t* out_buf,
     size_t out_cap);
 
-// Retrieve current active package name. Returns bytes written (excluding NUL).
+// Retrieve current active package name (touch_id 0, mode 10100). Returns bytes written.
 size_t yas_touch_feature_get_package(uint8_t* out_buf, size_t out_cap);
+
+// Retrieve stored string payload for a specific (touch_id, mode). Returns bytes written.
+size_t yas_touch_feature_get_mode_string(
+    int32_t touch_id,
+    int32_t mode,
+    uint8_t* out_buf,
+    size_t out_cap);
 
 // Build a compact JSON whitelist string for the requested modes (fallback when
 // `/odm/etc/touch/gameturbotool*.json` is absent). Returns bytes written.

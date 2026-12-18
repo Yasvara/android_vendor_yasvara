@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Shared zero-bloat Rust QRTR + QMI + Android logcat + HW-CRC32C crate for
+// Yasvara OS vendor daemons (qrtr-stack, pd-mapper, time_daemon, rmt_storage,
+// tftp_server, cnss-daemon, xtra-daemon).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libyasvara_qrtr",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qrtr",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    features: [
+        "yasvara_hw",
+    ],
+    vendor_available: true,
+    host_supported: true,
+}
+
+rust_test {
+    name: "yasvara_qrtr_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qrtr_test",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    features: [
+        "yasvara_hw",
+    ],
+    host_supported: true,
+    test_suites: ["general-tests"],
+}

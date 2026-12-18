@@ -1,0 +1,52 @@
+rust_ffi_static {
+    name: "libyasvara_qcril_data_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qcril_data_rs",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qcril_data_test",
+    crate_name: "yasvara_qcril_data_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqcrilDataModule_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqcrilDataModule",
+    overrides: ["libqcrilDataModule"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: ["cpp/data_module_abi.cpp"],
+    version_script: "libqcrilDataModule.map.txt",
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libdl",
+    ],
+    static_libs: [
+        "libyasvara_qcril_data_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

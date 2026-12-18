@@ -1,0 +1,31 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// `#![no_std]` zero-allocation SnapAlloc Constraint Manager & Parser hotpath
+// (NEON multi-plane constraint merging, stride/scanline/offset/size math,
+// HW CRC32C 2-way set-associative descriptor->layout cache, and format parser).
+//
+// Omits custom `#[panic_handler]` on `libyasvara_snap_constraints_rs` so Soong
+// merges all SnapAlloc Rust static_libs cleanly into a single
+// `generated_rust_staticlib` inside `vendor.qti.hardware.display.snapalloc-impl`.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_snap_constraints_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_snap_constraints",
+    srcs: ["src/lib.rs"],
+    export_include_dirs: ["include"],
+}
+
+rust_test_host {
+    name: "yasvara_snap_constraints_rs_test",
+    crate_name: "yasvara_snap_constraints",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

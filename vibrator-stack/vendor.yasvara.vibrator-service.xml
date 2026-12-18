@@ -1,0 +1,17 @@
+<!--
+    SPDX-FileCopyrightText: The Yasvara Project
+    SPDX-License-Identifier: Apache-2.0
+-->
+<manifest version="1.0" type="device">
+    <hal format="aidl">
+        <name>android.hardware.vibrator</name>
+        <version>2</version>
+        <fqname>IVibrator/default</fqname>
+        <fqname>IVibrator/hentak</fqname>
+    </hal>
+    <hal format="aidl">
+        <name>vendor.yasvara.hentak</name>
+        <version>1</version>
+        <fqname>ITagger/default</fqname>
+    </hal>
+</manifest>

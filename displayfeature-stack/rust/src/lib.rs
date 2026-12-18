@@ -12,8 +12,21 @@
 #[cfg(feature = "standalone")]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo<'_>) -> ! {
-    loop {
-        core::hint::spin_loop();
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: `brk #1` is an intentional unrecoverable hardware trap to abort
+    // immediately on panic instead of spinning forever.
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn, nomem, nostack));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        extern "C" {
+            fn abort() -> !;
+        }
+        // SAFETY: `abort` is a standard C runtime function that never returns.
+        unsafe {
+            abort();
+        }
     }
 }
 
@@ -147,10 +160,10 @@ pub fn map_feature(display_id: i32, case_id: i32, mode_id: i32, cookie: i32) -> 
             status_mask: 0x4000,
             update_status: 1,
         }),
-        // Direct passthrough cases verified from Ghidra switch table.
+        // Direct passthrough cases verified from Ghidra switch table (+ 0x53 Kelir 3D LUT).
         6 | 7 | 8 | 10 | 0x0B | 0x0C | 0x0E | 0x12 | 0x13 | 0x14 | 0x17 | 0x18 | 0x19 | 0x1A
         | 0x1B | 0x1C | 0x1D | 0x1E | 0x1F | 0x20 | 0x26 | 0x29 | 0x2C | 0x2D | 0x2E | 0x2F
-        | 0x33 | 0x35 | 0x36 | 0x38 | 0x39 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F | 0x43 => {
+        | 0x33 | 0x35 | 0x36 | 0x38 | 0x39 | 0x3A | 0x3B | 0x3C | 0x3E | 0x3F | 0x43 | 0x53 => {
             Some(YasDfFeatureCmd {
                 display_id,
                 case_id,
@@ -241,6 +254,12 @@ mod tests {
         assert_eq!(gc.mode_id, 0x46);
         assert_eq!(gc.cookie, 12);
         assert_eq!(gc.status_mask, 0x4000);
+
+        // Kelir 3D LUT (0x53) forwards directly.
+        let kelir = map_feature(0, 0x53, 1, 1).unwrap();
+        assert_eq!(kelir.case_id, 0x53);
+        assert_eq!(kelir.mode_id, 1);
+        assert_eq!(kelir.cookie, 1);
 
         // Case 4 and unknown cases drop
         assert_eq!(map_feature(0, 4, 1, 0), None);

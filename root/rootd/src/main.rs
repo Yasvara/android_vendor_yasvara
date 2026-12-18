@@ -30,13 +30,13 @@ mod spawn;
 mod sys;
 mod zygisk_companion;
 
-use std::collections::HashMap;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::RawFd;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use sys::FastMap;
 use yasvara_root_proto::grants::{Grants, Refusal, GF_ALLOW_GLOBAL_NS};
 use yasvara_root_proto::{self as p, Frame, Reason, TIER_ROOT};
 
@@ -133,7 +133,7 @@ impl Policy {
 
 /// A token bucket per uid: a flood from one app cannot starve the others.
 struct RateLimit {
-    buckets: HashMap<u32, (f64, Instant)>,
+    buckets: FastMap<u32, (f64, Instant)>,
 }
 
 impl RateLimit {
@@ -509,8 +509,8 @@ fn main() {
     } else {
         modules::clear_runtime_sets(&cfg.data_dir);
     }
-    let mut limit = RateLimit { buckets: HashMap::new() };
-    let mut last_event: HashMap<u32, Instant> = HashMap::new();
+    let mut limit = RateLimit { buckets: FastMap::default() };
+    let mut last_event: FastMap<u32, Instant> = FastMap::default();
     let mut event_generation = 0u64;
     let mut sessions: Vec<(libc::pid_t, u32)> = Vec::new();
     sys::audit(&cfg.data_dir, &format!("{}|START|0|{}|-|-|{}", sys::now_wall_ms(), unsafe { libc::getpid() }, p::VERSION_NAME));
@@ -645,8 +645,7 @@ fn main() {
                         }
                     }
                 }
-                let daemon_fds: Vec<RawFd> = [lfd, ep, sfd, wfd].into_iter().chain(lives.conns()).collect();
-                handle(conn, &cfg, &mut policy, &mut limit, &mut last_event, &mut event_generation, &mut sessions, &mut lives, ep, &daemon_fds);
+                handle(conn, &cfg, &mut policy, &mut limit, &mut last_event, &mut event_generation, &mut sessions, &mut lives, ep, [lfd, ep, sfd, wfd]);
             }
         }
     }
@@ -669,12 +668,12 @@ fn handle(
     cfg: &Config,
     policy: &mut Policy,
     limit: &mut RateLimit,
-    last_event: &mut HashMap<u32, Instant>,
+    last_event: &mut FastMap<u32, Instant>,
     event_generation: &mut u64,
     sessions: &mut Vec<(libc::pid_t, u32)>,
     lives: &mut live::Lives,
     ep: RawFd,
-    daemon_fds: &[RawFd],
+    base_daemon_fds: [RawFd; 4],
 ) {
     let cred = match sys::peer_cred(conn) {
         Ok(c) => c,
@@ -737,6 +736,7 @@ fn handle(
             Ok(adm) => Some((adm, fds)),
         },
     };
+    let daemon_fds: Vec<RawFd> = base_daemon_fds.into_iter().chain(lives.conns()).collect();
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         // The client has its verdict and is about to send a request: answer that with an Ack.
@@ -748,8 +748,8 @@ fn handle(
     }
     if pid == 0 {
         match admitted {
-            Some((adm, fds)) => session::run_admitted(conn, caller, grant, adm, fds, cfg, daemon_fds),
-            None => session::run(conn, caller, grant, cfg, daemon_fds),
+            Some((adm, fds)) => session::run_admitted(conn, caller, grant, adm, fds, cfg, &daemon_fds),
+            None => session::run(conn, caller, grant, cfg, &daemon_fds),
         }
     }
     if let Some((_, fds)) = admitted {
@@ -765,7 +765,7 @@ mod tests {
 
     #[test]
     fn rate_limit_map_is_bounded() {
-        let mut r = RateLimit { buckets: HashMap::new() };
+        let mut r = RateLimit { buckets: FastMap::default() };
         let old = Instant::now() - Duration::from_secs(5);
         for uid in 10000..10400u32 {
             r.buckets.insert(uid, (RATE_PER_SEC, old));
@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn rate_limit_is_per_uid_and_refills() {
-        let mut r = RateLimit { buckets: HashMap::new() };
+        let mut r = RateLimit { buckets: FastMap::default() };
         let granted = (0..100).filter(|_| r.allow(10001)).count();
         assert!((20..=22).contains(&granted), "burst is the bucket size, got {granted}");
         assert!(r.allow(10002), "another uid is unaffected");

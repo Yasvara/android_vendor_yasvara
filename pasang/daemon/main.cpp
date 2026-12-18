@@ -4,18 +4,25 @@
  */
 #define LOG_TAG "pasangd"
 
+#include <fcntl.h>
 #include <malloc.h>
+#include <sys/klog.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <android-base/logging.h>
 #include <android-base/properties.h>
+#ifndef PASANG_RECOVERY_MODE
 #include <binder/IPCThreadState.h>
 #include <binder/IServiceManager.h>
 #include <binder/LazyServiceRegistrar.h>
@@ -23,9 +30,11 @@
 #include <private/android_filesystem_config.h>
 #include <utils/String16.h>
 #include <yasvara/pasang/BnPasang.h>
+#endif
 
 #include "pasang_ffi.h"
 
+#ifndef PASANG_RECOVERY_MODE
 namespace {
 
 using android::IPCThreadState;
@@ -191,10 +200,120 @@ private:
     std::atomic<int64_t> mLastActivitySec{0};
 };
 
+void writeTextFile(const char* path, const std::string& content) {
+    std::ofstream f(path, std::ios::out | std::ios::trunc);
+    if (f) {
+        f << content;
+    }
+}
+
+void copyProcFile(const char* src, const char* dst) {
+    std::ifstream in(src, std::ios::in | std::ios::binary);
+    if (!in) return;
+    std::ofstream out(dst, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (out) {
+        out << in.rdbuf();
+    }
+}
+
+void captureCmdToFile(const char* outPath, const char* const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open(outPath, O_WRONLY | O_CREAT | O_TRUNC, 0640);
+        if (fd >= 0) {
+            dup2(fd, STDOUT_FILENO);
+            dup2(fd, STDERR_FILENO);
+            close(fd);
+        }
+        execv(argv[0], const_cast<char* const*>(argv));
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        for (int i = 0; i < 40; ++i) {
+            if (waitpid(pid, &status, WNOHANG) == pid) return;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        kill(pid, SIGKILL);
+        waitpid(pid, &status, 0);
+    }
+}
+
+int runBootWatchdog() {
+    // Wait up to 120s for sys.boot_completed=1; exit immediately (0 KB RAM) on healthy boot.
+    constexpr int kTimeoutSec = 120;
+    for (int elapsed = 0; elapsed < kTimeoutSec; elapsed += 2) {
+        if (android::base::GetProperty("sys.boot_completed", "") == "1") {
+            return 0;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    if (android::base::GetProperty("sys.boot_completed", "") == "1") {
+        return 0;
+    }
+
+    LOG(ERROR) << "pasang-boot-watchdog: boot did not complete in " << kTimeoutSec
+               << "s; dumping diagnostics to /metadata/yasvara/boot_fail and rebooting to recovery";
+
+    mkdir("/metadata/yasvara", 0770);
+    mkdir("/metadata/yasvara/boot_fail", 0770);
+
+    std::string reason;
+    reason += "timeout_sec=" + std::to_string(kTimeoutSec) + "\n";
+    reason += "slot=" + android::base::GetProperty("ro.boot.slot_suffix", "unknown") + "\n";
+    reason += "build=" + android::base::GetProperty("ro.build.display.id", "unknown") + "\n";
+    reason += "vendor.all.modules.ready=" + android::base::GetProperty("vendor.all.modules.ready", "") + "\n";
+    reason += "init.svc.vendor.modprobe=" + android::base::GetProperty("init.svc.vendor.modprobe", "") + "\n";
+    reason += "init.svc.gki.modprobe=" + android::base::GetProperty("init.svc.gki.modprobe", "") + "\n";
+    reason += "init.svc.surfaceflinger=" + android::base::GetProperty("init.svc.surfaceflinger", "") + "\n";
+    reason += "init.svc.zygote=" + android::base::GetProperty("init.svc.zygote", "") + "\n";
+    reason += "sys.usb.config=" + android::base::GetProperty("sys.usb.config", "") + "\n";
+    writeTextFile("/metadata/yasvara/boot_fail/reason.txt", reason);
+
+    // Direct kernel ring buffer via klogctl (fallback to /system/bin/dmesg).
+    int klen = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, nullptr, 0);
+    if (klen > 0 && klen <= 4 * 1024 * 1024) {
+        std::vector<char> kbuf(static_cast<size_t>(klen));
+        int got = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, kbuf.data(), klen);
+        if (got > 0) {
+            std::ofstream f("/metadata/yasvara/boot_fail/dmesg.log", std::ios::binary | std::ios::trunc);
+            if (f) f.write(kbuf.data(), got);
+        }
+    } else {
+        const char* const dmesg_cmd[] = {"/system/bin/dmesg", nullptr};
+        captureCmdToFile("/metadata/yasvara/boot_fail/dmesg.log", dmesg_cmd);
+    }
+
+    copyProcFile("/proc/modules", "/metadata/yasvara/boot_fail/modules.log");
+    copyProcFile("/proc/cmdline", "/metadata/yasvara/boot_fail/cmdline.log");
+
+    const char* const logcat_cmd[] = {"/system/bin/logcat", "-d", "-b", "all", "-t", "2000", nullptr};
+    captureCmdToFile("/metadata/yasvara/boot_fail/logcat.log", logcat_cmd);
+
+    const char* const getprop_cmd[] = {"/system/bin/getprop", nullptr};
+    captureCmdToFile("/metadata/yasvara/boot_fail/props.log", getprop_cmd);
+
+    const char* const ps_cmd[] = {"/system/bin/ps", "-A", "-o", "PID,PPID,USER,STAT,WCHAN:24,ARGS", nullptr};
+    captureCmdToFile("/metadata/yasvara/boot_fail/ps.log", ps_cmd);
+
+    sync();
+    android::base::SetProperty("sys.powerctl", "reboot,recovery");
+    return 0;
+}
+
 } // namespace
+#endif // !PASANG_RECOVERY_MODE
 
 int main(int argc, char* argv[]) {
+#ifdef PASANG_RECOVERY_MODE
+    android::base::InitLogging(argv, android::base::StderrLogger);
+    pasang_init_platform_hooks();
+    return pasang_run_cli(argc, const_cast<const char* const*>(argv));
+#else
     android::base::InitLogging(argv, android::base::LogdLogger(android::base::SYSTEM));
+
+    if (argc == 2 && std::strcmp(argv[1], "--boot-watchdog") == 0) {
+        return runBootWatchdog();
+    }
 
     pasang_init_platform_hooks();
 
@@ -241,4 +360,5 @@ int main(int argc, char* argv[]) {
     LOG(INFO) << "pasangd ready (lazy Rust In-OS Live CoW OTA daemon)";
     IPCThreadState::self()->joinThreadPool();
     return 0;
+#endif
 }

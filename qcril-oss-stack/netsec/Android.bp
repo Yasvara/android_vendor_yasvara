@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room C++20 OSS replacements for RIL Tier-2 networking & security libraries:
+//   - qcrilNrSecureMode.so (SecureModeModule TZ peripheral state bridge)
+//   - libQtiSocket.so      (Socket, SocketAddress, UnixAddress, IPV4Address, IPV6Address)
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "qcrilNrSecureMode_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "qcrilNrSecureMode",
+    overrides: ["qcrilNrSecureMode"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "SecureMode.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}
+
+cc_library_shared {
+    name: "libQtiSocket_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libQtiSocket",
+    overrides: ["libQtiSocket"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "QtiSocket.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}

@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libcodec2_store_dolby_yasvara",
+    stem: "libcodec2_store_dolby",
+    overrides: ["libcodec2_store_dolby"],
+    vendor: true,
+    compile_multilib: "64",
+    defaults: [
+        "libcodec2-impl-defaults",
+        "yasvara_hw_cc_defaults",
+    ],
+    cpp_std: "c++20",
+    cflags: [
+        "-Wno-unused-parameter",
+        "-fvisibility=hidden",
+        "-fvisibility-inlines-hidden",
+    ],
+    srcs: [
+        "C2DolbyComponentStore.cpp",
+    ],
+    shared_libs: [
+        "libdl",
+    ],
+}

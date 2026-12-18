@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room C++20 OSS replacement for libQtiRilLoadable.so.
+// Provides 100% mangled ABI & class-layout parity for QTI RIL loadable
+// plugin management without proprietary libqcrilNrLogger.so dependency.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libQtiRilLoadable_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libQtiRilLoadable",
+    overrides: ["libQtiRilLoadable"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "QtiRilLoadable.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-std=c++20",
+    ],
+}

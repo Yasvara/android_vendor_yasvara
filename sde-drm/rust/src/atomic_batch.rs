@@ -52,7 +52,16 @@ impl YasAtomicBatch {
     #[inline]
     fn hash_slot(obj_id: u32, prop_id: u32) -> usize {
         let key = ((obj_id as u64) << 32) | (prop_id as u64);
-        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+        #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+        {
+            // SAFETY: `+crc` target feature is enabled on ARM64 builds; `__crc32cd` is pure register arithmetic.
+            let h = unsafe { core::arch::aarch64::__crc32cd(0x9E37_79B9, key) };
+            (h as usize) & (YAS_ATOMIC_BATCH_CAP - 1)
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+        {
+            ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 56) as usize
+        }
     }
 
     #[inline]

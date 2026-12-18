@@ -1,0 +1,42 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara THP OSS Core Orchestrator & Shadow-Mode Host (`libtouchreport_oss`).
+// Intentionally omits `overrides: ["libtouchreport"]` until shadow-mode
+// differential verification passes on live POCO F7 hardware.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_headers {
+    name: "libtouchreport_oss_headers",
+    device_specific: true,
+    export_include_dirs: ["include"],
+}
+
+cc_library_shared {
+    name: "libtouchreport_oss",
+    defaults: ["yasvara_hw_cc_defaults"],
+    device_specific: true,
+    compile_multilib: "64",
+    srcs: [
+        "src/thp_core_daemon.cpp",
+    ],
+    export_include_dirs: [
+        "include",
+    ],
+    header_libs: [
+        "libthp_shm_ring_headers",
+    ],
+    shared_libs: [
+        "libcutils",
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fvisibility=hidden",
+        "-DTHP_OSS_DEFAULT_SHADOW=1",
+    ],
+}

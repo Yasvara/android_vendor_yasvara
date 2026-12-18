@@ -1,0 +1,18 @@
+[package]
+name = "yasvara-rtp"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance RTP/RTCP media engine for OSS VoLTE & ViLTE tuned for SM8735 (AArch64 NEON, -sve,-sve2)"
+license = "Apache-2.0"
+
+[lib]
+name = "yasvara_rtp"
+path = "src/lib.rs"
+
+[dependencies]
+yasvara_hw = { path = "../../../../yasvara-hw/rust" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

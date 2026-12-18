@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Gralloc BufferManager / Utils / SnapHelper / Allocator AIDL hotpaths.
+// `#![no_std]` zero-alloc Rust FFI crate with ARM64 NEON + HW CRC32C (0 SVE, 0 getauxval).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_gralloc_buf_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    edition: "2021",
+    crate_name: "yasvara_gralloc_buf_rs",
+    srcs: ["src/lib.rs"],
+    flags: [
+        "-C", "panic=abort",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_test_host {
+    name: "yasvara_gralloc_buf_rs_test",
+    crate_name: "yasvara_gralloc_buf_rs",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

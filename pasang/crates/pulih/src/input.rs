@@ -236,19 +236,14 @@ impl InputState {
     }
 }
 
-#[cfg(target_os = "android")]
-extern "C" {
-    fn pulih_haptic_click(duration_ms: u32) -> i32;
-}
-
-/// Trigger a crisp tactile haptic click via real Linux `EV_FF` (`si_haptic` on
-/// POCO F7 / Qualcomm QTI haptics), falling back to `/sys/class/leds/vibrator`.
+/// Trigger a crisp tactile haptic click via pure-Rust Linux `EV_FF` (`pulih_sys::haptics`),
+/// falling back to `/sys/class/leds/vibrator`.
 /// Returns `0` on `EV_FF` success or negative errno / fallback code.
 pub fn trigger_haptic_with_status(duration_ms: u32) -> i32 {
     let ms = duration_ms.clamp(8, 200);
     #[cfg(target_os = "android")]
     {
-        let rc = unsafe { pulih_haptic_click(ms) };
+        let rc = pulih_sys::haptics::haptic_click(ms);
         if rc == 0 {
             return 0;
         }

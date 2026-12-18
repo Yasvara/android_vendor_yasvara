@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+#
+# SELinux policy for the Yasvara OSS VoLTE/ViLTE/IMS stack:
+#   - yasvara_imsd      : imsdaemon_yasvara (+ OSS yasvara-sip control plane)
+#   - yasvara_imsdc     : ims-dataservice-daemon_yasvara (IMS Data Channel)
+#   - yasvara_imsrtp    : yasvara-rtp (OSS VoLTE/ViLTE RTP/RTCP/SRTP media daemon)
+#   - YasvaraImsService : system_ext privileged ImsService APK (runs in `radio` domain)
+#   - yasvara_rild      : cross-daemon Binder IPC for qmi_ims.rs / SRVCC / IMS PDN
+
+# ---------------------------------------------------------------------------
+# HAL attribute & AIDL service types (Treble-compliant vendor <-> system_ext)
+# ---------------------------------------------------------------------------
+attribute hal_yasvara_ims;
+attribute hal_yasvara_ims_client;
+attribute hal_yasvara_ims_server;
+
+type hal_yasvara_ims_service, hal_service_type, service_manager_type;
+type hal_yasvara_imsrtp_service, hal_service_type, service_manager_type;
+type hal_yasvara_imsdc_service, hal_service_type, service_manager_type;
+
+# Sockets and persistent/log data types
+type yasvara_ims_socket, file_type;
+type yasvara_ims_data_file, file_type, data_file_type;
+
+# ---------------------------------------------------------------------------
+# Domain declarations
+# ---------------------------------------------------------------------------
+type yasvara_imsd, domain;
+type yasvara_imsd_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(yasvara_imsd)
+net_domain(yasvara_imsd)
+
+type yasvara_imsdc, domain;
+type yasvara_imsdc_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(yasvara_imsdc)
+net_domain(yasvara_imsdc)
+
+type yasvara_imsrtp, domain;
+type yasvara_imsrtp_exec, exec_type, vendor_file_type, file_type;
+init_daemon_domain(yasvara_imsrtp)
+net_domain(yasvara_imsrtp)
+
+# ---------------------------------------------------------------------------
+# Binder / AIDL permissions (YasvaraImsService in `radio` <-> vendor daemons)
+# ---------------------------------------------------------------------------
+hal_server_domain(yasvara_imsd, hal_yasvara_ims)
+hal_server_domain(yasvara_imsd, hal_telephony)
+hal_server_domain(yasvara_imsdc, hal_yasvara_ims)
+hal_server_domain(yasvara_imsdc, hal_telephony)
+hal_server_domain(yasvara_imsrtp, hal_yasvara_ims)
+hal_server_domain(yasvara_imsrtp, hal_telephony)
+
+# YasvaraImsService runs with android:sharedUserId="android.uid.phone" (`radio`)
+hal_client_domain(radio, hal_yasvara_ims)
+
+# AIDL service registration & discovery via servicemanager
+binder_use(hal_yasvara_ims_server)
+add_service(yasvara_imsd, hal_yasvara_ims_service)
+add_service(yasvara_imsdc, hal_yasvara_imsdc_service)
+add_service(yasvara_imsrtp, hal_yasvara_imsrtp_service)
+
+allow hal_yasvara_ims_client {
+    hal_yasvara_ims_service
+    hal_yasvara_imsdc_service
+    hal_yasvara_imsrtp_service
+}:service_manager find;
+
+binder_call(hal_yasvara_ims_client, hal_yasvara_ims_server)
+binder_call(hal_yasvara_ims_server, hal_yasvara_ims_client)
+
+# Direct Binder IPC between Yasvara IMS daemons and yasvara_rild (qmi_ims.rs / SRVCC)
+binder_call(yasvara_imsd, yasvara_rild)
+binder_call(yasvara_rild, yasvara_imsd)
+binder_call(yasvara_imsdc, yasvara_rild)
+binder_call(yasvara_rild, yasvara_imsdc)
+
+# Audio HAL & mediaserver/audioserver IPC for VoLTE EVS/AMR-WB & ViLTE media paths
+binder_call(yasvara_imsrtp, hal_audio_default)
+binder_call(hal_audio_default, yasvara_imsrtp)
+binder_call(yasvara_imsrtp, audioserver)
+binder_call(audioserver, yasvara_imsrtp)
+
+# Legacy HIDL transport fallback while imsdaemon_yasvara still wraps lib-imscommon.so
+hwbinder_use(yasvara_imsd)
+
+# ---------------------------------------------------------------------------
+# QRTR / QMI IMS sockets (QMI_IMSA 0x21, QMI_IMSS 0x12, QMI_IMSP 0x1F, QMI_WDS)
+# ---------------------------------------------------------------------------
+allow { yasvara_imsd yasvara_imsdc yasvara_imsrtp } self:qipcrtr_socket create_socket_perms_no_ioctl;
+allow { yasvara_imsd yasvara_imsdc } self:socket create_socket_perms_no_ioctl;
+allow { yasvara_imsd yasvara_imsdc } self:socket ioctl;
+allowxperm { yasvara_imsd yasvara_imsdc } self:socket ioctl msm_sock_ipc_ioctls;
+
+# ---------------------------------------------------------------------------
+# RmNet IMS PDN networking, IPsec/XFRM (SIP AKA), and QoS sockets
+# ---------------------------------------------------------------------------
+# CAP_NET_BIND_SERVICE for SIP port 5060/5061 & RTP ports; CAP_NET_ADMIN/RAW for
+# RmNet IMS PDN routing, IPsec SA (XFRM netlink), and DSCP/QoS socket marks.
+allow yasvara_imsd self:capability { net_bind_service net_admin net_raw };
+allow yasvara_imsdc self:capability { net_bind_service net_raw };
+allow yasvara_imsrtp self:capability { net_bind_service net_raw };
+
+allow yasvara_imsd self:capability2 wake_alarm;
+wakelock_use(yasvara_imsd)
+wakelock_use(yasvara_imsrtp)
+
+# Netlink route + XFRM (IPsec ESP/AH SA management for 3GPP TS 33.203 IMS AKA)
+allow yasvara_imsd self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow yasvara_imsd self:netlink_xfrm_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow yasvara_imsd self:netlink_generic_socket create_socket_perms_no_ioctl;
+
+# UDP/TCP SIP + RTP/RTCP sockets and RmNet extended ioctls (if_nametoindex / QoS)
+allow { yasvara_imsd yasvara_imsdc yasvara_imsrtp } self:udp_socket create_socket_perms;
+allow { yasvara_imsd yasvara_imsdc } self:tcp_socket create_socket_perms_no_ioctl;
+allowxperm { yasvara_imsd yasvara_imsdc yasvara_imsrtp } self:udp_socket ioctl RMNET_IOCTL_EXTENDED;
+
+# ---------------------------------------------------------------------------
+# Local UNIX control sockets, data files, properties, and device nodes
+# ---------------------------------------------------------------------------
+# Server socket /dev/socket/yasvara_ims_ipc
+# Exempt yasvara_imsd from Full Treble neverallow_establish_socket_comms so
+# YasvaraImsService (coredomain `radio`) can connect to /dev/socket/yasvara_ims_ipc.
+typeattribute yasvara_imsd socket_between_core_and_vendor_violators;
+allow yasvara_imsd yasvara_ims_socket:sock_file { create setattr unlink rw_file_perms };
+unix_socket_connect(yasvara_imsdc, yasvara_ims, yasvara_imsd)
+unix_socket_connect(yasvara_imsrtp, yasvara_ims, yasvara_imsd)
+unix_socket_connect(radio, yasvara_ims, yasvara_imsd)
+
+# IMS logs & runtime state (/data/vendor/imslogs, /data/vendor/yasvara_ims)
+allow { yasvara_imsd yasvara_imsdc yasvara_imsrtp } yasvara_ims_data_file:dir create_dir_perms;
+allow { yasvara_imsd yasvara_imsdc yasvara_imsrtp } yasvara_ims_data_file:file create_file_perms;
+
+# IMS Data Channel char devices (/dev/ims_dc_sub1, /dev/ims_dc_sub2)
+allow yasvara_imsdc vendor_imsdc_device:chr_file rw_file_perms;
+
+# DMA-BUF / ION & crypto engine access for ViLTE video buffers & SRTP
+allow { yasvara_imsd yasvara_imsrtp } ion_device:chr_file r_file_perms;
+allow yasvara_imsrtp dmabuf_system_heap_device:chr_file r_file_perms;
+
+# IMS vendor properties (defined in device/qcom/sepolicy_vndr/sm8750)
+set_prop(yasvara_imsd, vendor_ims_prop)
+get_prop(yasvara_imsd, vendor_ims_prop)
+get_prop(yasvara_imsdc, vendor_ims_prop)
+get_prop(yasvara_imsrtp, vendor_ims_prop)
+get_prop(radio, vendor_ims_prop)
+
+# Crash dump fallback for seccomp / native tombstones
+crash_dump_fallback(yasvara_imsd)
+crash_dump_fallback(yasvara_imsdc)
+crash_dump_fallback(yasvara_imsrtp)

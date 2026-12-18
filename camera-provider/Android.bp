@@ -1,0 +1,27 @@
+soong_namespace {
+    imports: [
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+cc_binary {
+    name: "vendor.qti.camera.provider-service_64_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "vendor.qti.camera.provider-service_64",
+    overrides: ["vendor.qti.camera.provider-service_64"],
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    init_rc: ["vendor.qti.camera.provider-service_64.rc"],
+    srcs: ["service.cpp"],
+    cpp_std: "c++20",
+    shared_libs: [
+        "android.hardware.camera.provider-V2-ndk",
+        "libbinder",
+        "libbinder_ndk",
+        "libhidlbase",
+        "liblog",
+        "libmicamera_aidl_provider",
+        "libutils",
+    ],
+}

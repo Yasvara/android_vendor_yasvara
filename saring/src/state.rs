@@ -430,17 +430,19 @@ impl Controller {
         let q = parse_question(query)?;
         let app_id = uid % AID_USER_OFFSET;
 
-        // 1. Check radio/IMEI telemetry guard & Saring name table using already-computed keys.
-        let mut blocked = false;
-        if self.has_blocked_apps.load(Ordering::Acquire) {
-            if let Ok(cfg) = self.cfg.read() {
-                blocked = cfg.blocked_apps.binary_search(&app_id).is_ok();
-            }
-        }
-        if !blocked && self.active.load(Ordering::Acquire) {
+        // 1. Check radio/IMEI telemetry guard & Saring name table under a single read lock.
+        let check_blocked_apps = self.has_blocked_apps.load(Ordering::Acquire);
+        let check_table = self.active.load(Ordering::Acquire) && {
             let pause = self.pause_until.load(Ordering::Relaxed);
-            if pause == 0 || boottime_secs() >= pause {
-                if let Ok(cfg) = self.cfg.read() {
+            pause == 0 || boottime_secs() >= pause
+        };
+        let mut blocked = false;
+        if check_blocked_apps || check_table {
+            if let Ok(cfg) = self.cfg.read() {
+                if check_blocked_apps {
+                    blocked = cfg.blocked_apps.binary_search(&app_id).is_ok();
+                }
+                if !blocked && check_table {
                     if let Some(ref table) = cfg.table {
                         if cfg.exempt.binary_search(&app_id).is_err() {
                             self.checked.fetch_add(1, Ordering::Relaxed);

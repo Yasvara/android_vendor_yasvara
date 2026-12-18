@@ -934,6 +934,38 @@ mod tests {
     }
 
     #[test]
+    fn zero_alpha_planner_covered_layers_are_culled_for_sde_only() {
+        let mut eng = YasStrategyEngine::new(onyx_cfg());
+        let mut f = YasStrategyFrameIn::default();
+        f.app_layer_count = 5;
+        f.gpu_target_index = 5;
+        f.max_layers = 11;
+        // z=0 scrolling chat app, z=1 Planner CachedSet, z=2..4 alpha=0 covered overlays
+        f.layers[0] = mk_layer(1624, YasRect::new(0.0, 0.0, 1280.0, 2772.0), LFLAG_UPDATING, true);
+        f.layers[1] = mk_layer(1627, YasRect::new(0.0, 0.0, 1280.0, 2772.0), 0, false);
+        for (idx, lid) in [(2usize, 1622u64), (3, 1476), (4, 1475)] {
+            let mut l = mk_layer(lid, YasRect::new(0.0, 0.0, 1280.0, 2772.0), 0, false);
+            l.src_rect = YasRect::new(0.0, 0.0, 1280.0, 170.0);
+            l.plane_alpha = 0;
+            f.layers[idx] = l;
+        }
+
+        let mut max_att = 0;
+        eng.start(&f, &mut max_att);
+        let plan = eng.next_strategy(&f);
+        assert_eq!(plan.strategy_kind, STRAT_SDE_ONLY);
+        assert_eq!(plan.has_gpu_layers, 0);
+        assert_eq!(plan.layer_comp[0], LayerComposition_kCompositionSDE);
+        assert_eq!(plan.layer_comp[1], LayerComposition_kCompositionSDE);
+        assert_eq!(plan.layer_comp[2], LayerComposition_kCompositionNone);
+        assert_eq!(plan.layer_comp[3], LayerComposition_kCompositionNone);
+        assert_eq!(plan.layer_comp[4], LayerComposition_kCompositionNone);
+        assert_eq!(plan.hw_count, 2);
+        assert_eq!(plan.hw_indices[0], 0);
+        assert_eq!(plan.hw_indices[1], 1);
+    }
+
+    #[test]
     fn retry_respects_contention_feedback_and_falls_back_cleanly() {
         let mut eng = YasStrategyEngine::new(onyx_cfg());
         let mut f = YasStrategyFrameIn::default();

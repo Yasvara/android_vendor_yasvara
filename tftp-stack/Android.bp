@@ -1,0 +1,49 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Full-Rust OSS replacement for proprietary vendor/bin/tftp_server.
+// Multi-session epoll RFC 1350/2347/2348/2349/7440 + QCOM RFS TFTP server
+// over AF_QIPCRTR (service 4096) with strict canonical path containment.
+//
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "tftp_server_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "tftp_server",
+    stem: "tftp_server",
+    overrides: ["tftp_server"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    shared_libs: ["liblog"],
+}
+
+rust_test {
+    name: "tftp_server_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "tftp_server_test",
+    host_supported: true,
+    vendor: true,
+    prefer_rlib: true,
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    target: {
+        android: {
+            shared_libs: ["liblog"],
+        },
+    },
+    test_suites: ["general-tests"],
+}

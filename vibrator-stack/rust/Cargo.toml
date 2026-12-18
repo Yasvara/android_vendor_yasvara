@@ -1,0 +1,13 @@
+[package]
+name = "yasvara_vibrator"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "yasvara_vibrator"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[features]
+default = []
+standalone = []

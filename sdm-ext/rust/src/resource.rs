@@ -465,6 +465,20 @@ pub fn resource_prepare(
         let flip_h = (l.transform_bits & 1) != 0;
         let flip_v = (l.transform_bits & 2) != 0;
         let rot90 = (l.transform_bits & 4) != 0;
+        let orig_dw = l.dst_rect.width().max(1.0);
+        let orig_dh = l.dst_rect.height().max(1.0);
+        let eff_sw = if rot90 { l.src_rect.height() } else { l.src_rect.width() };
+        let eff_sh = if rot90 { l.src_rect.width() } else { l.src_rect.height() };
+
+        // Proportionally clip src_roi BEFORE flooring clipped_dst (and clamp deltas >= 0)
+        // so fractional dst_rect coordinates never produce negative dl/dt that expand
+        // clipped_src past fb_w/fb_h and trigger drm_atomic_plane_check -ENOSPC (28).
+        let rx = eff_sw / orig_dw;
+        let ry = eff_sh / orig_dh;
+        let mut dl = ((clipped_dst.left - l.dst_rect.left) * rx).max(0.0);
+        let mut dt = ((clipped_dst.top - l.dst_rect.top) * ry).max(0.0);
+        let mut dr = ((l.dst_rect.right - clipped_dst.right) * rx).max(0.0);
+        let mut db = ((l.dst_rect.bottom - clipped_dst.bottom) * ry).max(0.0);
         // Snap clipped_dst to integer pixels matching HWDeviceDRM::SetRect (UINT32 truncation)
         let clipped_dst = YasRect::new(
             floor_nonneg_f32(clipped_dst.left),
@@ -476,18 +490,6 @@ pub fn resource_prepare(
             out.error = DisplayError_kErrorNotSupported;
             return out.error;
         }
-        let orig_dw = l.dst_rect.width().max(1.0);
-        let orig_dh = l.dst_rect.height().max(1.0);
-        let eff_sw = if rot90 { l.src_rect.height() } else { l.src_rect.width() };
-        let eff_sh = if rot90 { l.src_rect.width() } else { l.src_rect.height() };
-
-        // Proportionally clip src_roi if dst_rect extended outside mixer bounds (transform-aware)
-        let rx = eff_sw / orig_dw;
-        let ry = eff_sh / orig_dh;
-        let mut dl = (clipped_dst.left - l.dst_rect.left) * rx;
-        let mut dt = (clipped_dst.top - l.dst_rect.top) * ry;
-        let mut dr = (l.dst_rect.right - clipped_dst.right) * rx;
-        let mut db = (l.dst_rect.bottom - clipped_dst.bottom) * ry;
         if rot90 {
             let tmp = dl;
             dl = dt;
@@ -506,11 +508,15 @@ pub fn resource_prepare(
             db = tmp;
         }
         let mut clipped_src = YasRect::new(
-            l.src_rect.left + dl,
-            l.src_rect.top + dt,
+            (l.src_rect.left + dl).max(0.0),
+            (l.src_rect.top + dt).max(0.0),
             l.src_rect.right - dr,
             l.src_rect.bottom - db,
         );
+        let fb_max_w = if l.buf_w > 0 { l.buf_w as f32 } else { f32::MAX };
+        let fb_max_h = if l.buf_h > 0 { l.buf_h as f32 } else { f32::MAX };
+        clipped_src.right = clipped_src.right.min(fb_max_w);
+        clipped_src.bottom = clipped_src.bottom.min(fb_max_h);
         let is_yuv = (l.flags & LFLAG_YUV) != 0 || l.format >= 0x100;
         let mut sub_span_x = 0.0f32;
         let mut sub_span_y = 0.0f32;
@@ -520,10 +526,10 @@ pub fn resource_prepare(
         if is_yuv {
             // SDE SSPP hardware requires 2-pixel aligned (even) source origin & dimensions for YUV 4:2:0.
             // UBWC YUV slivers narrower than 4px fall back to GPU to prevent SSPP tile-fetch underflow.
-            clipped_src.left = align_even_f32(clipped_src.left);
-            clipped_src.top = align_even_f32(clipped_src.top);
-            clipped_src.right = align_even_f32(clipped_src.right);
-            clipped_src.bottom = align_even_f32(clipped_src.bottom);
+            clipped_src.left = align_even_f32(clipped_src.left).max(0.0);
+            clipped_src.top = align_even_f32(clipped_src.top).max(0.0);
+            clipped_src.right = align_even_f32(clipped_src.right).min(fb_max_w);
+            clipped_src.bottom = align_even_f32(clipped_src.bottom).min(fb_max_h);
             let min_yuv = if l.is_ubwc != 0 { 4.0 } else { 2.0 };
             if clipped_src.width() < min_yuv
                 || clipped_src.height() < min_yuv
@@ -535,33 +541,33 @@ pub fn resource_prepare(
             }
         } else if !rot90 && !flip_h && !flip_v {
             // Preserve exact sub-pixel origin & span for unrotated RGB layers via Spec 0 QSEED3.
-            // QSEED3_PHASE_INIT_Y_H/V is unsigned [0, 0x1FFFFF]; negative raw phases wrap naturally
-            // and are absorbed via ext_left/ext_top + overfetch + preload without shifting ROI.
+            // Clamp ceil(right/bottom) to fb_max_w/fb_max_h so drm_atomic_plane_check never
+            // rejects with -ENOSPC (28).
             let exact_w = clipped_src.width();
             let exact_h = clipped_src.height();
             let fl = floor_nonneg_f32(clipped_src.left);
             let ft = floor_nonneg_f32(clipped_src.top);
-            let cr = ceil_nonneg_f32(clipped_src.right);
-            let cb = ceil_nonneg_f32(clipped_src.bottom);
+            let cr = ceil_nonneg_f32(clipped_src.right).min(fb_max_w);
+            let cb = ceil_nonneg_f32(clipped_src.bottom).min(fb_max_h);
             let frac_l = clipped_src.left - fl;
             let frac_t = clipped_src.top - ft;
             clipped_src = YasRect::new(fl, ft, cr, cb);
             if exact_w > 0.0 && exact_h > 0.0 {
-                sub_span_x = exact_w;
-                sub_span_y = exact_h;
+                sub_span_x = exact_w.min(clipped_src.width());
+                sub_span_y = exact_h.min(clipped_src.height());
                 sub_frac_l = frac_l;
                 sub_frac_t = frac_t;
                 has_subpixel = f32_abs(frac_l) > 1e-4
                     || f32_abs(frac_t) > 1e-4
-                    || f32_abs(exact_w - clipped_src.width()) > 1e-4
-                    || f32_abs(exact_h - clipped_src.height()) > 1e-4;
+                    || f32_abs(sub_span_x - clipped_src.width()) > 1e-4
+                    || f32_abs(sub_span_y - clipped_src.height()) > 1e-4;
             }
         } else {
             // Snap transformed RGB src_roi to exact integer pixels matching HWDeviceDRM::SetRect
             clipped_src.left = floor_nonneg_f32(clipped_src.left);
             clipped_src.top = floor_nonneg_f32(clipped_src.top);
-            clipped_src.right = floor_nonneg_f32(clipped_src.right);
-            clipped_src.bottom = floor_nonneg_f32(clipped_src.bottom);
+            clipped_src.right = floor_nonneg_f32(clipped_src.right).min(fb_max_w);
+            clipped_src.bottom = floor_nonneg_f32(clipped_src.bottom).min(fb_max_h);
         }
         if !clipped_src.is_valid() {
             out.error = DisplayError_kErrorNotSupported;

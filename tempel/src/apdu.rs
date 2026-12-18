@@ -137,13 +137,19 @@ pub fn process_t4t_ndef_into(
                     let end = (offset + req_len).min(total);
                     let n = end - offset;
                     let hdr = [(nlen >> 8) as u8, (nlen & 0xFF) as u8];
-                    for i in 0..n {
-                        let idx = offset + i;
-                        out[i] = if idx < 2 {
-                            hdr[idx]
-                        } else {
-                            ndef_payload[idx - 2]
-                        };
+                    let hdr_n = if offset < 2 {
+                        let hdr_end = end.min(2);
+                        let hn = hdr_end - offset;
+                        out[..hn].copy_from_slice(&hdr[offset..hdr_end]);
+                        hn
+                    } else {
+                        0
+                    };
+                    let body_n = n - hdr_n;
+                    if body_n > 0 {
+                        let payload_off = offset.saturating_sub(2);
+                        out[hdr_n..n]
+                            .copy_from_slice(&ndef_payload[payload_off..payload_off + body_n]);
                     }
                     out[n..n + 2].copy_from_slice(&SW_OK);
                     n + 2

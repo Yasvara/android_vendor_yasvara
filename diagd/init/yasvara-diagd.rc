@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+on early-boot
+    start vendor.diag-router
+
+service vendor.diag-router /vendor/bin/yasvara-diagd
+    class hal
+    user system
+    group system
+    task_profiles ServiceCapacityLow
+    disabled

@@ -9,12 +9,8 @@ package {
 // stress.spv.h: glslangValidator -V --target-env vulkan1.1 --vn kStress -o stress.spv.h stress.comp
 cc_binary {
     name: "gpustab",
+    defaults: ["yasvara_hw_cc_defaults"],
     srcs: ["gpustab.cpp"],
-    cflags: [
-        "-Wall",
-        "-Werror",
-        "-Wextra",
-    ],
     shared_libs: ["libvulkan"],
     header_libs: ["vulkan_headers"],
 }

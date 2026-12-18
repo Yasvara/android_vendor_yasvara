@@ -45,22 +45,34 @@ pub mod param {
     pub const SVRC: u32 = 0x0001_0749; // advanced speaker virtualizer rendering config
     pub const AVSB: u32 = 0x0001_074A; // advanced speaker virtualizer start bin
 
+    // Sibilance suppressor & MI virtualizer binaural steering
+    pub const RSSE: u32 = 0x0001_074E; // regulator sibilance suppressor enable
+    pub const RSSA: u32 = 0x0001_074F; // regulator sibilance suppressor amount
+    pub const MVBE: u32 = 0x0001_0751; // MI virtualizer binaural steering enable
+
     // Audio optimizer & bass MBDRC
     pub const AOON: u32 = 0x0001_0759; // audio optimizer enable
     pub const BMDE: u32 = 0x0001_075A; // bass mbdrc enable
     pub const BMDT: u32 = 0x0001_075B; // bass mbdrc tuning (80 vals)
 
-    // Audio regulator & IEQ amount
+    // Audio regulator, volmax/peak-limiter boost & IEQ amount
     pub const ARDS: u32 = 0x0001_0763; // regulator distortion slope
     pub const AROD: u32 = 0x0001_0764; // regulator overdrive
     pub const ARTP: u32 = 0x0001_0765; // regulator timbre preservation
+    pub const VMB: u32 = 0x0001_0768;  // volmax-boost (Q4 dB, verified in dax-default.xml)
+    pub const PLB: u32 = VMB;          // peak limiter / volmax boost alias
     pub const IEA: u32 = 0x0001_076A;  // intelligent equalizer amount (0..16)
 
-    // Output mode, complex EQ, start bin, multi-band tables
+    // Output mode, complex EQ, surround boost, Media Intelligence (MI), multi-band tables
     pub const DOM: u32 = 0x0001_08DE;  // output mode
     pub const CEON: u32 = 0x0001_08DF; // complex equalizer enable
     pub const CEQT: u32 = 0x0001_08E0; // complex equalizer tuning
     pub const DSB: u32 = 0x0001_08E4;  // surround boost
+    pub const MDLE: u32 = 0x0001_08E5; // MI dv-leveler steering enable
+    pub const MIEE: u32 = 0x0001_08E6; // MI intelligent equalizer steering enable
+    pub const MDEE: u32 = 0x0001_08E7; // MI dialogue enhancer steering enable
+    pub const MSCE: u32 = 0x0001_08E8; // MI surround compressor steering enable
+    pub const MAVE: u32 = 0x0001_08E9; // MI adaptive virtualizer steering enable
     pub const IEBS: u32 = 0x0001_08EA; // intelligent equalizer bands [nb, freq[], target[]]
     pub const GEBS: u32 = 0x0001_08EB; // graphic equalizer bands [nb, freq[], gain[]]
     pub const AOBS: u32 = 0x0001_08EC; // audio optimizer bands [nb, ch=2, freq[], gainL[], gainR[]]

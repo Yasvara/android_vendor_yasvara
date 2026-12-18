@@ -1,0 +1,72 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Clean-room C++20 OSS replacements for Qualcomm libmdmdetect.so and
+// libperipheral_client.so, optimized for ARMv9.2 (SM8735 / Onyx).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libmdmdetect_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libmdmdetect",
+    overrides: ["libmdmdetect"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "mdm_detect.cpp",
+    ],
+    local_include_dirs: [
+        "include",
+    ],
+    export_include_dirs: [
+        "include",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+}
+
+cc_library_shared {
+    name: "libperipheral_client_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libperipheral_client",
+    overrides: ["libperipheral_client"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "peripheral_client.cpp",
+    ],
+    local_include_dirs: [
+        "include",
+    ],
+    export_include_dirs: [
+        "include",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libbinder",
+        "libmdmdetect_yasvara",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-DDO_NOT_CHECK_MANUAL_BINDER_INTERFACES",
+    ],
+}

@@ -6,8 +6,6 @@
 //! Used lazily only when a module registers native libraries (`native_init`), and dropped
 //! immediately after symbol resolution so zero file mappings or symbol tables linger in RSS.
 
-use std::collections::BTreeMap;
-
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
 const ELFCLASS64: u8 = 2;
@@ -185,28 +183,42 @@ impl<'a> ElfView<'a> {
         self.linear_lookup(name)
     }
 
-    /// Resolves the first symbol in `.symtab` or `.dynsym` whose name starts with `prefix`.
+    /// Resolves the lexicographically first symbol in `.symtab` or `.dynsym` whose name starts
+    /// with `prefix`. Zero heap allocations; uses NEON prefix comparison before UTF-8 decode.
     pub fn prefix_lookup_first(&self, prefix: &str) -> Option<u64> {
-        let mut table: BTreeMap<&str, u64> = BTreeMap::new();
+        let pbytes = prefix.as_bytes();
+        let mut best: Option<(&str, u64)> = None;
         for (sym_opt, str_opt) in [(self.symtab, self.strtab), (self.dynsym, self.dynstr)] {
             let (Some((s_off, count, ent)), Some((st_off, st_size))) = (sym_opt, str_opt) else {
                 continue;
             };
             let strtab = &self.data[st_off..st_off + st_size];
             for i in 0..count {
+                #[cfg(target_arch = "aarch64")]
+                if i + 4 < count {
+                    let pf_off = s_off + (i + 4) * ent;
+                    if pf_off < self.data.len() {
+                        prefetch_read(unsafe { self.data.as_ptr().add(pf_off) });
+                    }
+                }
                 if let Some(sym) = self.read_sym(s_off + i * ent) {
                     let st_type = sym.info & 0x0f;
                     if (st_type == STT_FUNC || st_type == STT_OBJECT) && sym.value != 0 {
+                        if !cstr_starts_with(strtab, sym.name, pbytes) {
+                            continue;
+                        }
                         if let Some(sname) = read_cstr(strtab, sym.name) {
-                            if sname.starts_with(prefix) {
-                                table.entry(sname).or_insert(sym.value);
+                            match best {
+                                None => best = Some((sname, sym.value)),
+                                Some((cur, _)) if sname < cur => best = Some((sname, sym.value)),
+                                _ => {}
                             }
                         }
                     }
                 }
             }
         }
-        table.into_values().next()
+        best.map(|(_, v)| v)
     }
 
     fn gnu_lookup(&self, name: &str) -> Option<u64> {
@@ -251,6 +263,7 @@ impl<'a> ElfView<'a> {
         if sym_idx < symoffset {
             return None;
         }
+        let nbytes = name.as_bytes();
         let dynstr = &self.data[dynstr_off..dynstr_off + dynstr_size];
         while sym_idx < dynsym_cnt {
             let chain_pos = chains_off.checked_add((sym_idx - symoffset).checked_mul(4)?)?;
@@ -260,7 +273,7 @@ impl<'a> ElfView<'a> {
             let chain = read_u32(self.data, chain_pos).ok()?;
             if ((chain ^ hash) >> 1) == 0 {
                 if let Some(sym) = self.read_sym(dynsym_off + sym_idx * dynsym_ent) {
-                    if read_cstr(dynstr, sym.name) == Some(name) && sym.value != 0 {
+                    if sym.value != 0 && cstr_eq(dynstr, sym.name, nbytes) {
                         return Some(sym.value);
                     }
                 }
@@ -292,12 +305,13 @@ impl<'a> ElfView<'a> {
             return None;
         }
         let hash = elf_hash(name);
+        let nbytes = name.as_bytes();
         let dynstr = &self.data[dynstr_off..dynstr_off + dynstr_size];
         let mut n = read_u32(self.data, buckets_off + (hash as usize % nbucket) * 4).ok()? as usize;
         let mut guard = 0usize;
         while n != 0 && n < nchain && n < dynsym_cnt && guard < nchain {
             if let Some(sym) = self.read_sym(dynsym_off + n * dynsym_ent) {
-                if read_cstr(dynstr, sym.name) == Some(name) && sym.value != 0 {
+                if sym.value != 0 && cstr_eq(dynstr, sym.name, nbytes) {
                     return Some(sym.value);
                 }
             }
@@ -308,14 +322,22 @@ impl<'a> ElfView<'a> {
     }
 
     fn linear_lookup(&self, name: &str) -> Option<u64> {
+        let nbytes = name.as_bytes();
         for (sym_opt, str_opt) in [(self.symtab, self.strtab), (self.dynsym, self.dynstr)] {
             let (Some((s_off, count, ent)), Some((st_off, st_size))) = (sym_opt, str_opt) else {
                 continue;
             };
             let strtab = &self.data[st_off..st_off + st_size];
             for i in 0..count {
+                #[cfg(target_arch = "aarch64")]
+                if i + 4 < count {
+                    let pf_off = s_off + (i + 4) * ent;
+                    if pf_off < self.data.len() {
+                        prefetch_read(unsafe { self.data.as_ptr().add(pf_off) });
+                    }
+                }
                 if let Some(sym) = self.read_sym(s_off + i * ent) {
-                    if sym.value != 0 && read_cstr(strtab, sym.name) == Some(name) {
+                    if sym.value != 0 && cstr_eq(strtab, sym.name, nbytes) {
                         return Some(sym.value);
                     }
                 }
@@ -429,12 +451,111 @@ fn read_u64(data: &[u8], off: usize) -> Result<u64, ElfError> {
     ]))
 }
 
+#[inline]
+fn bytes_eq_simd(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vceqq_u8, vld1q_u8, vminvq_u8};
+        let mut i = 0usize;
+        let len = a.len();
+        while i + 16 <= len {
+            // SAFETY: NEON is mandatory on AArch64; `i + 16 <= len`.
+            unsafe {
+                let va = vld1q_u8(a.as_ptr().add(i));
+                let vb = vld1q_u8(b.as_ptr().add(i));
+                if vminvq_u8(vceqq_u8(va, vb)) == 0 {
+                    return false;
+                }
+            }
+            i += 16;
+        }
+        return a[i..] == b[i..];
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        a == b
+    }
+}
+
+#[inline]
+fn cstr_eq(table: &[u8], off: usize, target: &[u8]) -> bool {
+    let Some(end) = off.checked_add(target.len()) else {
+        return false;
+    };
+    if end >= table.len() || table[end] != 0 {
+        return false;
+    }
+    bytes_eq_simd(&table[off..end], target)
+}
+
+#[inline]
+fn cstr_starts_with(table: &[u8], off: usize, prefix: &[u8]) -> bool {
+    let Some(end) = off.checked_add(prefix.len()) else {
+        return false;
+    };
+    if end > table.len() {
+        return false;
+    }
+    bytes_eq_simd(&table[off..end], prefix)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn prefetch_read(ptr: *const u8) {
+    unsafe {
+        core::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+}
+
+#[inline]
+fn find_byte(slice: &[u8], needle: u8) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let target = unsafe { vdupq_n_u8(needle) };
+        let mut i = 0usize;
+        let len = slice.len();
+        while i + 16 <= len {
+            unsafe {
+                let v = vld1q_u8(slice.as_ptr().add(i));
+                let eq = vceqq_u8(v, target);
+                if vmaxvq_u8(eq) != 0 {
+                    let nibbles = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                    let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(nibbles));
+                    return Some(i + ((bits.trailing_zeros() as usize) >> 2));
+                }
+            }
+            i += 16;
+        }
+        return slice[i..].iter().position(|&b| b == needle).map(|p| i + p);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        slice.iter().position(|&b| b == needle)
+    }
+}
+
+#[inline]
+fn find_nul(slice: &[u8]) -> Option<usize> {
+    find_byte(slice, 0)
+}
+
 fn read_cstr(table: &[u8], off: usize) -> Option<&str> {
     if off >= table.len() {
         return None;
     }
     let slice = &table[off..];
-    let nul = slice.iter().position(|&b| b == 0)?;
+    let nul = find_nul(slice)?;
     std::str::from_utf8(&slice[..nul]).ok()
 }
 
@@ -474,13 +595,31 @@ pub fn find_module_base_in_maps(maps_text: &str, wanted: &str) -> Option<(usize,
     }
 
     let mut entries: Vec<Entry<'_>> = Vec::new();
-    for line in maps_text.lines() {
+    let bytes = maps_text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel_nl = find_byte(&bytes[pos..], b'\n');
+        let line_end = match rel_nl {
+            Some(nl) => pos + nl,
+            None => bytes.len(),
+        };
+        let mut line = &maps_text[pos..line_end];
+        if let Some(stripped) = line.strip_suffix('\r') {
+            line = stripped;
+        }
+        pos = match rel_nl {
+            Some(_) => line_end + 1,
+            None => bytes.len(),
+        };
+        if !line.contains(wanted) {
+            continue;
+        }
         let mut parts = line.split_whitespace();
-        let range = parts.next()?;
-        let perms = parts.next()?;
-        let offset_hex = parts.next()?;
-        let _dev = parts.next()?;
-        let _inode = parts.next()?;
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        let Some(offset_hex) = parts.next() else { continue };
+        let Some(_dev) = parts.next() else { continue };
+        let Some(_inode) = parts.next() else { continue };
         let Some(path) = parts.next() else { continue };
         if !path.contains(wanted) {
             continue;

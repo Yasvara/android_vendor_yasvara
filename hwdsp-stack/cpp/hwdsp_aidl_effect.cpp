@@ -5,6 +5,8 @@
 
 #define LOG_TAG "YasvaraHwDsp"
 
+#include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -54,12 +56,14 @@ constexpr uint32_t kStreamTypes[] = {4u, 3u, 0u};
 constexpr uint32_t kCacheStreamType = 3u;
 
 AudioUuid makeDapTypeUuid() {
+    // Standard SL_IID_DAP (46d279d9-9be7-453d-9d7c-ef937f675587) so
+    // AudioFlinger/Effects.cpp protects dap_hw from suspension on AUDIO_SESSION_OUTPUT_MIX.
     AudioUuid u;
-    u.timeLow = static_cast<int32_t>(0xfa81dbdeU);
-    u.timeMid = 0x588b;
-    u.timeHiAndVersion = 0x11ed;
-    u.clockSeq = static_cast<int32_t>(0x9b6a);
-    u.node = {0x02, 0x42, 0xac, 0x12, 0x00, 0x02};
+    u.timeLow = static_cast<int32_t>(0x46d279d9U);
+    u.timeMid = 0x9be7;
+    u.timeHiAndVersion = 0x453d;
+    u.clockSeq = static_cast<int32_t>(0x9d7c);
+    u.node = {0xef, 0x93, 0x7f, 0x67, 0x55, 0x87};
     return u;
 }
 
@@ -200,7 +204,8 @@ class GefBridge {
         mStoreCache(mSession, &cfg, &param);
     }
 
-    void sendEnable(bool enabled, const std::vector<AudioDevice>& devices, uint32_t sampleRate) {
+    void sendEnable(bool enabled, const std::vector<AudioDevice>& devices, uint32_t sampleRate,
+                    bool persistCache = true) {
         if (!init()) return;
         if (enabled && mEnable) {
             mEnable(mSession);
@@ -221,7 +226,9 @@ class GefBridge {
             cfg.stream_type = st;
             mSetParam(mSession, &cfg, &param);
         }
-        storeCache(pkt, sizeof(pkt), n, devices, sampleRate);
+        if (persistCache) {
+            storeCache(pkt, sizeof(pkt), n, devices, sampleRate);
+        }
     }
 
     void sendVolume(int32_t volQ4, const std::vector<AudioDevice>& devices, uint32_t sampleRate) {
@@ -312,6 +319,10 @@ uint32_t mapDeviceToRoute(const std::vector<AudioDeviceDescription>& descs) {
     return YASVARA_HWDSP_ROUTE_SPEAKER_LANDSCAPE;
 }
 
+constexpr int32_t kPregMinQ4 = -2080;       // -130.0 dB in Q4 (libdlbpreg.so floor)
+constexpr int32_t kPregMaxQ4 = 0;           //    0.0 dB in Q4
+constexpr int32_t kTinyVolBypassQ4 = -830;  // ~-51.875 dB in Q4 (tiny-volume bypass threshold)
+
 int32_t linearToQ4Db(float linear) {
     if (linear <= 0.0001f) return -1536;
     if (linear >= 1.0f) return 0;
@@ -320,6 +331,16 @@ int32_t linearToQ4Db(float linear) {
     if (q4 < -1536) return -1536;
     if (q4 > 0) return 0;
     return q4;
+}
+
+int32_t linearToPregQ4Db(float linear) {
+    if (!(linear > 0.0f)) return kPregMinQ4;
+    if (linear >= 1.0f) return kPregMaxQ4;
+    const double db = 20.0 * std::log10(static_cast<double>(linear));
+    const long q4 = std::lround(db * 16.0);
+    if (q4 <= kPregMinQ4) return kPregMinQ4;
+    if (q4 >= kPregMaxQ4) return kPregMaxQ4;
+    return static_cast<int32_t>(q4);
 }
 
 AudioDevice makeDefaultSpeakerDevice() {
@@ -391,8 +412,14 @@ class YasvaraHwDspEffect final : public BnEffect {
                 }
                 mState = State::PROCESSING;
                 if (yasvara_hwdsp_is_enabled(&mCore)) {
-                    mGef.sendEnable(true, mDevices, mSampleRate);
-                    mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                    if (mTinyVolumeBypassed) {
+                        mGef.sendEnable(false, mDevices, mSampleRate, /*persistCache=*/false);
+                    } else {
+                        // Commit calibrated batch BEFORE enabling so Hexagon ADSP never
+                        // processes initial audio frames with uncalibrated default AGC state.
+                        mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                        mGef.sendEnable(true, mDevices, mSampleRate);
+                    }
                 } else {
                     mGef.sendEnable(false, mDevices, mSampleRate);
                 }
@@ -403,7 +430,9 @@ class YasvaraHwDspEffect final : public BnEffect {
                 }
                 mState = State::IDLE;
                 if (yasvara_hwdsp_is_enabled(&mCore)) {
-                    mGef.sendEnable(false, mDevices, mSampleRate);
+                    // Clean stop on active stream without clobbering GEF persistent cache;
+                    // next START re-commits full calibrated batch before re-enabling.
+                    mGef.sendEnable(false, mDevices, mSampleRate, /*persistCache=*/false);
                 }
                 return ndk::ScopedAStatus::ok();
             case CommandId::RESET: {
@@ -411,10 +440,14 @@ class YasvaraHwDspEffect final : public BnEffect {
                 yasvara_hwdsp_init(&mCore);
                 yasvara_hwdsp_set_route(&mCore, mapDeviceToRoute(mDeviceDescs));
                 yasvara_hwdsp_set_enabled(&mCore, userEnabled);
-                const float peak = mVolume.left > mVolume.right ? mVolume.left : mVolume.right;
-                yasvara_hwdsp_set_volume_q4(&mCore, linearToQ4Db(peak));
+                mLastPregQ4 = INT32_MIN;
+                applyVolumeLocked(/*pushToGef=*/false);
                 if (mState == State::PROCESSING && userEnabled) {
-                    mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                    if (mTinyVolumeBypassed) {
+                        mGef.sendEnable(false, mDevices, mSampleRate, /*persistCache=*/false);
+                    } else {
+                        mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                    }
                 }
                 return ndk::ScopedAStatus::ok();
             }
@@ -448,6 +481,7 @@ class YasvaraHwDspEffect final : public BnEffect {
                 if (nextDescs == mDeviceDescs) {
                     return ndk::ScopedAStatus::ok();
                 }
+                const uint32_t prevRoute = mapDeviceToRoute(mDeviceDescs);
                 mDeviceDescs = nextDescs;
                 mDevices.clear();
                 mDevices.reserve(mDeviceDescs.size());
@@ -460,8 +494,12 @@ class YasvaraHwDspEffect final : public BnEffect {
                     mDevices.push_back(makeDefaultSpeakerDevice());
                 }
                 const uint32_t route = mapDeviceToRoute(mDeviceDescs);
-                yasvara_hwdsp_set_route(&mCore, route);
-                if (mState == State::PROCESSING && yasvara_hwdsp_is_enabled(&mCore)) {
+                // Avoid overwriting speaker orientation (portrait/landscape) when staying on speaker.
+                if (route != prevRoute || route != YASVARA_HWDSP_ROUTE_SPEAKER_LANDSCAPE) {
+                    yasvara_hwdsp_set_route(&mCore, route);
+                }
+                if (mState == State::PROCESSING && yasvara_hwdsp_is_enabled(&mCore) &&
+                    !mTinyVolumeBypassed) {
                     mGef.commitBatch(&mCore, mDevices, mSampleRate);
                 }
                 return ndk::ScopedAStatus::ok();
@@ -477,12 +515,7 @@ class YasvaraHwDspEffect final : public BnEffect {
                 return ndk::ScopedAStatus::ok();
             case Parameter::volumeStereo: {
                 mVolume = param.get<Parameter::volumeStereo>();
-                const float peak = mVolume.left > mVolume.right ? mVolume.left : mVolume.right;
-                const int32_t volQ4 = linearToQ4Db(peak);
-                if (yasvara_hwdsp_set_volume_q4(&mCore, volQ4) != 0 &&
-                    mState == State::PROCESSING && yasvara_hwdsp_is_enabled(&mCore)) {
-                    mGef.sendVolume(volQ4, mDevices, mSampleRate);
-                }
+                applyVolumeLocked(/*pushToGef=*/true);
                 return ndk::ScopedAStatus::ok();
             }
             case Parameter::specific:
@@ -553,6 +586,86 @@ class YasvaraHwDspEffect final : public BnEffect {
     }
 
   private:
+    bool isDvmeEnabledLocked() {
+        uint8_t dump[512];
+        const size_t n = yasvara_hwdsp_dump_state(&mCore, dump, sizeof(dump));
+        if (n == 0) return false;
+        const std::string s(reinterpret_cast<const char*>(dump), n);
+        for (const char* key : {"dvme=", "\"dvme\":"}) {
+            size_t pos = s.find(key);
+            while (pos != std::string::npos) {
+                if (key[0] != '"' && pos > 0 &&
+                    (std::isalnum(static_cast<unsigned char>(s[pos - 1])) || s[pos - 1] == '_')) {
+                    pos = s.find(key, pos + 1);
+                    continue;
+                }
+                size_t v = pos + std::strlen(key);
+                while (v < s.size() && (s[v] == ' ' || s[v] == '\t')) ++v;
+                if (v < s.size()) {
+                    if (s[v] == '1' || s.compare(v, 4, "true") == 0) return true;
+                    if (s[v] == '0' || s.compare(v, 5, "false") == 0) return false;
+                }
+                break;
+            }
+        }
+        return false;
+    }
+
+    void applyVolumeLocked(bool pushToGef) {
+        const float peak = mVolume.left > mVolume.right ? mVolume.left : mVolume.right;
+        const int32_t pregQ4 = linearToPregQ4Db(peak);
+        const bool wantBypass = (pregQ4 < kTinyVolBypassQ4);
+
+        bool pregChanged = false;
+        if (pregQ4 != mLastPregQ4) {
+            mLastPregQ4 = pregQ4;
+            const std::string kv = "preg=" + std::to_string(pregQ4);
+            const int32_t pregRc = yasvara_hwdsp_apply_payload(
+                    &mCore, reinterpret_cast<const uint8_t*>(kv.data()), kv.size());
+            if (pregRc < 0) {
+                ALOGW("volumeStereo: apply_payload(%s) failed (rc=%d)", kv.c_str(), pregRc);
+            } else if (pregRc > 0) {
+                pregChanged = true;
+            }
+        }
+
+        // Avoid double-attenuating with VOL when DVME == 0; keep VOL at unity (0 dB).
+        const bool dvmeEnabled = isDvmeEnabledLocked();
+        const int32_t targetVolQ4 = dvmeEnabled ? linearToQ4Db(peak) : 0;
+        const bool volChanged = (yasvara_hwdsp_set_volume_q4(&mCore, targetVolQ4) != 0);
+
+        const bool prevBypass = mTinyVolumeBypassed;
+        mTinyVolumeBypassed = wantBypass;
+
+        if (!pushToGef || mState != State::PROCESSING || !yasvara_hwdsp_is_enabled(&mCore)) {
+            return;
+        }
+
+        if (wantBypass != prevBypass) {
+            if (wantBypass) {
+                mGef.sendEnable(false, mDevices, mSampleRate, /*persistCache=*/false);
+            } else {
+                mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                mGef.sendEnable(true, mDevices, mSampleRate);
+                if (volChanged && dvmeEnabled) {
+                    mGef.sendVolume(targetVolQ4, mDevices, mSampleRate);
+                }
+            }
+            return;
+        }
+
+        if (wantBypass) {
+            return;
+        }
+
+        if (pregChanged) {
+            mGef.commitBatch(&mCore, mDevices, mSampleRate);
+        }
+        if (volChanged) {
+            mGef.sendVolume(targetVolQ4, mDevices, mSampleRate);
+        }
+    }
+
     ndk::ScopedAStatus applySpecificLocked(const Parameter::Specific& spec) {
         if (spec.getTag() != Parameter::Specific::vendorEffect) {
             return ndk::ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
@@ -571,19 +684,39 @@ class YasvaraHwDspEffect final : public BnEffect {
         const int32_t rc =
                 yasvara_hwdsp_apply_payload(&mCore, ext->bytes.data(), ext->bytes.size());
         if (rc < 0) {
+            ALOGW("apply_payload failed (rc=%d, size=%zu)", rc, ext->bytes.size());
             return ndk::ScopedAStatus::fromExceptionCodeWithMessage(EX_ILLEGAL_ARGUMENT,
                                                                     "invalid hwdsp payload");
         }
         if (rc == 0) {
+            ALOGW("apply_payload returned 0 (no state change) for non-empty payload (%zu bytes)",
+                  ext->bytes.size());
             return ndk::ScopedAStatus::ok();
         }
+        // Keep VOL synchronized with DVME state (unity when DVME == 0).
+        const bool dvmeEnabled = isDvmeEnabledLocked();
+        const float peak = mVolume.left > mVolume.right ? mVolume.left : mVolume.right;
+        const int32_t targetVolQ4 = dvmeEnabled ? linearToQ4Db(peak) : 0;
+        const bool volChanged = (yasvara_hwdsp_set_volume_q4(&mCore, targetVolQ4) != 0);
+
         if (mState == State::PROCESSING) {
             const bool en = yasvara_hwdsp_is_enabled(&mCore);
-            if (en != wasEnabled) {
-                mGef.sendEnable(en, mDevices, mSampleRate);
-            }
             if (en) {
-                mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                if (mTinyVolumeBypassed) {
+                    if (en != wasEnabled) {
+                        mGef.sendEnable(false, mDevices, mSampleRate, /*persistCache=*/false);
+                    }
+                } else {
+                    mGef.commitBatch(&mCore, mDevices, mSampleRate);
+                    if (en != wasEnabled) {
+                        mGef.sendEnable(true, mDevices, mSampleRate);
+                    }
+                    if (volChanged) {
+                        mGef.sendVolume(targetVolQ4, mDevices, mSampleRate);
+                    }
+                }
+            } else if (en != wasEnabled) {
+                mGef.sendEnable(false, mDevices, mSampleRate);
             }
         }
         return ndk::ScopedAStatus::ok();
@@ -598,6 +731,8 @@ class YasvaraHwDspEffect final : public BnEffect {
     AudioSource mSource = AudioSource::DEFAULT;
     bool mOffload = false;
     Parameter::VolumeStereo mVolume{1.0f, 1.0f};
+    int32_t mLastPregQ4 = 0;
+    bool mTinyVolumeBypassed = false;
     uint32_t mSampleRate = 48000u;
     YasvaraHwDspStorage mCore{};
     GefBridge mGef;

@@ -3,6 +3,17 @@
 version = 4
 
 [[package]]
+name = "m3e-gen"
+version = "0.1.0"
+
+[[package]]
+name = "m3e-preview"
+version = "0.1.0"
+dependencies = [
+ "yasvara-m3e-core",
+]
+
+[[package]]
 name = "pasang-core"
 version = "0.1.0"
 
@@ -12,6 +23,16 @@ version = "1.0.0"
 dependencies = [
  "pasang-core",
  "pulih-gfx",
+ "pulih-hot",
+ "pulih-sys",
+]
+
+[[package]]
+name = "pulih-dev"
+version = "1.0.0"
+dependencies = [
+ "pulih-hot",
+ "pulih-sys",
 ]
 
 [[package]]
@@ -19,8 +40,31 @@ name = "pulih-gfx"
 version = "1.0.0"
 
 [[package]]
+name = "pulih-host"
+version = "1.0.0"
+dependencies = [
+ "pulih-hot",
+ "pulih-sys",
+]
+
+[[package]]
+name = "pulih-hot"
+version = "1.0.0"
+dependencies = [
+ "pulih-sys",
+]
+
+[[package]]
 name = "pulih-sim"
 version = "1.0.0"
 dependencies = [
  "pulih-gfx",
 ]
+
+[[package]]
+name = "pulih-sys"
+version = "1.0.0"
+
+[[package]]
+name = "yasvara-m3e-core"
+version = "0.1.0"

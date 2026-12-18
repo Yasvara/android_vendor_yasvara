@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Open-source #![no_std] THP DSP core for SM8735 (Onyx / POCO F7).
+// Exports C FFI via `libthp_oss_alg` and Rust rlib via `libthp_oss_alg_rs`.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_shared {
+    name: "libthp_oss_alg",
+    defaults: ["yasvara_hw_rust_defaults"],
+    device_specific: true,
+    compile_multilib: "64",
+    crate_name: "thp_oss_alg",
+    srcs: ["src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_ffi_static {
+    name: "libthp_oss_alg_static",
+    defaults: ["yasvara_hw_rust_defaults"],
+    device_specific: true,
+    crate_name: "thp_oss_alg",
+    srcs: ["src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["include"],
+}
+
+rust_library {
+    name: "libthp_oss_alg_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    device_specific: true,
+    crate_name: "thp_oss_alg",
+    srcs: ["src/lib.rs"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+}
+
+rust_test_host {
+    name: "thp_oss_alg_test",
+    crate_name: "thp_oss_alg",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

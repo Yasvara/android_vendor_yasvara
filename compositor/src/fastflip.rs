@@ -4,7 +4,7 @@
 //! digest matches the previous frame and no structural transaction occurred, the frame is
 //! strictly a buffer-only update (steady scrolling / video / game), enabling fast-path commit.
 
-use crate::fold64;
+use crate::FastHasher64;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, PartialEq)]
@@ -48,8 +48,8 @@ pub fn eval(
     layers: &[YasTopologyLayerPod],
     has_structural_change: u32,
 ) -> YasFastFlipDecision {
-    let mut h = 0x5941_5356_464c_4950u64; // "YASVFLIP"
-    h = fold64(h, layers.len() as u64);
+    let mut hasher = FastHasher64::new(0x5941_5356_464c_4950u64); // "YASVFLIP"
+    hasher.fold(layers.len() as u64);
 
     for l in layers {
         let w0 = ((l.layer_id as u32 as u64) << 32) | (l.parent_id as u32 as u64);
@@ -58,12 +58,13 @@ pub fn eval(
         let w3 = ((l.bounds_r as u32 as u64) << 32) | (l.bounds_b as u32 as u64);
         let a_bits = if l.alpha == 0.0 { 0 } else { l.alpha.to_bits() };
         let w4 = ((a_bits as u64) << 32) | (l.blur_radius as u64);
-        h = fold64(h, w0);
-        h = fold64(h, w1);
-        h = fold64(h, w2);
-        h = fold64(h, w3);
-        h = fold64(h, w4);
+        hasher.fold(w0);
+        hasher.fold(w1);
+        hasher.fold(w2);
+        hasher.fold(w3);
+        hasher.fold(w4);
     }
+    let mut h = hasher.finish();
     if h == 0 {
         h = 1;
     }

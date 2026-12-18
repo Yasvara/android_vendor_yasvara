@@ -314,21 +314,67 @@ fn mount_magic_fallback(target: &OverlayTarget) -> io::Result<()> {
     Ok(())
 }
 
-/// Parses `/proc/self/mountinfo` to collect active mountpoints (used for metamodule diffing).
-pub fn snapshot_mountpoints() -> BTreeSet<String> {
-    let mut set = BTreeSet::new();
-    let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else { return set };
-    for line in text.lines() {
-        let mut cols = line.split_whitespace();
-        let _id = cols.next();
-        let _parent = cols.next();
-        let _major_minor = cols.next();
-        let _root = cols.next();
-        if let Some(mnt_point) = cols.next() {
-            set.insert(mnt_point.to_string());
+#[inline]
+fn find_nl(buf: &[u8]) -> Option<usize> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::{
+            vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+            vreinterpretq_u16_u8, vshrn_n_u16,
+        };
+        let len = buf.len();
+        let ptr = buf.as_ptr();
+        let mut i = 0usize;
+        // SAFETY: `i + 16 <= len` guarantees 16 readable bytes within `buf`;
+        // `vld1q_u8` supports unaligned loads and NEON is baseline on AArch64.
+        unsafe {
+            let nl = vdupq_n_u8(b'\n');
+            while i + 16 <= len {
+                let v = vld1q_u8(ptr.add(i));
+                let eq = vceqq_u8(v, nl);
+                let shrn = vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq));
+                let mask = vget_lane_u64::<0>(vreinterpret_u64_u8(shrn));
+                if mask != 0 {
+                    return Some(i + ((mask.trailing_zeros() >> 2) as usize));
+                }
+                i += 16;
+            }
         }
+        return buf[i..].iter().position(|&b| b == b'\n').map(|p| i + p);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        buf.iter().position(|&b| b == b'\n')
+    }
+}
+
+fn parse_mountinfo_bytes(data: &[u8]) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let rest = &data[pos..];
+        let (mut line, next) = match find_nl(rest) {
+            Some(rel) => (&rest[..rel], pos + rel + 1),
+            None => (rest, data.len()),
+        };
+        if line.last() == Some(&b'\r') {
+            line = &line[..line.len() - 1];
+        }
+        let mut cols = line.split(|b| b.is_ascii_whitespace()).filter(|s| !s.is_empty());
+        if let Some(mnt_bytes) = cols.nth(4) {
+            if let Ok(mnt_point) = std::str::from_utf8(mnt_bytes) {
+                set.insert(mnt_point.to_owned());
+            }
+        }
+        pos = next;
     }
     set
+}
+
+/// Parses `/proc/self/mountinfo` to collect active mountpoints (used for metamodule diffing).
+pub fn snapshot_mountpoints() -> BTreeSet<String> {
+    let Ok(bytes) = fs::read("/proc/self/mountinfo") else { return BTreeSet::new() };
+    parse_mountinfo_bytes(&bytes)
 }
 
 /// Executes the built-in Hybrid Mount plan and returns the list of actually mounted paths
@@ -395,5 +441,17 @@ mod tests {
     #[test]
     fn overlay_escape_handles_colons_and_commas() {
         assert_eq!(escape_overlay_dir(Path::new("/a/b:c,d")), "/a/b\\:c\\,d");
+    }
+
+    #[test]
+    fn parse_mountinfo_bytes_extracts_mountpoints() {
+        let sample = b"22 1 0:21 / /proc rw,nosuid,nodev - proc proc rw\n\
+                       23 1 0:22 / /sys/fs/cgroup rw,nosuid - cgroup2 none rw\r\n\
+                       24 1 259:1 / /vendor/etc ro,relatime - erofs /dev/block/dm-1 ro";
+        let set = parse_mountinfo_bytes(sample);
+        assert_eq!(set.len(), 3);
+        assert!(set.contains("/proc"));
+        assert!(set.contains("/sys/fs/cgroup"));
+        assert!(set.contains("/vendor/etc"));
     }
 }

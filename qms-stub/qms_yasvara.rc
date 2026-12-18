@@ -1,0 +1,12 @@
+#
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+
+service vendor.qms /vendor/bin/qms
+    interface aidl vendor.qti.data.txpwrservice.ITxPwrService/default
+    interface aidl vendor.qti.data.ntn.IQmsSatelliteService/default
+    interface aidl vendor.qti.qhcp.IQHDC/default
+    class late_start
+    user radio
+    group radio

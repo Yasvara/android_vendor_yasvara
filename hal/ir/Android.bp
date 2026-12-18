@@ -5,6 +5,7 @@
 
 rust_binary {
     name: "android.hardware.ir-service.yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
     relative_install_path: "hw",
     vendor: true,
     prefer_rlib: true,

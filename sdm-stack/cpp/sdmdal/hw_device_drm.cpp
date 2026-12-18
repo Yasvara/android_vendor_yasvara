@@ -2545,6 +2545,7 @@ DisplayError HWDeviceDRM::Validate(HWLayersInfo *hw_layers_info) {
     DLOGE("failed with error %d for %s", ret, device_name_);
     DumpHWLayers(hw_layers_info);
     vrefresh_ = 0;
+    bit_clk_rate_ = 0;
     panel_mode_changed_ = 0;
     seamless_mode_switch_ = false;
     panel_compression_changed_ = 0;
@@ -2664,7 +2665,13 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
   if (ret) {
     DLOGE("%s failed with error %d crtc %d", __FUNCTION__, ret, token_.crtc_id);
     DumpHWLayers(hw_layers_info);
+    hw_layers_info->retire_fence = nullptr;
+    hw_layers_info->sync_handle = nullptr;
+    for (Layer &layer : hw_layers_info->hw_layers) {
+      layer.input_buffer.release_fence = nullptr;
+    }
     vrefresh_ = 0;
+    bit_clk_rate_ = 0;
     panel_mode_changed_ = 0;
     seamless_mode_switch_ = false;
     panel_compression_changed_ = 0;
@@ -2692,9 +2699,11 @@ DisplayError HWDeviceDRM::AtomicCommit(HWLayersInfo *hw_layers_info) {
   if (vrefresh_ && !mode_commit_skipped_) {
     // Update current mode index if refresh rate is changed
     drmModeModeInfo current_mode = connector_info_.modes[current_mode_index_].mode;
+    const uint32_t cur_panel_mode = connector_info_.modes[current_mode_index_].cur_panel_mode;
     for (uint32_t mode_index = 0; mode_index < connector_info_.modes.size(); mode_index++) {
       if ((current_mode.vdisplay == connector_info_.modes[mode_index].mode.vdisplay) &&
           (current_mode.hdisplay == connector_info_.modes[mode_index].mode.hdisplay) &&
+          (cur_panel_mode == connector_info_.modes[mode_index].cur_panel_mode) &&
           (vrefresh_ == connector_info_.modes[mode_index].mode.vrefresh)) {
         SetDisplaySwitchMode(mode_index);
         break;

@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room C++20 OSS replacements for Qualcomm QCRIL wakelock libraries:
+//   - qtiwakelock.so         (WakeLock / WakeLockImpl / AndroidWakeLockImpl)
+//   - qcrilNr_aidl_common.so (qti::ril::utils::grabPartialWakeLock / releaseWakeLock)
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "qtiwakelock_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "qtiwakelock",
+    overrides: ["qtiwakelock"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "qtiwakelock.cpp",
+    ],
+    export_include_dirs: [
+        "include",
+    ],
+    shared_libs: [
+        "libhardware_legacy",
+        "liblog",
+    ],
+}
+
+cc_library_shared {
+    name: "qcrilNr_aidl_common_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "qcrilNr_aidl_common",
+    overrides: ["qcrilNr_aidl_common"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    srcs: [
+        "aidl_common.cpp",
+    ],
+    shared_libs: [
+        "qtiwakelock_yasvara",
+        "liblog",
+    ],
+}

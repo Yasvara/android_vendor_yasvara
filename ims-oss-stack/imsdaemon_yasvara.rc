@@ -1,0 +1,5 @@
+service vendor.imsdaemon /vendor/bin/imsdaemon
+    class main
+    user radio
+    group radio wifi inet log
+    socket ims_ipc stream 0660 radio radio

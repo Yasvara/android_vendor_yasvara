@@ -13,8 +13,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_charging_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_charging",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -23,12 +23,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -42,11 +36,9 @@ rust_test_host {
 
 cc_binary {
     name: "batterysecret",
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     stl: "none",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/batterysecret.cpp",
     ],
@@ -57,10 +49,6 @@ cc_binary {
         "libcutils",
     ],
     cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
         "-fno-exceptions",
         "-fno-rtti",
     ],
@@ -68,11 +56,9 @@ cc_binary {
 
 cc_binary {
     name: "power_off_alarm",
+    defaults: ["yasvara_hw_cc_defaults"],
     vendor: true,
     stl: "none",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/power_off_alarm.cpp",
     ],
@@ -83,10 +69,6 @@ cc_binary {
         "libcutils",
     ],
     cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
         "-fno-exceptions",
         "-fno-rtti",
     ],

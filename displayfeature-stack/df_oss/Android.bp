@@ -1,0 +1,58 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara DisplayFeature OSS Engine (`libyasvara_df_engine`).
+// Drop-in ODM C/libhardware engine linking `libyasvara_df_dsp` (df_oss/dsp).
+
+cc_library_headers {
+    name: "libyasvara_df_oss_headers",
+    device_specific: true,
+    host_supported: true,
+    export_include_dirs: ["include"],
+}
+
+cc_library_shared {
+    name: "libyasvara_df_engine",
+    defaults: ["yasvara_hw_cc_defaults"],
+    device_specific: true,
+    compile_multilib: "64",
+    srcs: [
+        "core/df_engine.cpp",
+        "core/df_hal_shim.cpp",
+        "core/fod_lhbm_guard.cpp",
+        "hal/mi_disp_ioctl.cpp",
+        "hal/mistc_client.cpp",
+    ],
+    local_include_dirs: ["include", "dsp/include"],
+    export_include_dirs: ["include"],
+    static_libs: [
+        "libyasvara_df_dsp",
+    ],
+    shared_libs: [
+        "libbinder",
+        "libcutils",
+        "libhardware",
+        "liblog",
+        "libutils",
+    ],
+}
+
+cc_test_host {
+    name: "yasvara_df_engine_host_test",
+    srcs: [
+        "core/df_engine.cpp",
+        "core/df_hal_shim.cpp",
+        "core/fod_lhbm_guard.cpp",
+        "hal/mi_disp_ioctl.cpp",
+        "hal/mistc_client.cpp",
+        "specs/dsp_test_stub.cpp",
+        "specs/test_df_oss.cpp",
+    ],
+    local_include_dirs: ["include", "dsp/include"],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-O2",
+    ],
+}

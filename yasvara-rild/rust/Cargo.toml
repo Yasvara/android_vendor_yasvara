@@ -1,0 +1,25 @@
+[package]
+name = "yasvara_rild_rs"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Yasvara OSS Rust core for yasvara-rild (QRTR, QMI, RmNet, Modem/SIM, Network/Data, Voice/SMS)"
+
+[lib]
+name = "yasvara_rild_rs"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+standalone = []
+
+[dependencies]
+yasvara_hw = { path = "../../yasvara-hw/rust" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false

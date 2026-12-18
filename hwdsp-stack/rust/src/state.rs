@@ -10,11 +10,22 @@ use crate::onyx_tuning::{
 use crate::packet::BatchPacketBuilder;
 use crate::qdsp::{is_valid_qdsp_param, param};
 
-/// Standard 20-band GEQ center frequencies (Hz) matching Hexagon DAP topology.
+/// Standard 20-band GEQ/IEQ center frequencies (Hz) matching Hexagon DAP topology.
 pub const GEQ_FREQS: [i32; 20] = [
     47, 141, 234, 328, 469, 656, 844, 1031, 1313, 1688, 2250, 3000, 3750, 4688, 5813, 7125, 9000,
     11250, 13875, 19688,
 ];
+
+/// Stock Balanced 20-band IEQ target curve (Q4 dB, from `odm/etc/dolby/dax-default.xml`).
+pub const IEQ_BALANCED_TARGETS: [i32; 20] = [
+    157, 167, 218, 218, 203, 188, 192, 192, 205, 213, 218, 209, 193, 159, 134, 97, 71, 22, -90,
+    -283,
+];
+
+/// Stock Headphone Virtualizer Rendering Configs (from `odm/etc/dolby/dax-default.xml`).
+pub const HVRC_DEFAULT: [i32; 8] = [103, 32568, 11164, 5090, 0, 3, 3, 3];
+pub const HVRC_DYNAMIC: [i32; 8] = [103, 32603, 9339, 2786, 1, 3, 1, 1];
+pub const HVRC_CINEMA: [i32; 8] = [103, 32603, 11305, 5079, 0, 3, 3, 3];
 
 /// Active audio output route.
 #[repr(u32)]
@@ -85,18 +96,22 @@ impl RawOverride {
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Preset {
-    /// Full Onyx baseline (speaker calibration + protection + bass/virtualizer, 0% CPU offload).
+    /// Full Onyx baseline (speaker calibration + protection + virtual bass/virtualizer, 0% CPU offload).
     Full = 0,
     /// Co-op with NadaDSP (physical speaker calibration & protection only; creative stages off).
     Coop = 1,
     /// Bit-exact passthrough (all HW-DSP stages disabled).
     Flat = 2,
-    /// Voice/podcast clarity (calibration + dialogue enhancer + gentle leveler).
+    /// Voice/podcast clarity (calibration + dialogue enhancer + MI-steered zero-pump leveler).
     Voice = 3,
-    /// Cinema/media (full baseline + dialogue enhancer + volume leveler + virtualizer).
+    /// Cinema/movie (full baseline + dialogue enhancer + zero-pump leveler + virtualizer).
     Cinema = 4,
     /// User-modified custom tuning.
     Custom = 5,
+    /// Dolby Dynamic (adaptive MI steering + balanced dialogue + zero-pump leveler).
+    Dynamic = 6,
+    /// Dolby Music (clean speaker/HP tuning, no dialogue boost, zero-pump leveler).
+    Music = 7,
 }
 
 impl Preset {
@@ -108,6 +123,8 @@ impl Preset {
             Self::Voice => "voice",
             Self::Cinema => "cinema",
             Self::Custom => "custom",
+            Self::Dynamic => "dynamic",
+            Self::Music => "music",
         }
     }
 }
@@ -127,11 +144,26 @@ pub struct RouteProfile {
     pub vb_overall_gain: i32,
     pub spk_virt_mode: i32,
     pub hp_virt_mode: i32,
+    pub dsb: i32,
     pub de_enable: i32,
     pub de_amount: i32,
+    pub de_ducking: i32,
     pub dvle_enable: i32,
     pub dvle_amount: i32,
+    pub dvli: i32,
+    pub dvlo: i32,
+    pub dvlc: i32,
     pub dvme_enable: i32,
+    pub ie_enable: i32,
+    pub ie_amount: i32,
+    pub mi_dvle: i32,
+    pub mi_ieq: i32,
+    pub mi_de: i32,
+    pub mi_sc: i32,
+    pub mi_av: i32,
+    pub mi_vb: i32,
+    pub rss_enable: i32,
+    pub ceq_enable: i32,
     pub geq_enable: i32,
     pub geq_gains: [i32; 20],
     pub pregain: i32,
@@ -139,13 +171,49 @@ pub struct RouteProfile {
 }
 
 impl RouteProfile {
-
     pub fn apply_preset(&mut self, route: Route, preset: Preset) {
         let base = Self::from_baseline(route);
+        let is_spk = matches!(route, Route::SpeakerLandscape | Route::SpeakerPortrait);
         match preset {
             Preset::Full => {
                 *self = base;
                 self.preset = Preset::Full;
+            }
+            Preset::Dynamic => {
+                *self = base;
+                self.preset = Preset::Dynamic;
+                self.de_enable = 1;
+                self.de_amount = if is_spk { 6 } else { 1 };
+                self.de_ducking = 0;
+                self.dvle_enable = 1;
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
+                self.mi_dvle = 1;
+                self.mi_ieq = 1;
+                self.mi_de = 1;
+                self.mi_sc = 1;
+                self.mi_av = 1;
+                self.mi_vb = 0;
+                self.dsb = if is_spk { 0 } else { 96 };
+                if !is_spk {
+                    self.hp_virt_mode = 2;
+                }
+            }
+            Preset::Music => {
+                *self = base;
+                self.preset = Preset::Music;
+                self.de_enable = 0;
+                self.de_amount = 0;
+                self.de_ducking = 0;
+                self.dvle_enable = if is_spk { 1 } else { 0 };
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
+                self.ie_amount = if is_spk { 9 } else { 8 };
+                self.dsb = 0;
             }
             Preset::Coop => {
                 // Keep physical speaker calibration & excursion protection; disable creative stages
@@ -156,10 +224,25 @@ impl RouteProfile {
                 self.vb_mode = 0;
                 self.spk_virt_mode = 0;
                 self.hp_virt_mode = 0;
+                self.dsb = 0;
                 self.de_enable = 0;
                 self.de_amount = 0;
+                self.de_ducking = 0;
                 self.dvle_enable = 0;
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
                 self.dvme_enable = 0;
+                self.ie_enable = 0;
+                self.mi_dvle = 0;
+                self.mi_ieq = 0;
+                self.mi_de = 0;
+                self.mi_sc = 0;
+                self.mi_av = 0;
+                self.mi_vb = 0;
+                self.rss_enable = 0;
+                self.ceq_enable = 0;
                 self.geq_enable = 0;
                 self.geq_gains = [0; 20];
                 self.pregain = 0;
@@ -175,31 +258,61 @@ impl RouteProfile {
                 self.vb_mode = 0;
                 self.spk_virt_mode = 0;
                 self.hp_virt_mode = 0;
+                self.dsb = 0;
                 self.de_enable = 0;
                 self.de_amount = 0;
+                self.de_ducking = 0;
                 self.dvle_enable = 0;
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
                 self.dvme_enable = 0;
+                self.ie_enable = 0;
+                self.mi_dvle = 0;
+                self.mi_ieq = 0;
+                self.mi_de = 0;
+                self.mi_sc = 0;
+                self.mi_av = 0;
+                self.mi_vb = 0;
+                self.rss_enable = 0;
+                self.ceq_enable = 0;
                 self.geq_enable = 0;
                 self.geq_gains = [0; 20];
                 self.pregain = 0;
                 self.postgain = 0;
             }
             Preset::Voice => {
+                // Zero-pump voice clarity: dvli=-256, dvlo=-256, dvlc=0, dvla=0 with MI steering.
                 self.apply_preset(route, Preset::Coop);
                 self.preset = Preset::Voice;
                 self.de_enable = 1;
-                self.de_amount = 8;
+                self.de_amount = if is_spk { 9 } else { 6 };
+                self.de_ducking = 0;
                 self.dvle_enable = 1;
-                self.dvle_amount = 4;
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
+                self.mi_dvle = 1;
+                self.mi_de = 1;
             }
             Preset::Cinema => {
+                // Zero-pump cinema/movie: dvli=-256, dvlo=-256, dvlc=0, dvla=0 with MI dialogue steering.
                 *self = base;
                 self.preset = Preset::Cinema;
                 self.de_enable = 1;
-                self.de_amount = 6;
+                self.de_amount = if is_spk { 8 } else { 3 };
+                self.de_ducking = 0;
                 self.dvle_enable = 1;
-                self.dvle_amount = 5;
-                if matches!(route, Route::SpeakerLandscape | Route::SpeakerPortrait) {
+                self.dvle_amount = 0;
+                self.dvli = -256;
+                self.dvlo = -256;
+                self.dvlc = 0;
+                self.mi_dvle = 1;
+                self.mi_de = if is_spk { 1 } else { 0 };
+                self.dsb = if is_spk { 0 } else { 40 };
+                if is_spk {
                     self.spk_virt_mode = 2;
                 } else {
                     self.hp_virt_mode = 2;
@@ -219,7 +332,8 @@ impl RouteProfile {
             aob_enable: t.aob_enable,
             reg_enable: t.reg_enable,
             mbdrc_enable: t.mbdrc_enable,
-            be_enable: if is_spk { 1 } else { 0 },
+            // Stock odm/etc/dolby/dax-default.xml sets bass-enhancer-enable="false" across all profiles.
+            be_enable: 0,
             be_boost: t.be_boost,
             be_cutoff: t.be_cutoff,
             be_width: t.be_width,
@@ -227,11 +341,26 @@ impl RouteProfile {
             vb_overall_gain: t.vb_overall_gain,
             spk_virt_mode: if is_spk { t.spk_virt_mode } else { 0 },
             hp_virt_mode: 0,
+            dsb: 0,
             de_enable: 0,
             de_amount: 0,
+            de_ducking: 0,
             dvle_enable: 0,
-            dvle_amount: 4,
+            dvle_amount: 0,
+            dvli: -256,
+            dvlo: -256,
+            dvlc: 0,
             dvme_enable: 0,
+            ie_enable: 0,
+            ie_amount: 6,
+            mi_dvle: 0,
+            mi_ieq: 0,
+            mi_de: 0,
+            mi_sc: 0,
+            mi_av: 0,
+            mi_vb: 0,
+            rss_enable: 0,
+            ceq_enable: 0,
             geq_enable: 0,
             geq_gains: [0; 20],
             pregain: 0,
@@ -248,6 +377,8 @@ pub struct HwDspState {
     pub profiles: [RouteProfile; 5],
     pub raw_overrides: [RawOverride; MAX_RAW_OVERRIDES],
     pub revision: u32,
+    pub last_commit_hash: u32,
+    pub has_committed: bool,
 }
 
 impl HwDspState {
@@ -265,7 +396,86 @@ impl HwDspState {
             ],
             raw_overrides: [RawOverride::empty(); MAX_RAW_OVERRIDES],
             revision: 1,
+            last_commit_hash: 0,
+            has_committed: false,
         }
+    }
+
+    /// Computes a CRC-32C fingerprint of all commit-relevant DSP state using ARM64 HW
+    /// `__crc32cd` when compiled for `aarch64` with `+crc`, falling back to identical
+    /// Castagnoli CRC-32C software math on other architectures.
+    pub fn state_fingerprint(&self) -> u32 {
+        let p = self.active_profile();
+        let mut crc: u32 = 0xFFFF_FFFF;
+        crc = crc32c_pair(crc, self.route as i32, self.volume_q4);
+        crc = crc32c_pair(crc, p.preset as i32, p.aob_enable);
+        crc = crc32c_pair(crc, p.reg_enable, p.mbdrc_enable);
+        crc = crc32c_pair(crc, p.be_enable, p.be_boost);
+        crc = crc32c_pair(crc, p.be_cutoff, p.be_width);
+        crc = crc32c_pair(crc, p.vb_mode, p.vb_overall_gain);
+        crc = crc32c_pair(crc, p.spk_virt_mode, p.hp_virt_mode);
+        crc = crc32c_pair(crc, p.dsb, p.de_enable);
+        crc = crc32c_pair(crc, p.de_amount, p.de_ducking);
+        crc = crc32c_pair(crc, p.dvle_enable, p.dvle_amount);
+        crc = crc32c_pair(crc, p.dvli, p.dvlo);
+        crc = crc32c_pair(crc, p.dvlc, p.dvme_enable);
+        crc = crc32c_pair(crc, p.ie_enable, p.ie_amount);
+        crc = crc32c_pair(crc, p.mi_dvle, p.mi_ieq);
+        crc = crc32c_pair(crc, p.mi_de, p.mi_sc);
+        crc = crc32c_pair(crc, p.mi_av, p.mi_vb);
+        crc = crc32c_pair(crc, p.rss_enable, p.ceq_enable);
+        crc = crc32c_pair(crc, p.geq_enable, p.pregain);
+        crc = crc32c_pair(crc, p.postgain, 0);
+        if p.geq_enable != 0 {
+            let mut i = 0;
+            while i < 20 {
+                crc = crc32c_pair(crc, p.geq_gains[i], p.geq_gains[i + 1]);
+                i += 2;
+            }
+        }
+        for slot in &self.raw_overrides {
+            if slot.active && slot.len > 0 {
+                crc = crc32c_pair(crc, slot.param_id as i32, slot.len as i32);
+                let len = (slot.len as usize).min(MAX_RAW_VALS);
+                let mut i = 0;
+                while i + 1 < len {
+                    crc = crc32c_pair(crc, slot.vals[i], slot.vals[i + 1]);
+                    i += 2;
+                }
+                if i < len {
+                    crc = crc32c_pair(crc, slot.vals[i], 0);
+                }
+            }
+        }
+        !crc
+    }
+
+    /// Returns true if the current commit-relevant state differs from the last committed hash.
+    #[inline]
+    pub fn is_commit_needed(&self) -> bool {
+        !self.has_committed || self.state_fingerprint() != self.last_commit_hash
+    }
+
+    /// Records the current state fingerprint as committed.
+    #[inline]
+    pub fn mark_committed(&mut self) {
+        self.last_commit_hash = self.state_fingerprint();
+        self.has_committed = true;
+    }
+
+    /// Serializes a commit packet only if the state fingerprint changed since the last commit.
+    /// Returns 0 when skipped (state unchanged) or on buffer overflow.
+    pub fn build_commit_packet_if_dirty(&mut self, out: &mut [u8]) -> usize {
+        let fp = self.state_fingerprint();
+        if self.has_committed && fp == self.last_commit_hash {
+            return 0;
+        }
+        let n = self.build_commit_packet(out);
+        if n > 0 {
+            self.last_commit_hash = fp;
+            self.has_committed = true;
+        }
+        n
     }
 
     #[inline]
@@ -371,13 +581,34 @@ impl HwDspState {
                 }
             }
             "preset" | "mode" => {
-                let pr = match val {
-                    "full" | "default" | "offload" => Some(Preset::Full),
-                    "coop" | "nada" | "cal" | "calibration" => Some(Preset::Coop),
-                    "flat" | "pure" | "bypass" => Some(Preset::Flat),
-                    "voice" | "podcast" => Some(Preset::Voice),
-                    "cinema" | "movie" => Some(Preset::Cinema),
-                    _ => None,
+                let pr = if val.eq_ignore_ascii_case("full")
+                    || val.eq_ignore_ascii_case("default")
+                    || val.eq_ignore_ascii_case("offload")
+                {
+                    Some(Preset::Full)
+                } else if val.eq_ignore_ascii_case("dynamic") {
+                    Some(Preset::Dynamic)
+                } else if val.eq_ignore_ascii_case("movie") || val.eq_ignore_ascii_case("cinema") {
+                    Some(Preset::Cinema)
+                } else if val.eq_ignore_ascii_case("music") {
+                    Some(Preset::Music)
+                } else if val.eq_ignore_ascii_case("voice") || val.eq_ignore_ascii_case("podcast") {
+                    Some(Preset::Voice)
+                } else if val.eq_ignore_ascii_case("custom") {
+                    Some(Preset::Custom)
+                } else if val.eq_ignore_ascii_case("coop")
+                    || val.eq_ignore_ascii_case("nada")
+                    || val.eq_ignore_ascii_case("cal")
+                    || val.eq_ignore_ascii_case("calibration")
+                {
+                    Some(Preset::Coop)
+                } else if val.eq_ignore_ascii_case("flat")
+                    || val.eq_ignore_ascii_case("pure")
+                    || val.eq_ignore_ascii_case("bypass")
+                {
+                    Some(Preset::Flat)
+                } else {
+                    None
                 };
                 if let Some(preset) = pr {
                     let r = self.route;
@@ -427,6 +658,14 @@ impl HwDspState {
                     return true;
                 }
             }
+            "vbon" => {
+                if let Some(b) = parse_bool(val) {
+                    let default_mode = self.route.baseline().vb_mode;
+                    let on_mode = if default_mode > 0 { default_mode } else { 3 };
+                    self.active_profile_mut().vb_mode = if b { on_mode } else { 0 };
+                    return true;
+                }
+            }
             "vbm" | "vbass" => {
                 if let Some(v) = parse_i32(val) {
                     self.active_profile_mut().vb_mode = v.clamp(0, 3);
@@ -436,6 +675,14 @@ impl HwDspState {
             "vbog" => {
                 if let Some(v) = parse_i32(val) {
                     self.active_profile_mut().vb_overall_gain = v.clamp(-480, 0);
+                    return true;
+                }
+            }
+            "svon" => {
+                if let Some(b) = parse_bool(val) {
+                    let default_mode = self.route.baseline().spk_virt_mode;
+                    let on_mode = if default_mode > 0 { default_mode } else { 2 };
+                    self.active_profile_mut().spk_virt_mode = if b { on_mode } else { 0 };
                     return true;
                 }
             }
@@ -451,6 +698,12 @@ impl HwDspState {
                     return true;
                 }
             }
+            "dsb" | "surround_boost" => {
+                if let Some(v) = parse_i32(val) {
+                    self.active_profile_mut().dsb = v.clamp(0, 96);
+                    return true;
+                }
+            }
             "deon" | "dialogue_en" => {
                 if let Some(b) = parse_bool(val) {
                     self.active_profile_mut().de_enable = b as i32;
@@ -460,6 +713,12 @@ impl HwDspState {
             "dea" | "dialogue" => {
                 if let Some(v) = parse_i32(val) {
                     self.active_profile_mut().de_amount = v.clamp(0, 12);
+                    return true;
+                }
+            }
+            "ded" | "dialogue_ducking" => {
+                if let Some(v) = parse_i32(val) {
+                    self.active_profile_mut().de_ducking = v.clamp(0, 16);
                     return true;
                 }
             }
@@ -475,9 +734,99 @@ impl HwDspState {
                     return true;
                 }
             }
+            "dvli" => {
+                if let Some(v) = parse_i32(val) {
+                    self.active_profile_mut().dvli = v.clamp(-640, 0);
+                    return true;
+                }
+            }
+            "dvlo" => {
+                if let Some(v) = parse_i32(val) {
+                    self.active_profile_mut().dvlo = v.clamp(-640, 0);
+                    return true;
+                }
+            }
+            "dvlc" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().dvlc = b as i32;
+                    return true;
+                }
+            }
             "dvme" | "vol_modeler" => {
                 if let Some(b) = parse_bool(val) {
                     self.active_profile_mut().dvme_enable = b as i32;
+                    return true;
+                }
+            }
+            "ieon" | "ieq_en" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().ie_enable = b as i32;
+                    return true;
+                }
+            }
+            "iea" | "ieq_amount" => {
+                if let Some(v) = parse_i32(val) {
+                    self.active_profile_mut().ie_amount = v.clamp(0, 16);
+                    return true;
+                }
+            }
+            "mi" => {
+                if let Some(b) = parse_bool(val) {
+                    let v = b as i32;
+                    let p = self.active_profile_mut();
+                    p.mi_dvle = v;
+                    p.mi_ieq = v;
+                    p.mi_de = v;
+                    p.mi_sc = v;
+                    p.mi_av = v;
+                    return true;
+                }
+            }
+            "mdle" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_dvle = b as i32;
+                    return true;
+                }
+            }
+            "miee" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_ieq = b as i32;
+                    return true;
+                }
+            }
+            "mdee" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_de = b as i32;
+                    return true;
+                }
+            }
+            "msce" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_sc = b as i32;
+                    return true;
+                }
+            }
+            "mave" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_av = b as i32;
+                    return true;
+                }
+            }
+            "mvbe" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().mi_vb = b as i32;
+                    return true;
+                }
+            }
+            "rsse" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().rss_enable = b as i32;
+                    return true;
+                }
+            }
+            "ceon" => {
+                if let Some(b) = parse_bool(val) {
+                    self.active_profile_mut().ceq_enable = b as i32;
                     return true;
                 }
             }
@@ -640,32 +989,58 @@ impl HwDspState {
             b.push_param(param::BMDT, &t.mbdrc_tuning);
         }
 
-        // 5. Virtualizers & height filter
+        // 5. Virtualizers, surround boost & height filter
         b.push_scalar(param::DHFM, t.height_filter_mode);
         b.push_scalar(param::SVM, p.spk_virt_mode);
         b.push_scalar(param::HVM, p.hp_virt_mode);
+        b.push_scalar(param::DSB, p.dsb.clamp(0, 96));
         b.push_scalar(param::AVSB, t.asv_start_bin);
         b.push_param(param::SVRC, &t.asv_cfg);
+        let hvrc = match p.preset {
+            Preset::Dynamic => &HVRC_DYNAMIC,
+            Preset::Cinema => &HVRC_CINEMA,
+            _ => &HVRC_DEFAULT,
+        };
+        b.push_param(param::HVRC, hvrc);
 
         // 6. Dialogue Enhancer, Volume Leveler, Volume Modeler
         b.push_scalar(param::DEON, p.de_enable);
         b.push_scalar(param::DEA, p.de_amount.clamp(0, 12));
+        b.push_scalar(param::DED, p.de_ducking.clamp(0, 16));
         b.push_scalar(param::DVLE, p.dvle_enable);
-        b.push_scalar(param::DVLA, p.dvle_amount);
+        b.push_scalar(param::DVLA, p.dvle_amount.clamp(0, 10));
+        b.push_scalar(param::DVLI, p.dvli.clamp(-640, 0));
+        b.push_scalar(param::DVLO, p.dvlo.clamp(-640, 0));
+        b.push_scalar(param::DVLC, p.dvlc);
         b.push_scalar(param::DVME, p.dvme_enable);
         b.push_scalar(param::DVMC, t.vol_modeler_cal);
 
-        // 7. 20-band Graphic Equalizer
+        // 7. Intelligent Equalizer (IEQ), Media Intelligence (MI), Sibilance Suppressor
+        b.push_scalar(param::IEON, p.ie_enable);
+        b.push_scalar(param::IEA, p.ie_amount.clamp(0, 16));
+        if p.ie_enable != 0 {
+            let nb = [20i32];
+            b.push_param_slices(param::IEBS, &[&nb, &GEQ_FREQS, &IEQ_BALANCED_TARGETS]);
+        }
+        b.push_scalar(param::MDLE, p.mi_dvle);
+        b.push_scalar(param::MIEE, p.mi_ieq);
+        b.push_scalar(param::MDEE, p.mi_de);
+        b.push_scalar(param::MSCE, p.mi_sc);
+        b.push_scalar(param::MAVE, p.mi_av);
+        b.push_scalar(param::MVBE, p.mi_vb);
+        b.push_scalar(param::RSSE, p.rss_enable);
+
+        // 8. 20-band Graphic Equalizer
         b.push_scalar(param::GEON, p.geq_enable);
         if p.geq_enable != 0 {
             let nb = [20i32];
             b.push_param_slices(param::GEBS, &[&nb, &GEQ_FREQS, &p.geq_gains]);
         }
 
-        // 8. Complex EQ flag (disabled because CEQT filter taps are not emitted)
-        b.push_scalar(param::CEON, 0);
+        // 9. Complex EQ flag (default 0 because CEQT filter taps are not emitted unless overridden)
+        b.push_scalar(param::CEON, p.ceq_enable);
 
-        // 9. Raw QDSP overrides (applied last so they take precedence)
+        // 10. Raw QDSP overrides (applied last so they take precedence)
         for slot in &self.raw_overrides {
             if slot.active && slot.len > 0 {
                 b.push_param(slot.param_id, &slot.vals[..slot.len as usize]);
@@ -674,6 +1049,40 @@ impl HwDspState {
 
         b.finish()
     }
+}
+
+#[inline]
+fn crc32c_u64(crc: u32, val: u64) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        // SAFETY: guarded by `target_arch = "aarch64"` and `target_feature = "crc"`.
+        unsafe { core::arch::aarch64::__crc32cd(crc, val) }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        // Castagnoli (CRC-32C, 0x82F63B78) software fallback matching ARM64 `__crc32cd`.
+        let mut c = crc;
+        let mut v = val;
+        let mut i = 0;
+        while i < 8 {
+            c ^= (v & 0xFF) as u32;
+            let mut b = 0;
+            while b < 8 {
+                let mask = (c & 1).wrapping_neg();
+                c = (c >> 1) ^ (0x82F6_3B78 & mask);
+                b += 1;
+            }
+            v >>= 8;
+            i += 1;
+        }
+        c
+    }
+}
+
+#[inline]
+fn crc32c_pair(crc: u32, lo: i32, hi: i32) -> u32 {
+    let packed = (lo as u32 as u64) | ((hi as u32 as u64) << 32);
+    crc32c_u64(crc, packed)
 }
 
 fn parse_bool(s: &str) -> Option<bool> {

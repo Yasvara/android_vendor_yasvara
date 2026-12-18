@@ -1,0 +1,12 @@
+{
+    global:
+        yasvara_data_*;
+        extern "C++" {
+            rildata::*;
+            getRadioDataModule*;
+            getIWlanModule*;
+        };
+
+    local:
+        *;
+};

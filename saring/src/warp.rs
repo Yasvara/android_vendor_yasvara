@@ -234,85 +234,36 @@ fn parse_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
         return None;
     }
     let mut out = [0u8; N];
-    let bytes = s.as_bytes();
-    for i in 0..N {
-        let hi = (bytes[2 * i] as char).to_digit(16)? as u8;
-        let lo = (bytes[2 * i + 1] as char).to_digit(16)? as u8;
-        out[i] = (hi << 4) | lo;
-    }
+    yasvara_hw::simd::hex_decode_neon(s.as_bytes(), &mut out)?;
     Some(out)
 }
 
 fn to_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0F) as usize] as char);
-    }
-    out
+    let mut buf = vec![0u8; bytes.len() * 2];
+    yasvara_hw::simd::hex_encode_neon(bytes, &mut buf);
+    // SAFETY: `hex_encode_neon` writes strictly lowercase ASCII hex digits.
+    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 #[cfg_attr(not(all(target_os = "android", feature = "netd")), allow(dead_code))]
 pub(crate) fn base64_encode(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let mut i = 0;
-    while i < input.len() {
-        let b0 = input[i] as u32;
-        let b1 = if i + 1 < input.len() { input[i + 1] as u32 } else { 0 };
-        let b2 = if i + 2 < input.len() { input[i + 2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        out.push(if i + 1 < input.len() {
-            TABLE[((triple >> 6) & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if i + 2 < input.len() {
-            TABLE[(triple & 0x3F) as usize] as char
-        } else {
-            '='
-        });
-        i += 3;
-    }
-    out
+    let cap = yasvara_hw::neon_ops::base64_encoded_len(input.len()).unwrap_or(0);
+    let mut buf = vec![0u8; cap];
+    let n = yasvara_hw::neon_ops::base64_encode(input, &mut buf);
+    buf.truncate(n);
+    // SAFETY: `yasvara_hw::neon_ops::base64_encode` emits strictly RFC 4648 ASCII bytes.
+    unsafe { String::from_utf8_unchecked(buf) }
 }
 
 #[cfg_attr(not(all(target_os = "android", feature = "netd")), allow(dead_code))]
 pub(crate) fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    fn val(b: u8) -> Option<u8> {
-        match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
     let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if bytes.is_empty() || bytes.len() % 4 != 0 {
         return None;
     }
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.chunks_exact(4) {
-        let a = val(chunk[0])? as u32;
-        let b = val(chunk[1])? as u32;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        let c = if pad2 { 0 } else { val(chunk[2])? as u32 };
-        let d = if pad3 { 0 } else { val(chunk[3])? as u32 };
-        let triple = (a << 18) | (b << 12) | (c << 6) | d;
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if !pad3 {
-            out.push((triple & 0xFF) as u8);
-        }
-    }
+    let mut out = vec![0u8; (bytes.len() / 4) * 3];
+    let n = yasvara_hw::neon_ops::base64_decode(&bytes, &mut out).ok()?;
+    out.truncate(n);
     Some(out)
 }
 

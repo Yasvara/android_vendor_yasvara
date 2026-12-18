@@ -20,18 +20,37 @@ inline pid_t get_tid() {
   return static_cast<pid_t>(syscall(SYS_gettid));
 }
 
-bool is_bypass_enabled() {
+// -1 = uncached, 0 = disabled, 1 = enabled
+std::atomic<int> g_bypass_cached{-1};
+
+inline bool is_bypass_enabled() {
+  const int cached = g_bypass_cached.load(std::memory_order_acquire);
+  if (__builtin_expect(cached >= 0, 1)) {
+    return cached != 0;
+  }
   const std::string prop = qtimutex::QtiMutexDefaults::getInstance().getPropertyName();
   if (prop.empty()) {
+    g_bypass_cached.store(0, std::memory_order_release);
     return false;
   }
   char val[PROPERTY_VALUE_MAX] = {};
   property_get(prop.c_str(), val, "");
-  return std::memcmp(val, "false", 6) == 0;
+  const bool bypass = (std::memcmp(val, "false", 6) == 0);
+  g_bypass_cached.store(bypass ? 1 : 0, std::memory_order_release);
+  return bypass;
 }
 
 inline bool is_debug_enabled() {
   return qtimutex::QtiMutexDefaults::getInstance().getDebugFlag();
+}
+
+inline void log_debug(const char* msg) {
+  if (__builtin_expect(is_debug_enabled(), 0)) {
+    auto dbg = qtimutex::QtiMutexDefaults::getInstance().getDebugLogger();
+    if (dbg) {
+      dbg(msg);
+    }
+  }
 }
 
 inline bool is_backtrace_enabled() {
@@ -126,7 +145,7 @@ QtiMutexDefaults::QtiMutexDefaults()
       debug_logger_([](std::string) {}),
       property_name_(),
       debug_flag_(false),
-      deadlock_debug_level_(DeadlockDebugLevel::DEFAULT) {}
+      deadlock_debug_level_(DeadlockDebugLevel::DISABLED) {}
 
 QtiMutexDefaults& QtiMutexDefaults::getInstance() {
   static QtiMutexDefaults instance;
@@ -151,6 +170,7 @@ void QtiMutexDefaults::setDefaultDebugLogger(std::function<void(std::string)> lo
 
 void QtiMutexDefaults::setPropertyName(std::string name) {
   property_name_ = std::move(name);
+  g_bypass_cached.store(-1, std::memory_order_release);
 }
 
 void QtiMutexDefaults::setDebugFlag(bool flag) {
@@ -324,22 +344,16 @@ void QtiRecursiveMutex::lock() {
     return;
   }
 
+  log_debug("Entering QtiRecursiveMutex::lock()");
+
   auto& defaults = QtiMutexDefaults::getInstance();
-  auto dbg = defaults.getDebugLogger();
-  auto dl_log = defaults.getDeadlockLogger();
-  auto dl_act = defaults.getDeadlockAction();
-
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiRecursiveMutex::lock()");
-  }
-
   if (mutex_.try_lock_for(defaults.getDeadlockTimeout())) {
     lock_count_.fetch_add(1, std::memory_order_acq_rel);
     if (is_backtrace_enabled() && holder_) {
       holder_->retrieveLockBacktrace();
     }
   } else {
-    if (dl_log) {
+    if (auto dl_log = defaults.getDeadlockLogger()) {
       dl_log("FAILURE - QtiRecursiveMutex timeout.");
     }
     if (is_backtrace_enabled() && holder_) {
@@ -347,14 +361,12 @@ void QtiRecursiveMutex::lock() {
       holder_->dump(os);
       defaults.releaseOutputStream(os);
     }
-    if (dl_act) {
+    if (auto dl_act = defaults.getDeadlockAction()) {
       dl_act();
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiRecursiveMutex::lock()");
-  }
+  log_debug("Exiting QtiRecursiveMutex::lock()");
 }
 
 bool QtiRecursiveMutex::try_lock() {
@@ -362,10 +374,7 @@ bool QtiRecursiveMutex::try_lock() {
     return mutex_.try_lock();
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiRecursiveMutex::try_lock()");
-  }
+  log_debug("Entering QtiRecursiveMutex::try_lock()");
 
   const bool acquired = mutex_.try_lock();
   if (acquired) {
@@ -375,10 +384,8 @@ bool QtiRecursiveMutex::try_lock() {
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg(acquired ? "Exiting QtiRecursiveMutex::try_lock() with return true"
-                 : "Exiting QtiRecursiveMutex::try_lock() with return false");
-  }
+  log_debug(acquired ? "Exiting QtiRecursiveMutex::try_lock() with return true"
+                     : "Exiting QtiRecursiveMutex::try_lock() with return false");
   return acquired;
 }
 
@@ -392,19 +399,14 @@ void QtiRecursiveMutex::unlock() {
     return;
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiRecursiveMutex::unlock()");
-  }
+  log_debug("Entering QtiRecursiveMutex::unlock()");
 
   if (is_backtrace_enabled() && holder_) {
     holder_->releaseLockBacktrace();
   }
   mutex_.unlock();
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiRecursiveMutex::unlock()");
-  }
+  log_debug("Exiting QtiRecursiveMutex::unlock()");
 }
 
 void QtiSharedMutex::lock() {
@@ -413,22 +415,16 @@ void QtiSharedMutex::lock() {
     return;
   }
 
+  log_debug("Entering QtiSharedMutex::lock()");
+
   auto& defaults = QtiMutexDefaults::getInstance();
-  auto dbg = defaults.getDebugLogger();
-  auto dl_log = defaults.getDeadlockLogger();
-  auto dl_act = defaults.getDeadlockAction();
-
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::lock()");
-  }
-
   if (mutex_.try_lock_for(defaults.getDeadlockTimeout())) {
     exclusive_lock_count_.fetch_add(1, std::memory_order_seq_cst);
     if (is_backtrace_enabled() && holder_) {
       holder_->retrieveLockBacktrace();
     }
   } else {
-    if (dl_log) {
+    if (auto dl_log = defaults.getDeadlockLogger()) {
       dl_log("FAILURE - QtiSharedMutex timeout.");
     }
     if (is_backtrace_enabled() && holder_) {
@@ -436,14 +432,12 @@ void QtiSharedMutex::lock() {
       holder_->dump(os);
       defaults.releaseOutputStream(os);
     }
-    if (dl_act) {
+    if (auto dl_act = defaults.getDeadlockAction()) {
       dl_act();
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiSharedMutex::lock()");
-  }
+  log_debug("Exiting QtiSharedMutex::lock()");
 }
 
 void QtiSharedMutex::lock_shared() {
@@ -452,21 +446,15 @@ void QtiSharedMutex::lock_shared() {
     return;
   }
 
+  log_debug("Entering QtiSharedMutex::lock_shared()");
+
   auto& defaults = QtiMutexDefaults::getInstance();
-  auto dbg = defaults.getDebugLogger();
-  auto dl_log = defaults.getDeadlockLogger();
-  auto dl_act = defaults.getDeadlockAction();
-
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::lock_shared()");
-  }
-
   if (mutex_.try_lock_shared_for(defaults.getDeadlockTimeout())) {
     if (is_backtrace_enabled() && holder_) {
       holder_->retrieveSharedLockBacktrace();
     }
   } else {
-    if (dl_log) {
+    if (auto dl_log = defaults.getDeadlockLogger()) {
       dl_log("FAILURE - QtiSharedMutex timeout.");
     }
     if (is_backtrace_enabled() && holder_) {
@@ -474,14 +462,12 @@ void QtiSharedMutex::lock_shared() {
       holder_->dump(os);
       defaults.releaseOutputStream(os);
     }
-    if (dl_act) {
+    if (auto dl_act = defaults.getDeadlockAction()) {
       dl_act();
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiSharedMutex::lock_shared()");
-  }
+  log_debug("Exiting QtiSharedMutex::lock_shared()");
 }
 
 bool QtiSharedMutex::try_lock() {
@@ -489,10 +475,7 @@ bool QtiSharedMutex::try_lock() {
     return mutex_.try_lock();
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::try_lock()");
-  }
+  log_debug("Entering QtiSharedMutex::try_lock()");
 
   const bool acquired = mutex_.try_lock();
   if (acquired) {
@@ -502,10 +485,8 @@ bool QtiSharedMutex::try_lock() {
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg(acquired ? "Exiting QtiSharedMutex::try_lock() with return true"
-                 : "Exiting QtiSharedMutex::try_lock() with return false");
-  }
+  log_debug(acquired ? "Exiting QtiSharedMutex::try_lock() with return true"
+                     : "Exiting QtiSharedMutex::try_lock() with return false");
   return acquired;
 }
 
@@ -514,10 +495,7 @@ bool QtiSharedMutex::try_lock_shared() {
     return mutex_.try_lock_shared();
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::try_lock_shared()");
-  }
+  log_debug("Entering QtiSharedMutex::try_lock_shared()");
 
   const bool acquired = mutex_.try_lock_shared();
   if (acquired) {
@@ -526,10 +504,8 @@ bool QtiSharedMutex::try_lock_shared() {
     }
   }
 
-  if (is_debug_enabled() && dbg) {
-    dbg(acquired ? "Exiting QtiSharedMutex::try_lock_shared() with return true"
-                 : "Exiting QtiSharedMutex::try_lock_shared() with return false");
-  }
+  log_debug(acquired ? "Exiting QtiSharedMutex::try_lock_shared() with return true"
+                     : "Exiting QtiSharedMutex::try_lock_shared() with return false");
   return acquired;
 }
 
@@ -543,19 +519,14 @@ void QtiSharedMutex::unlock() {
     return;
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::unlock()");
-  }
+  log_debug("Entering QtiSharedMutex::unlock()");
 
   if (is_backtrace_enabled() && holder_) {
     holder_->releaseLockBacktrace();
   }
   mutex_.unlock();
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiSharedMutex::unlock()");
-  }
+  log_debug("Exiting QtiSharedMutex::unlock()");
 }
 
 void QtiSharedMutex::unlock_shared() {
@@ -564,19 +535,14 @@ void QtiSharedMutex::unlock_shared() {
     return;
   }
 
-  auto dbg = QtiMutexDefaults::getInstance().getDebugLogger();
-  if (is_debug_enabled() && dbg) {
-    dbg("Entering QtiSharedMutex::unlock_shared()");
-  }
+  log_debug("Entering QtiSharedMutex::unlock_shared()");
 
   if (is_backtrace_enabled() && holder_) {
     holder_->releaseSharedLockBacktrace();
   }
   mutex_.unlock_shared();
 
-  if (is_debug_enabled() && dbg) {
-    dbg("Exiting QtiSharedMutex::unlock_shared()");
-  }
+  log_debug("Exiting QtiSharedMutex::unlock_shared()");
 }
 
 QtiShmMutex::QtiShmMutex() {

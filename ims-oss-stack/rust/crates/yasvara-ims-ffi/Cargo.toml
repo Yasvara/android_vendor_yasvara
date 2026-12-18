@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+
+[package]
+name = "yasvara-ims-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "C-ABI staticlib bridge combining yasvara-sip and yasvara-rtp for imsdaemon_yasvara AF_UNIX IPC"
+
+[lib]
+name = "yasvara_ims_ffi"
+crate-type = ["rlib", "staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+yasvara-sip = { path = "../yasvara-sip" }
+yasvara-rtp = { path = "../yasvara-rtp" }

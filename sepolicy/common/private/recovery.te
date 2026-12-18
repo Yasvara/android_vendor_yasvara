@@ -30,4 +30,8 @@ allowxperm recovery block_device:blk_file ioctl { HDIO_GETGEO BLKGETSIZE };
 
 # Read fbe encryption info
 r_dir_file(recovery, unencrypted_data_file)
+
+# Pasang / Pulih recovery metadata & OTA state
+allow recovery pasang_metadata_file:dir create_dir_perms;
+allow recovery pasang_metadata_file:file create_file_perms;
 ')

@@ -1,0 +1,30 @@
+//
+// Copyright (C) 2026 The Yasvara Project
+//
+// SPDX-License-Identifier: Apache-2.0
+//
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libqcrilNrLogger_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqcrilNrLogger",
+    overrides: ["libqcrilNrLogger"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "QcrilLogger.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-std=c++20",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}

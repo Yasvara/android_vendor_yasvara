@@ -1,0 +1,40 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+soong_namespace {
+    imports: [
+        "vendor/xiaomi/onyx",
+    ],
+}
+
+cc_binary {
+    name: "vendor.qti.hardware.alarm-service_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "vendor.qti.hardware.alarm-service",
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    overrides: [
+        "vendor.qti.hardware.alarm-service",
+    ],
+    init_rc: [
+        "vendor.qti.hardware.alarm-service.rc",
+    ],
+    vintf_fragments: [
+        "vendor.qti.hardware.alarm.xml",
+    ],
+    srcs: [
+        "service.cpp",
+    ],
+    local_include_dirs: [
+        "include",
+    ],
+    cpp_std: "c++20",
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+        "vendor.qti.hardware.alarm-V1-ndk",
+    ],
+}

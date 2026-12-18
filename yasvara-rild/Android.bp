@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_rild_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_rild_rs",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_rild_test",
+    crate_name: "yasvara_rild_rs",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "libyasvara_hw",
+    ],
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "yasvara_rild",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    init_rc: ["yasvara_rild.rc"],
+    vintf_fragments: ["vintf/android.hardware.radio.yasvara.xml"],
+    srcs: [
+        "cpp/main.cpp",
+        "cpp/radio_modem_service.cpp",
+        "cpp/radio_sim_service.cpp",
+        "cpp/radio_config_service.cpp",
+        "cpp/radio_network_service.cpp",
+        "cpp/radio_data_service.cpp",
+        "cpp/radio_voice_service.cpp",
+        "cpp/radio_messaging_service.cpp",
+        "cpp/radio_ims_service.cpp",
+    ],
+    static_libs: [
+        "libyasvara_rild_rs",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+        "android.hardware.radio-V5-ndk",
+        "android.hardware.radio.modem-V5-ndk",
+        "android.hardware.radio.sim-V5-ndk",
+        "android.hardware.radio.config-V5-ndk",
+        "android.hardware.radio.network-V5-ndk",
+        "android.hardware.radio.data-V5-ndk",
+        "android.hardware.radio.voice-V5-ndk",
+        "android.hardware.radio.messaging-V5-ndk",
+        "android.hardware.radio.ims-V4-ndk",
+    ],
+    cflags: [
+        "-Wno-deprecated-declarations",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

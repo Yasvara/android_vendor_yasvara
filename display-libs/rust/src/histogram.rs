@@ -17,6 +17,29 @@ pub unsafe extern "C" fn yas_hist_accum_saturating(
     }
     let dst = core::slice::from_raw_parts_mut(bins, HIST_BINS);
     let src = core::slice::from_raw_parts(data, HIST_BINS);
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if delta_ms <= u32::MAX as u64 {
+        use core::arch::aarch64::{
+            vdup_n_u32, vget_high_u32, vget_low_u32, vld1q_u32, vld1q_u64, vmull_u32, vqaddq_u64,
+            vst1q_u64,
+        };
+        let vdelta = vdup_n_u32(delta_ms as u32);
+        let mut i = 0usize;
+        // 4 bins per iteration: u32 * u32 -> exact u64 (never overflows u64), then hardware vqaddq_u64.
+        while i < HIST_BINS {
+            let s = vld1q_u32(src.as_ptr().add(i));
+            let lo_inc = vmull_u32(vget_low_u32(s), vdelta);
+            let hi_inc = vmull_u32(vget_high_u32(s), vdelta);
+            let d0 = vld1q_u64(dst.as_ptr().add(i));
+            let d1 = vld1q_u64(dst.as_ptr().add(i + 2));
+            vst1q_u64(dst.as_mut_ptr().add(i), vqaddq_u64(d0, lo_inc));
+            vst1q_u64(dst.as_mut_ptr().add(i + 2), vqaddq_u64(d1, hi_inc));
+            i += 4;
+        }
+        return;
+    }
+
     for i in 0..HIST_BINS {
         let inc = (src[i] as u64).saturating_mul(delta_ms);
         dst[i] = dst[i].saturating_add(inc);
@@ -34,6 +57,28 @@ pub unsafe extern "C" fn yas_hist_accum_wrapping(
     }
     let dst = core::slice::from_raw_parts_mut(bins, HIST_BINS);
     let src = core::slice::from_raw_parts(data, HIST_BINS);
+
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if delta_ms <= u32::MAX as u64 {
+        use core::arch::aarch64::{
+            vaddq_u64, vdup_n_u32, vget_high_u32, vget_low_u32, vld1q_u32, vld1q_u64, vmull_u32,
+            vst1q_u64,
+        };
+        let vdelta = vdup_n_u32(delta_ms as u32);
+        let mut i = 0usize;
+        while i < HIST_BINS {
+            let s = vld1q_u32(src.as_ptr().add(i));
+            let lo_inc = vmull_u32(vget_low_u32(s), vdelta);
+            let hi_inc = vmull_u32(vget_high_u32(s), vdelta);
+            let d0 = vld1q_u64(dst.as_ptr().add(i));
+            let d1 = vld1q_u64(dst.as_ptr().add(i + 2));
+            vst1q_u64(dst.as_mut_ptr().add(i), vaddq_u64(d0, lo_inc));
+            vst1q_u64(dst.as_mut_ptr().add(i + 2), vaddq_u64(d1, hi_inc));
+            i += 4;
+        }
+        return;
+    }
+
     for i in 0..HIST_BINS {
         dst[i] = dst[i].wrapping_add((src[i] as u64).wrapping_mul(delta_ms));
     }

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 
-// Yasvara Spec 0 Touch Stack for SM8735 (Onyx).
+// Yasvara Touch Stack for SM8735 (Onyx).
 // Replaces:
 //   1. `/odm/bin/hw/vendor.xiaomi.hw.touchfeature-service` (AIDL ITouchFeature V1)
 //   2. `/odm/lib64/sensors.touch.detect.so` (HIDL Sensors 2.0 SubHAL)
@@ -14,8 +14,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_touch_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     device_specific: true,
-    edition: "2021",
     crate_name: "yasvara_touch",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -24,12 +24,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -41,16 +35,24 @@ rust_test_host {
     test_suites: ["general-tests"],
 }
 
+prebuilt_etc_xml {
+    name: "vendor.yasvara.touch.xml",
+    owner: "yasvara",
+    src: "aidl/vendor.yasvara.touch.xml",
+    filename_from_src: true,
+    sub_dir: "vintf/manifest",
+    device_specific: true,
+}
+
 cc_binary {
     name: "vendor.xiaomi.hw.touchfeature-service_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "vendor.xiaomi.hw.touchfeature-service",
     overrides: ["vendor.xiaomi.hw.touchfeature-service"],
+    required: ["vendor.yasvara.touch.xml"],
     device_specific: true,
     relative_install_path: "hw",
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/yasvara_touchfeature_service.cpp",
     ],
@@ -63,24 +65,17 @@ cc_binary {
         "libdl",
         "liblog",
         "vendor.xiaomi.hw.touchfeature-V1-ndk",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
+        "vendor.yasvara.touch-V1-ndk",
     ],
 }
 
 cc_library_shared {
     name: "sensors.touch.detect_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "sensors.touch.detect",
     overrides: ["sensors.touch.detect"],
     device_specific: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/yasvara_touch_subhal.cpp",
     ],
@@ -97,11 +92,5 @@ cc_library_shared {
         "libhidlbase",
         "liblog",
         "libutils",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

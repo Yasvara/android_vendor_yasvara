@@ -15,19 +15,10 @@ pub mod nci;
 pub mod tag;
 pub mod vault;
 
-/// IEEE 802.3 CRC-32 (polynomial 0xEDB88320, reflected). Pure const-friendly bit loop,
-/// zero static tables to keep binary footprint tiny while remaining sub-microsecond.
+/// IEEE 802.3 CRC-32 (polynomial `0xEDB88320`, reflected), delegated to `yasvara_hw::simd::crc32_hw`.
 #[inline]
 pub fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
+    yasvara_hw::simd::crc32_hw(0, data)
 }
 
 /// ISO 14443-3A 4-byte UID Block Check Character (XOR of all 4 UID bytes).
@@ -79,9 +70,36 @@ pub fn hex_decode(input: &str) -> Option<Vec<u8>> {
 pub fn hex_encode_into(bytes: &[u8], out: &mut [u8]) -> usize {
     const LUT: &[u8; 16] = b"0123456789ABCDEF";
     let count = bytes.len().min(out.len() / 2);
-    for (i, &b) in bytes[..count].iter().enumerate() {
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Safety: NEON is mandatory on AArch64; `i + 16 <= count` guarantees
+        // `bytes[i..i+16]` and `out[i*2..i*2+32]` are strictly in bounds.
+        unsafe {
+            use core::arch::aarch64::{
+                vandq_u8, vdupq_n_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8, vzip1q_u8,
+                vzip2q_u8,
+            };
+            let lut = vld1q_u8(LUT.as_ptr());
+            let mask = vdupq_n_u8(0x0F);
+            while i + 16 <= count {
+                let v = vld1q_u8(bytes.as_ptr().add(i));
+                let hi = vqtbl1q_u8(lut, vshrq_n_u8::<4>(v));
+                let lo = vqtbl1q_u8(lut, vandq_u8(v, mask));
+                let out_ptr = out.as_mut_ptr().add(i * 2);
+                vst1q_u8(out_ptr, vzip1q_u8(hi, lo));
+                vst1q_u8(out_ptr.add(16), vzip2q_u8(hi, lo));
+                i += 16;
+            }
+        }
+    }
+
+    while i < count {
+        let b = bytes[i];
         out[i * 2] = LUT[(b >> 4) as usize];
         out[i * 2 + 1] = LUT[(b & 0x0F) as usize];
+        i += 1;
     }
     count * 2
 }

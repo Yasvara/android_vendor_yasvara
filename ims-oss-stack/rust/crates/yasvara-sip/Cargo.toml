@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+
+[package]
+name = "yasvara-sip"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency, no_std+alloc Rust SIP/SDP signaling crate for Yasvara OSS VoLTE & ViLTE (IMS)"
+
+[lib]
+name = "yasvara_sip"
+path = "src/lib.rs"
+
+[dependencies]
+yasvara_hw = { path = "../../../../yasvara-hw/rust" }

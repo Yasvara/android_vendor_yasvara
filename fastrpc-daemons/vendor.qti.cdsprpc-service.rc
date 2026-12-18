@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+
+service vendor.cdsprpcd /vendor/bin/cdsprpcd rootpd cdsp
+    class late_start
+    user system
+    group system
+
+on property:vendor.fastrpc.disable.cdsprpcd.daemon=1
+    stop vendor.cdsprpcd

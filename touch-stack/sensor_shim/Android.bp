@@ -1,0 +1,26 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara OSS ABI-compatible shim for `/odm/lib64/libtouchreport_sensor.so`.
+// Eliminates the proprietary TensorFlow Lite runtime (`libtensorflowlite_touch_c.so`)
+// and its `.tflite` model dependencies while preserving full symbol and vtable ABI
+// compatibility with stock `libtouchreport.so`.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_shared {
+    name: "libtouchreport_sensor_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libtouchreport_sensor",
+    overrides: ["libtouchreport_sensor"],
+    device_specific: true,
+    compile_multilib: "64",
+    srcs: [
+        "libtouchreport_sensor.cpp",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+}

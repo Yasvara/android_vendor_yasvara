@@ -19,42 +19,58 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug)]
-pub struct PulihDmExtent {
-    pub logical_sector: u64,
-    pub num_sectors: u64,
-    pub physical_sector: u64,
-    pub target_type: u32,
-}
-
-#[cfg(target_os = "android")]
-extern "C" {
-    fn pulih_dm_map_ro(
-        dm_name: *const std::ffi::c_char,
-        super_path: *const std::ffi::c_char,
-        extents: *const PulihDmExtent,
-        num_extents: u32,
-    ) -> i32;
-    fn pulih_dm_remove(dm_name: *const std::ffi::c_char) -> i32;
-}
+pub use pulih_sys::dm::DmExtent as PulihDmExtent;
 
 const SUPER_CANDIDATES: &[&str] = &[
     "/dev/block/by-name/super",
     "/dev/block/bootdevice/by-name/super",
 ];
 
-/// Detect active A/B slot suffix (`"_a"` or `"_b"`) from `/proc/cmdline`.
+/// Parse `androidboot.slot_suffix = "_a"` / `"_b"` from `/proc/bootconfig` content.
+pub fn parse_slot_suffix_from_bootconfig(content: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() == "androidboot.slot_suffix" {
+            let val = rhs.trim().trim_matches('"').trim_matches('\'').trim();
+            if val == "_a" || val == "_b" {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Detect active A/B slot suffix (`"_a"` or `"_b"`) from `/proc/bootconfig`
+/// (Android 12+ / GKI 6.12), `/proc/cmdline`, or `getprop ro.boot.slot_suffix`.
 pub fn detect_active_slot_suffix() -> String {
+    if let Ok(bc) = fs::read_to_string("/proc/bootconfig") {
+        if let Some(s) = parse_slot_suffix_from_bootconfig(&bc) {
+            return s;
+        }
+    }
     if let Ok(cmd) = fs::read_to_string("/proc/cmdline") {
         if let Some(tok) = cmd
             .split_whitespace()
             .find(|t| t.starts_with("androidboot.slot_suffix="))
         {
-            let s = tok.trim_start_matches("androidboot.slot_suffix=");
+            let s = tok
+                .trim_start_matches("androidboot.slot_suffix=")
+                .trim_matches('"');
             if s == "_a" || s == "_b" {
                 return s.to_string();
             }
+        }
+    }
+    if let Ok(out) = Command::new("/system/bin/getprop")
+        .arg("ro.boot.slot_suffix")
+        .output()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s == "_a" || s == "_b" {
+            return s;
         }
     }
     "_a".to_string()
@@ -139,20 +155,7 @@ pub fn map_super_partition_ro(part_name: &str, active_slot_suffix: &str) -> Resu
 
     #[cfg(target_os = "android")]
     {
-        use std::ffi::CString;
-        let cname = CString::new(part_name).map_err(|_| "invalid dm name")?;
-        let csuper = CString::new(super_path.as_str()).map_err(|_| "invalid super path")?;
-        let rc = unsafe {
-            pulih_dm_map_ro(
-                cname.as_ptr(),
-                csuper.as_ptr(),
-                dm_extents.as_ptr(),
-                dm_extents.len() as u32,
-            )
-        };
-        if rc != 0 {
-            return Err(format!("dm-linear map '{part_name}' failed (errno={rc})"));
-        }
+        pulih_sys::dm::dm_map_ro(part_name, &super_path, &dm_extents)?;
         Ok(mapper_node)
     }
     #[cfg(not(target_os = "android"))]
@@ -165,41 +168,88 @@ pub fn map_super_partition_ro(part_name: &str, active_slot_suffix: &str) -> Resu
 /// Remove a read-only `dm-linear` device cleanly after unmounting.
 pub fn remove_dm_device(part_name: &str) {
     #[cfg(target_os = "android")]
-    if let Ok(cname) = std::ffi::CString::new(part_name) {
-        unsafe {
-            let _ = pulih_dm_remove(cname.as_ptr());
-        }
+    {
+        let _ = pulih_sys::dm::dm_remove(part_name);
     }
     #[cfg(not(target_os = "android"))]
     let _ = part_name;
 }
 
-/// Check if `mountpoint` is already mounted according to `/proc/mounts`.
-pub fn is_mounted(mountpoint: &str) -> bool {
-    fs::read_to_string("/proc/mounts")
-        .map(|s| {
-            s.lines().any(|line| {
-                line.split_whitespace()
-                    .nth(1)
-                    .map(|mp| mp == mountpoint)
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
+/// Parse `/proc/mounts` content and return the active (last) mounted source
+/// device for `mountpoint`, if mounted.
+pub fn parse_mounted_source(proc_mounts: &str, mountpoint: &str) -> Option<String> {
+    let mut found = None;
+    for line in proc_mounts.lines() {
+        let mut cols = line.split_whitespace();
+        let Some(src) = cols.next() else {
+            continue;
+        };
+        let Some(mp) = cols.next() else {
+            continue;
+        };
+        if mp == mountpoint {
+            found = Some(src.to_string());
+        }
+    }
+    found
 }
 
-/// Map and mount a dynamic partition (e.g. `part_base = "vendor_dlkm"`, `slot = "_a"`)
+/// Return the currently mounted source device for `mountpoint` from `/proc/mounts`.
+pub fn mounted_source_for(mountpoint: &str) -> Option<String> {
+    let content = fs::read_to_string("/proc/mounts").ok()?;
+    parse_mounted_source(&content, mountpoint)
+}
+
+/// Check if `mountpoint` is already mounted according to `/proc/mounts`.
+pub fn is_mounted(mountpoint: &str) -> bool {
+    mounted_source_for(mountpoint).is_some()
+}
+
+/// Returns `true` if a `/proc/mounts` source device matches the expected
+/// dynamic partition name (slotted `full_name` like `vendor_dlkm_b` or
+/// unslotted fallback `part_base` like `vendor_dlkm`).
+pub fn mount_source_matches_partition(src: &str, full_name: &str, part_base: &str) -> bool {
+    let base = Path::new(src)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| src.to_string());
+    base == full_name || base == part_base
+}
+
+/// Map and mount a dynamic partition (e.g. `part_base = "vendor_dlkm"`, `slot = "_b"`)
 /// read-only at `mountpoint`. Returns `Ok(true)` if freshly mounted by this call,
-/// or `Ok(false)` if already mounted.
+/// or `Ok(false)` if the requested slot's partition is already mounted there.
+///
+/// If `mountpoint` currently holds a stale or wrong-slot mount (e.g. `vendor_a`
+/// mounted when `vendor_b` is requested), it is cleanly unmounted first before
+/// mapping and mounting the requested active slot.
 pub fn mount_super_ro(
     part_base: &str,
     active_slot_suffix: &str,
     mountpoint: &str,
 ) -> Result<bool, String> {
-    if is_mounted(mountpoint) {
-        return Ok(false);
-    }
     let full_name = format!("{part_base}{active_slot_suffix}");
+    if let Some(current_src) = mounted_source_for(mountpoint) {
+        if mount_source_matches_partition(&current_src, &full_name, part_base) {
+            return Ok(false);
+        }
+        // Stale or wrong-slot mount on this mountpoint — unmount before remounting active slot.
+        let unmounted = Command::new("/system/bin/umount")
+            .arg(mountpoint)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !unmounted {
+            let _ = Command::new("/system/bin/umount")
+                .args(["-l", mountpoint])
+                .status();
+        }
+        if let Some(old_dm) = current_src.strip_prefix("/dev/block/mapper/") {
+            if !old_dm.is_empty() && old_dm != full_name {
+                remove_dm_device(old_dm);
+            }
+        }
+    }
     let dev = map_super_partition_ro(&full_name, active_slot_suffix)
         .or_else(|_| map_super_partition_ro(part_base, active_slot_suffix))?;
     let _ = fs::create_dir_all(mountpoint);
@@ -215,6 +265,19 @@ pub fn mount_super_ro(
         }
     }
     Err(format!("mount -o ro {dev_s} -> {mountpoint} failed (erofs/ext4)"))
+}
+
+/// Default read-only mountpoint for the active slot's `system_<slot>` dynamic partition.
+pub const SYSTEM_RO_MOUNT: &str = "/mnt/system_ro";
+
+/// Safely locate the active slot's `system_<slot>` (`system_b`/`system_a`, falling back
+/// to unslotted `system`) in `super` via `dm-linear` (or an existing
+/// `/dev/block/mapper/system_<slot>` node) and mount it read-only (`MS_RDONLY` via `-o ro`,
+/// with `erofs`/`ext4` auto-detect) at `/mnt/system_ro`.
+pub fn ensure_system_ro_mounted() -> Result<PathBuf, String> {
+    let suf = detect_active_slot_suffix();
+    mount_super_ro("system", &suf, SYSTEM_RO_MOUNT)?;
+    Ok(PathBuf::from(SYSTEM_RO_MOUNT))
 }
 
 /// Normalize a Linux kernel module name (`foo-bar.ko` / `/path/foo-bar.ko` -> `"foo_bar"`).
@@ -293,6 +356,29 @@ pub fn resolve_load_order(
     out
 }
 
+/// Resolve a module path from `modules.dep`, preferring `mod_dirs` (in priority
+/// order by basename) BEFORE falling back to the literal `raw_path`.
+///
+/// This prevents loading stale `.ko` files from `/vendor_dlkm/lib/modules/`
+/// (embedded as absolute paths inside `modules.dep`) when the active slot is
+/// mounted at `/mnt/vendor_dlkm_ro/lib/modules/`.
+pub fn resolve_module_path(raw_path: &str, mod_dirs: &[&Path]) -> Option<PathBuf> {
+    if let Some(fname) = Path::new(raw_path).file_name() {
+        for dir in mod_dirs {
+            let cand = dir.join(fname);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    let direct = PathBuf::from(raw_path);
+    if direct.exists() {
+        Some(direct)
+    } else {
+        None
+    }
+}
+
 /// Resolve all missing dependencies from `modules.dep` across `mod_dirs` and `insmod`
 /// them in dependency order, finally loading `target_ko`.
 pub fn load_module_with_deps(target_ko: &str, mod_dirs: &[&Path]) -> Result<(), String> {
@@ -332,30 +418,20 @@ pub fn load_module_with_deps(target_ko: &str, mod_dirs: &[&Path]) -> Result<(), 
     }
 
     let mut current_loaded = loaded;
+    let mut first_dep_err: Option<String> = None;
     for raw_path in order {
         let key = normalize_mod_name(&raw_path);
         if current_loaded.contains(&key) {
             continue;
         }
-        // Resolve path: absolute path first, else look up basename across mod_dirs
-        let mut resolved = PathBuf::from(&raw_path);
-        if !resolved.exists() {
-            if let Some(fname) = Path::new(&raw_path).file_name() {
-                for dir in mod_dirs {
-                    let cand = dir.join(fname);
-                    if cand.exists() {
-                        resolved = cand;
-                        break;
-                    }
-                }
-            }
-        }
-        if !resolved.exists() {
+        // Resolve basename inside `mod_dirs` FIRST so active-slot `/mnt/vendor_dlkm_ro`
+        // always overrides literal `/vendor_dlkm/...` paths embedded in modules.dep!
+        let Some(resolved) = resolve_module_path(&raw_path, mod_dirs) else {
             if key == target_key {
-                return Err(format!("target module missing: {}", resolved.display()));
+                return Err(format!("target module missing: {raw_path}"));
             }
             continue;
-        }
+        };
 
         let output = Command::new("/system/bin/insmod")
             .arg(&resolved)
@@ -366,30 +442,40 @@ pub fn load_module_with_deps(target_ko: &str, mod_dirs: &[&Path]) -> Result<(), 
         } else {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             // Ignore EEXIST ("File exists") if built-in or already loaded under alias
-            if !stderr.contains("File exists") && key == target_key {
-                return Err(format!(
-                    "insmod {} failed: {}",
-                    resolved.display(),
-                    if stderr.is_empty() {
-                        format!("exit {:?}", output.status.code())
-                    } else {
-                        stderr
-                    }
-                ));
+            if !stderr.contains("File exists") {
+                let err_msg = if stderr.is_empty() {
+                    format!("exit {:?}", output.status.code())
+                } else {
+                    stderr
+                };
+                if key == target_key {
+                    let dep_note = first_dep_err
+                        .as_deref()
+                        .map(|d| format!(" (first dep error: {d})"))
+                        .unwrap_or_default();
+                    return Err(format!(
+                        "insmod {} failed: {}{dep_note}",
+                        resolved.display(),
+                        err_msg
+                    ));
+                } else if first_dep_err.is_none() {
+                    first_dep_err = Some(format!("{}: {err_msg}", resolved.display()));
+                }
             }
         }
     }
     Ok(())
 }
 
-/// Symlink matching firmware files/directories from `src_dir` into `/lib/firmware`
-/// so kernel Direct Firmware Loader finds Adreno GMU/SQE/AQE & WCN7750 firmware.
-pub fn expose_firmware_by_prefix(src_dir: &Path, prefixes: &[&str]) -> usize {
+/// Symlink matching firmware files/directories from `src_dir` into `dst_dir`
+/// so kernel Direct Firmware Loader finds Adreno GMU/SQE/AQE/ZAP & WCN7750 firmware.
+/// Replaces stale or dangling symlinks pointing elsewhere.
+pub fn expose_firmware_into_dir(src_dir: &Path, dst_dir: &Path, prefixes: &[&str]) -> usize {
     let mut linked = 0usize;
     let Ok(rd) = fs::read_dir(src_dir) else {
         return 0;
     };
-    let _ = fs::create_dir_all("/lib/firmware");
+    let _ = fs::create_dir_all(dst_dir);
     for ent in rd.flatten() {
         let p = ent.path();
         let Some(name) = p.file_name() else {
@@ -397,13 +483,29 @@ pub fn expose_firmware_by_prefix(src_dir: &Path, prefixes: &[&str]) -> usize {
         };
         let ns = name.to_string_lossy().to_ascii_lowercase();
         if prefixes.iter().any(|pref| ns.contains(pref)) {
-            let dst = Path::new("/lib/firmware").join(name);
-            if !dst.exists() && std::os::unix::fs::symlink(&p, &dst).is_ok() {
+            let dst = dst_dir.join(name);
+            if let Ok(meta) = fs::symlink_metadata(&dst) {
+                if meta.file_type().is_symlink() {
+                    if fs::read_link(&dst).ok().as_deref() == Some(p.as_path()) && dst.exists() {
+                        continue;
+                    }
+                    let _ = fs::remove_file(&dst);
+                } else {
+                    continue;
+                }
+            }
+            if std::os::unix::fs::symlink(&p, &dst).is_ok() {
                 linked += 1;
             }
         }
     }
     linked
+}
+
+/// Symlink matching firmware files/directories from `src_dir` into `/lib/firmware`
+/// so kernel Direct Firmware Loader finds Adreno GMU/SQE/AQE & WCN7750 firmware.
+pub fn expose_firmware_by_prefix(src_dir: &Path, prefixes: &[&str]) -> usize {
+    expose_firmware_into_dir(src_dir, Path::new("/lib/firmware"), prefixes)
 }
 
 #[cfg(test)]
@@ -443,5 +545,86 @@ mod tests {
         assert!(idx_pre < idx_icnss);
         assert!(idx_icnss < idx_wlan);
         assert!(idx_rfkill < idx_wlan);
+    }
+
+    #[test]
+    fn parses_slot_suffix_from_android_bootconfig() {
+        let bc = "androidboot.hardware = \"qcom\"\nandroidboot.slot_suffix = \"_b\"\nandroidboot.vbmeta.device_state = \"unlocked\"\n";
+        assert_eq!(parse_slot_suffix_from_bootconfig(bc).as_deref(), Some("_b"));
+        assert_eq!(
+            parse_slot_suffix_from_bootconfig("androidboot.slot_suffix=\"_a\"").as_deref(),
+            Some("_a")
+        );
+        assert_eq!(parse_slot_suffix_from_bootconfig("androidboot.slot_suffix = \"_c\""), None);
+    }
+
+    #[test]
+    fn detects_wrong_slot_mount_source_and_prefers_mod_dirs_over_stale_dep_paths() {
+        let mounts = "\
+/dev/block/mapper/vendor_a /mnt/vendor_ro erofs ro 0 0
+/dev/block/mapper/vendor_dlkm_a /vendor_dlkm erofs ro 0 0
+/dev/block/mapper/vendor_dlkm_b /mnt/vendor_dlkm_ro erofs ro 0 0
+";
+        assert_eq!(
+            parse_mounted_source(mounts, "/mnt/vendor_ro").as_deref(),
+            Some("/dev/block/mapper/vendor_a")
+        );
+        assert!(!mount_source_matches_partition(
+            "/dev/block/mapper/vendor_a",
+            "vendor_b",
+            "vendor"
+        ));
+        assert!(mount_source_matches_partition(
+            "/dev/block/mapper/vendor_dlkm_b",
+            "vendor_dlkm_b",
+            "vendor_dlkm"
+        ));
+
+        // Verify resolve_module_path prefers mod_dirs (/mnt/vendor_dlkm_ro) over literal
+        // /vendor_dlkm/... paths embedded in modules.dep even when the stale path exists!
+        let tmp = std::env::temp_dir().join(format!("pulih_moddir_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let stale_dir = tmp.join("stale_vendor_dlkm");
+        let active_dir = tmp.join("active_vendor_dlkm_ro");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::create_dir_all(&active_dir).unwrap();
+        let stale_ko = stale_dir.join("msm_kgsl.ko");
+        let active_ko = active_dir.join("msm_kgsl.ko");
+        fs::write(&stale_ko, b"slot_a").unwrap();
+        fs::write(&active_ko, b"slot_b").unwrap();
+
+        let resolved = resolve_module_path(&stale_ko.to_string_lossy(), &[active_dir.as_path()])
+            .expect("must resolve active module");
+        assert_eq!(resolved, active_ko);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn recognizes_system_ro_mountpoint_and_slot_matching() {
+        assert_eq!(SYSTEM_RO_MOUNT, "/mnt/system_ro");
+        let mounts = "\
+/dev/block/mapper/system_b /mnt/system_ro erofs ro 0 0
+/dev/block/mapper/vendor_b /mnt/vendor_ro erofs ro 0 0
+";
+        assert_eq!(
+            parse_mounted_source(mounts, SYSTEM_RO_MOUNT).as_deref(),
+            Some("/dev/block/mapper/system_b")
+        );
+        assert!(mount_source_matches_partition(
+            "/dev/block/mapper/system_b",
+            "system_b",
+            "system"
+        ));
+        assert!(mount_source_matches_partition(
+            "/dev/block/mapper/system",
+            "system_b",
+            "system"
+        ));
+        assert!(!mount_source_matches_partition(
+            "/dev/block/mapper/system_a",
+            "system_b",
+            "system"
+        ));
     }
 }

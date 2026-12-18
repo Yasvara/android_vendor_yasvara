@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 
-//! Yasvara Spec 0 Touch Core (`#![no_std]`, zero heap allocation).
+//! Yasvara Touch Core (`#![no_std]`, zero heap allocation).
 //! Provides FFI primitives for both `vendor.xiaomi.hw.touchfeature-service`
 //! (AIDL ITouchFeature V1) and `sensors.touch.detect.so` (HIDL Sensors 2.0 SubHAL).
 
 #![cfg_attr(feature = "standalone", no_std)]
+#![allow(clippy::missing_safety_doc)]
 
 mod feature;
 mod palm;
@@ -88,8 +89,51 @@ pub unsafe extern "C" fn yas_touch_extract_mode_values(
 }
 
 #[no_mangle]
+pub extern "C" fn yas_touch_is_yasvara_mode(mode: i32) -> i32 {
+    if uapi::is_yasvara_mode(mode) { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn yas_touch_validate_mode_value(mode: i32, value: i32) -> i32 {
+    if uapi::validate_yasvara_mode_value(mode, value) {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_touch_yasvara_mode_meta(
+    mode: i32,
+    out_def: *mut i32,
+    out_min: *mut i32,
+    out_max: *mut i32,
+) -> i32 {
+    match uapi::yasvara_mode_bounds(mode) {
+        Some((def_v, min_v, max_v)) => {
+            if !out_def.is_null() {
+                *out_def = def_v;
+            }
+            if !out_min.is_null() {
+                *out_min = min_v;
+            }
+            if !out_max.is_null() {
+                *out_max = max_v;
+            }
+            1
+        }
+        None => 0,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn yas_touch_feature_reset() {
     (*addr_of_mut!(FEATURE_ENGINE)).reset();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_touch_feature_invalidate_mode(touch_id: i32, mode: i32) {
+    (*addr_of_mut!(FEATURE_ENGINE)).invalidate_mode(touch_id, mode);
 }
 
 #[no_mangle]
@@ -144,6 +188,20 @@ pub unsafe extern "C" fn yas_touch_feature_get_package(out_buf: *mut u8, out_cap
     }
     let out = slice::from_raw_parts_mut(out_buf, out_cap);
     (*addr_of_mut!(FEATURE_ENGINE)).get_package(out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yas_touch_feature_get_mode_string(
+    touch_id: i32,
+    mode: i32,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_buf.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let out = slice::from_raw_parts_mut(out_buf, out_cap);
+    (*addr_of_mut!(FEATURE_ENGINE)).get_mode_string(touch_id, mode, out)
 }
 
 #[no_mangle]
@@ -247,19 +305,141 @@ mod tests {
         assert_eq!(eng.lookup_mode(0, uapi::MODE_PANEL_ORIENTATION), Some(2));
         assert_eq!(eng.lookup_mode(0, 99), None);
 
-        let mut out = [0u8; 64];
-        let n = eng.set_package(0, uapi::MODE_GAMETURBO_PACKAGE, b"com.miHoYo.GenshinImpact\n", &mut out);
+        // Bug 4: invalidate_mode clears cached mode value without affecting other modes.
+        eng.record_mode(0, uapi::MODE_GAME, 1);
+        eng.invalidate_mode(0, uapi::MODE_PANEL_ORIENTATION);
+        assert_eq!(eng.lookup_mode(0, uapi::MODE_PANEL_ORIENTATION), None);
+        assert_eq!(eng.lookup_mode(0, uapi::MODE_GAME), Some(1));
+
+        // Bug 3: mode 10100 sanitizes package name; mode 1097 preserves structured payload
+        // in its own buffer without colliding with mode 10100.
+        let mut out = [0u8; 256];
+        let n = eng.set_package(
+            0,
+            uapi::MODE_GAMETURBO_PACKAGE,
+            b"com.miHoYo.GenshinImpact\n",
+            &mut out,
+        );
         assert_eq!(&out[..n], b"com.miHoYo.GenshinImpact");
+
+        let area_payload = b"{\"rect\":[0,0,1080,2400]};edge=1,2";
+        let n_area = eng.set_package(0, uapi::MODE_APP_AREA_INFO, area_payload, &mut out);
+        assert_eq!(&out[..n_area], area_payload);
+
+        // Verify mode 10100 was not clobbered by mode 1097.
+        let n_pkg_get = eng.get_package(&mut out);
+        assert_eq!(&out[..n_pkg_get], b"com.miHoYo.GenshinImpact");
+        let n_area_get = eng.get_mode_string(0, uapi::MODE_APP_AREA_INFO, &mut out);
+        assert_eq!(&out[..n_area_get], area_payload);
+
+        // Invalidating mode 1097 clears only its string slot.
+        eng.invalidate_mode(0, uapi::MODE_APP_AREA_INFO);
+        assert_eq!(eng.get_mode_string(0, uapi::MODE_APP_AREA_INFO, &mut out), 0);
+        assert_eq!(eng.get_package(&mut out), b"com.miHoYo.GenshinImpact".len());
     }
 
     #[test]
     fn whitelist_and_event_sanitizer() {
-        let mut buf = [0u8; 64];
+        let mut buf = [0u8; 128];
         let n = feature::format_whitelist(&[0, 8, 10100], &mut buf);
         assert_eq!(&buf[..n], b"{\"modes\":[0,8,10100]}");
 
+        // Bug 5: deduplication, invalid filtering, and empty-list default modes.
+        let n_dedup = feature::format_whitelist(&[-1, 10000, 8, 10000, 20000, 70000], &mut buf);
+        assert_eq!(&buf[..n_dedup], b"{\"modes\":[10000,8,20000]}");
+
+        let n_def = feature::format_whitelist(&[], &mut buf);
+        assert_eq!(
+            &buf[..n_def],
+            b"{\"modes\":[0,8,10000,10100,10101,20000,20001,20002]}"
+        );
+
         let n2 = feature::sanitize_event(b"  0x01,palm\n\0", &mut buf);
         assert_eq!(&buf[..n2], b"0x01,palm");
+    }
+
+    #[test]
+    fn yasvara_custom_modes_validation_and_bounds() {
+        assert!(uapi::is_yasvara_mode(uapi::MODE_YASVARA_INTERP_HZ));
+        assert!(uapi::is_yasvara_mode(uapi::MODE_YASVARA_PRED_DAMPING));
+        assert!(uapi::is_yasvara_mode(uapi::MODE_YASVARA_PROFILE));
+        assert_eq!(uapi::MODE_YASVARA_PROFILE, 20002);
+        assert!(uapi::is_yasvara_mode(uapi::MODE_YASVARA_MAX));
+        assert!(!uapi::is_yasvara_mode(uapi::MODE_GAMETURBO_GAME_START));
+        assert!(!uapi::is_yasvara_mode(uapi::MODE_YASVARA_MAX + 1));
+
+        for hz in [0, 240, 480, 720, 960, 1000, 1920, 3840, 7680, 15360] {
+            assert!(uapi::validate_yasvara_mode_value(
+                uapi::MODE_YASVARA_INTERP_HZ,
+                hz
+            ));
+        }
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_INTERP_HZ,
+            300
+        ));
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_INTERP_HZ,
+            2000
+        ));
+
+        assert!(uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PRED_DAMPING,
+            0
+        ));
+        assert!(uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PRED_DAMPING,
+            100
+        ));
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PRED_DAMPING,
+            101
+        ));
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PRED_DAMPING,
+            -1
+        ));
+
+        for profile in [0, 1, 2] {
+            assert!(uapi::validate_yasvara_mode_value(
+                uapi::MODE_YASVARA_PROFILE,
+                profile
+            ));
+        }
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PROFILE,
+            -1
+        ));
+        assert!(!uapi::validate_yasvara_mode_value(
+            uapi::MODE_YASVARA_PROFILE,
+            3
+        ));
+
+        // Stock modes remain unrestricted by Yasvara validator.
+        assert!(uapi::validate_yasvara_mode_value(uapi::MODE_GAME, 99999));
+
+        assert_eq!(
+            uapi::yasvara_mode_bounds(uapi::MODE_YASVARA_INTERP_HZ),
+            Some((0, 0, 15360))
+        );
+        assert_eq!(
+            uapi::yasvara_mode_bounds(uapi::MODE_YASVARA_PRED_DAMPING),
+            Some((50, 0, 100))
+        );
+        assert_eq!(
+            uapi::yasvara_mode_bounds(uapi::MODE_YASVARA_PROFILE),
+            Some((0, 0, 2))
+        );
+
+        let req = uapi::build_common_req(
+            0,
+            uapi::CMD_SET_CUR_VALUE,
+            uapi::MODE_YASVARA_INTERP_HZ,
+            960,
+        )
+        .expect("valid Yasvara mode req");
+        assert_eq!(req.mode, 20000);
+        assert_eq!(req.data_buf[0], 960);
     }
 
     #[test]

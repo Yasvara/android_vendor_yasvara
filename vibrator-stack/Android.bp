@@ -1,0 +1,63 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 SM8735 (`onyx` / POCO F7) Vibrator / Haptics HAL.
+// Replaces `vendor.qti.hardware.vibrator.service` + 3 QTI shared libraries
+// (`vendor.qti.hardware.vibrator.impl`, `vendor.qti.hardware.vibratorOL.impl`,
+// `vendor.qti.hardware.vibratorSel.impl`, `libqtivibratoreffect*`) with a
+// `#![no_std]` ARM64 NEON + HW CRC32C Rust core and a thin zero-heap C++/AIDL
+// service preserving 100% IVibrator/default, IVibrator/hentak, and ITagger/default
+// compatibility.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_vibrator_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_vibrator",
+    srcs: ["rust/src/lib.rs"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_vibrator_test",
+    crate_name: "yasvara_vibrator",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "vendor.yasvara.vibrator-service",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: ["vendor.qti.hardware.vibrator.service"],
+    init_rc: ["vendor.yasvara.vibrator-service.rc"],
+    vintf_fragments: ["vendor.yasvara.vibrator-service.xml"],
+    srcs: [
+        "cpp/StreamEngine.cpp",
+        "cpp/VibratorService.cpp",
+        "cpp/service.cpp",
+    ],
+    static_libs: [
+        "libyasvara_vibrator_rs",
+        "libhentak_tagger",
+    ],
+    shared_libs: [
+        "android.hardware.vibrator-V2-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libdl",
+        "liblog",
+        "vendor.yasvara.hentak-V1-ndk",
+    ],
+}

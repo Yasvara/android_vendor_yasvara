@@ -78,12 +78,8 @@ class MiDisplayBase {
   int getStoredPanelCellId();
   int getPanelCellId();
   int storePanelCellId();
-  static void FrameMasterCallbackFunc(void *user_data, int p1, int p2, int p3,
-                                      const std::string &str);
-  void HandleFrameMasterCallback(int event_type, int value, int p3, const std::string &str);
 
   android::sp<DisplayFeatureIntf> df_intf_;
-  android::sp<android::FrameMasterIntf> fm_intf_;
   DisplayInterface *display_intf_ = nullptr;
   SDMDisplayType display_type_ = kDisplayMax;
   int display_id_ = -1;
@@ -103,7 +99,6 @@ class MiDisplayBase {
   uint32_t plug_client_id_ = 0;
   bool framemaster_support_ = false;
   bool dualdpu_support_ = false;
-  bool fm_cb_registered_ = false;
   std::atomic<bool> dual_dpu_state_{false};
 };
 

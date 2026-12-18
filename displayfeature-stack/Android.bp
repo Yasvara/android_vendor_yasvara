@@ -18,8 +18,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_displayfeature_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_displayfeature",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -28,12 +28,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -47,13 +41,11 @@ rust_test_host {
 
 cc_library_shared {
     name: "libdisplayfeature_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libdisplayfeature",
     overrides: ["libdisplayfeature"],
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/libdisplayfeature.cpp",
     ],
@@ -67,23 +59,15 @@ cc_library_shared {
         "liblog",
         "libutils",
     ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
-    ],
 }
 
 cc_library_shared {
     name: "libdisplayfeatureservice_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "libdisplayfeatureservice",
     overrides: ["libdisplayfeatureservice"],
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/libdisplayfeatureservice.cpp",
     ],
@@ -101,23 +85,15 @@ cc_library_shared {
         "libutils",
         "vendor.xiaomi.hardware.displayfeature_aidl-V2-ndk",
     ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
-    ],
 }
 
 cc_binary {
     name: "displayfeature_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "displayfeature",
     overrides: ["displayfeature"],
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/displayfeature_main.cpp",
     ],
@@ -128,24 +104,16 @@ cc_binary {
         "liblog",
         "libutils",
     ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
-    ],
 }
 
 cc_binary {
     name: "vendor.xiaomi.hardware.displayfeature_aidl-service_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "vendor.xiaomi.hardware.displayfeature_aidl-service",
     overrides: ["vendor.xiaomi.hardware.displayfeature_aidl-service"],
     relative_install_path: "hw",
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/displayfeature_aidl_service.cpp",
     ],
@@ -156,11 +124,5 @@ cc_binary {
         "liblog",
         "libutils",
         "vendor.xiaomi.hardware.displayfeature_aidl-V2-ndk",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

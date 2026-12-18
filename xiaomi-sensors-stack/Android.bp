@@ -12,8 +12,8 @@ package {
 
 rust_ffi_static {
     name: "libyasvara_xiaomi_sensors_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     vendor: true,
-    edition: "2021",
     crate_name: "yasvara_xiaomi_sensors",
     srcs: ["rust/src/lib.rs"],
     features: ["standalone"],
@@ -22,12 +22,6 @@ rust_ffi_static {
         "libcompiler_builtins.rust_sysroot",
         "libcore.rust_sysroot",
     ],
-    flags: [
-        "-C", "opt-level=3",
-        "-C", "codegen-units=1",
-    ],
-    lints: "vendor",
-    clippy_lints: "vendor",
     export_include_dirs: ["rust/include"],
 }
 
@@ -41,13 +35,11 @@ rust_test_host {
 
 cc_library_shared {
     name: "sensors.xiaomi.v2_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
     stem: "sensors.xiaomi.v2",
     overrides: ["sensors.xiaomi.v2"],
     vendor: true,
     compile_multilib: "64",
-    lto: {
-        thin: true,
-    },
     srcs: [
         "cpp/yasvara_xiaomi_sensors_subhal.cpp",
     ],
@@ -66,11 +58,5 @@ cc_library_shared {
         "libhidlbase",
         "liblog",
         "libutils",
-    ],
-    cflags: [
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-O3",
     ],
 }

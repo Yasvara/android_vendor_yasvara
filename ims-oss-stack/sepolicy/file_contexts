@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 The Yasvara Project
+#
+# File contexts for Yasvara OSS IMS daemons, sockets, and data directories.
+# NOTE: When switching from QTI sepolicy_vndr/sm8750 (which labels `/vendor/bin/imsdaemon`
+# as `vendor_ims_service_exec` and `/vendor/bin/ims-dataservice-daemon` as
+# `vendor_ims_dcservice_exec`), either remove the legacy QTI lines or use the
+# dedicated `yasvara_*` binary stems to avoid checkfc duplicate-regex errors.
+
+# Yasvara OSS IMS daemons (explicit stems + transition paths)
+/(vendor|system/vendor)/bin/imsdaemon_yasvara               u:object_r:yasvara_imsd_exec:s0
+/(vendor|system/vendor)/bin/ims-dataservice-daemon_yasvara  u:object_r:yasvara_imsdc_exec:s0
+/(vendor|system/vendor)/bin/yasvara-sip                     u:object_r:yasvara_imsd_exec:s0
+/(vendor|system/vendor)/bin/yasvara-rtp                     u:object_r:yasvara_imsrtp_exec:s0
+
+/vendor/bin/imsdaemon                                       u:object_r:yasvara_imsd_exec:s0
+# Uncomment when legacy QTI file_contexts entries for these stems are removed:
+# /(vendor|system/vendor)/bin/ims-dataservice-daemon        u:object_r:yasvara_imsdc_exec:s0
+# /(vendor|system/vendor)/bin/ims_rtp_daemon                u:object_r:yasvara_imsrtp_exec:s0
+
+# Local control socket & persistent log/state directory
+/dev/socket/ims_ipc                                         u:object_r:yasvara_ims_socket:s0
+/data/vendor/yasvara_ims(/.*)?                              u:object_r:yasvara_ims_data_file:s0

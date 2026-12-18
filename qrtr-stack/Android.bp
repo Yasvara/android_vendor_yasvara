@@ -1,0 +1,61 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_defaults {
+    name: "qrtr_yasvara_rust_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+rust_binary {
+    name: "qrtr-ns_yasvara",
+    stem: "qrtr-ns",
+    overrides: ["qrtr-ns"],
+    defaults: ["qrtr_yasvara_rust_defaults"],
+    crate_name: "qrtr_ns",
+    srcs: ["rust/src/qrtr_ns.rs"],
+}
+
+rust_binary {
+    name: "qrtr-cfg_yasvara",
+    stem: "qrtr-cfg",
+    overrides: ["qrtr-cfg"],
+    defaults: ["qrtr_yasvara_rust_defaults"],
+    crate_name: "qrtr_cfg",
+    srcs: ["rust/src/qrtr_cfg.rs"],
+}
+
+rust_binary {
+    name: "qrtr-lookup_yasvara",
+    stem: "qrtr-lookup",
+    overrides: ["qrtr-lookup"],
+    defaults: ["qrtr_yasvara_rust_defaults"],
+    crate_name: "qrtr_lookup",
+    srcs: ["rust/src/qrtr_lookup.rs"],
+}
+
+rust_test {
+    name: "qrtr_ns_rs_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "qrtr_ns_rs_test",
+    srcs: ["rust/src/qrtr_ns.rs"],
+    rustlibs: [
+        "libyasvara_qrtr",
+        "libyasvara_hw",
+    ],
+    host_supported: true,
+    test_suites: ["general-tests"],
+}
