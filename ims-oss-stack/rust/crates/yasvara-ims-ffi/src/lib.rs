@@ -1262,13 +1262,10 @@ fn format_proc_ipv6_hex(hex: &str) -> Option<String> {
     Some(out)
 }
 
-/// Parse `/proc/net/if_inet6` contents and select the best active global `rmnet_data*` IPv6 address.
-/// Priority:
-/// 1. Non-deprecated permanent (`(flags & 0x20) == 0 && (flags & 0x80) != 0` — WDS-assigned IPv6)
-///    on an interface with NO deprecated global addresses (avoids stale leftover `rmnet_data*`).
-/// 2. Non-deprecated dynamic (`(flags & 0x20) == 0` — SLAAC) on a clean interface.
-/// 3. Non-deprecated permanent/dynamic on any interface, then any global `rmnet_data*` address.
-pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
+/// Parse `/proc/net/if_inet6` contents and return all active global `rmnet_data*` IPv6 addresses
+/// ordered from best to fallback (clean permanent > clean non-deprecated > permanent > non-deprecated > any;
+/// highest `rmnet_dataN` first within each tier). Deduplicates identical addresses.
+pub fn parse_proc_if_inet6_ims_ips(content: &str) -> Vec<String> {
     let mut deprecated_ifaces: std::collections::HashSet<u32> = std::collections::HashSet::new();
     let mut entries: Vec<(u32, u32, String)> = Vec::new();
 
@@ -1302,49 +1299,209 @@ pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
         }
     }
 
-    let mut best_clean_perm: Option<(u32, String)> = None;
-    let mut best_clean_non_dep: Option<(u32, String)> = None;
-    let mut best_perm: Option<(u32, String)> = None;
-    let mut best_non_dep: Option<(u32, String)> = None;
-    let mut best_any: Option<(u32, String)> = None;
+    let mut ranked: Vec<(u8, u32, String)> = entries
+        .into_iter()
+        .map(|(iface_num, flags, formatted)| {
+            let is_clean = !deprecated_ifaces.contains(&iface_num);
+            let is_non_dep = (flags & 0x20) == 0;
+            let is_perm = (flags & 0x80) != 0;
+            let tier = match (is_non_dep, is_clean, is_perm) {
+                (true, true, true) => 0,
+                (true, true, false) => 1,
+                (true, false, true) => 2,
+                (true, false, false) => 3,
+                (false, _, _) => 4,
+            };
+            (tier, iface_num, formatted)
+        })
+        .collect();
 
-    for (iface_num, flags, formatted) in entries {
-        let is_clean = !deprecated_ifaces.contains(&iface_num);
-        if (flags & 0x20) == 0 {
-            if is_clean {
-                if (flags & 0x80) != 0
-                    && best_clean_perm.as_ref().is_none_or(|(n, _)| iface_num >= *n)
-                {
-                    best_clean_perm = Some((iface_num, formatted.clone()));
-                }
-                if best_clean_non_dep.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
-                    best_clean_non_dep = Some((iface_num, formatted.clone()));
-                }
-            }
-            if (flags & 0x80) != 0 && best_perm.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
-                best_perm = Some((iface_num, formatted.clone()));
-            }
-            if best_non_dep.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
-                best_non_dep = Some((iface_num, formatted.clone()));
-            }
+    // Sort by best tier ascending, then highest rmnet_dataN descending.
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, _, ip) in ranked {
+        if seen.insert(ip.clone()) {
+            out.push(ip);
         }
-        if best_any.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
-            best_any = Some((iface_num, formatted));
+    }
+    out
+}
+
+/// Parse `/proc/net/if_inet6` contents and return ONLY clean non-deprecated global `rmnet_data*`
+/// IPv6 addresses (interfaces with zero `0x20` deprecated addresses), ordered highest `rmnet_dataN` first.
+pub fn parse_proc_if_inet6_ims_ips_clean(content: &str) -> Vec<String> {
+    let mut deprecated_ifaces: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut entries: Vec<(u32, u32, String)> = Vec::new();
+
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(addr_hex), Some(_ifidx), Some(_plen), Some(scope_hex), Some(flags_hex), Some(iface)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let Some(suffix) = iface.strip_prefix("rmnet_data") else {
+            continue;
+        };
+        let Ok(iface_num) = suffix.parse::<u32>() else {
+            continue;
+        };
+        if scope_hex != "00" {
+            continue;
+        }
+        let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
+        if (flags & 0x20) != 0 {
+            deprecated_ifaces.insert(iface_num);
+        }
+        if let Some(formatted) = format_proc_ipv6_hex(addr_hex) {
+            entries.push((iface_num, flags, formatted));
         }
     }
 
-    best_clean_perm
-        .or(best_clean_non_dep)
-        .or(best_perm)
-        .or(best_non_dep)
-        .or(best_any)
-        .map(|(_, ip)| ip)
+    let mut ranked: Vec<(u8, u32, String)> = entries
+        .into_iter()
+        .filter(|(iface_num, flags, _)| (flags & 0x20) == 0 && !deprecated_ifaces.contains(iface_num))
+        .map(|(iface_num, flags, formatted)| {
+            let tier = if (flags & 0x80) != 0 { 0 } else { 1 };
+            (tier, iface_num, formatted)
+        })
+        .collect();
+
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, _, ip) in ranked {
+        if seen.insert(ip.clone()) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+/// Parse `/proc/net/if_inet6` contents and select the single best active global `rmnet_data*` IPv6 address.
+pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
+    parse_proc_if_inet6_ims_ips(content).into_iter().next()
 }
 
 #[cfg(target_os = "android")]
-fn discover_active_ims_ipv6() -> Option<String> {
-    let content = std::fs::read_to_string("/proc/net/if_inet6").ok()?;
-    parse_proc_if_inet6_ims_ip(&content)
+fn discover_active_ims_ipv6_list() -> Vec<String> {
+    match std::fs::read_to_string("/proc/net/if_inet6") {
+        Ok(content) => parse_proc_if_inet6_ims_ips(&content),
+        Err(_) => Vec::new(),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn discover_clean_ims_ipv6_list() -> Vec<String> {
+    match std::fs::read_to_string("/proc/net/if_inet6") {
+        Ok(content) => parse_proc_if_inet6_ims_ips_clean(&content),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Tracks active `QMI_IMS_DCM` PDPs across Dual-SIM (simultaneous Slot 0 + Slot 1 IMS PDNs).
+#[derive(Debug, Default, Clone)]
+pub struct DcmPdpTable {
+    entries: std::collections::HashMap<u8, DcmPdpEntry>,
+    last_deactivated_by_inst: std::collections::HashMap<u32, String>,
+}
+
+#[derive(Debug, Clone)]
+struct DcmPdpEntry {
+    inst_id: u32,
+    apn_name: String,
+    profile_num: u16,
+    ipv6: Option<String>,
+}
+
+impl DcmPdpTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Allocate or reuse a `pdp_id` (`1..=16`) for `(inst_id, apn_name, profile_num)` and bind
+    /// a distinct IPv6 address from `candidates` when multiple IMS PDNs are active (Dual-SIM).
+    pub fn activate(
+        &mut self,
+        inst_id: u32,
+        apn_name: &str,
+        profile_num: u16,
+        candidates: &[String],
+    ) -> (u8, Option<String>) {
+        // Reuse existing pdp_id if same modem instance + APN + profile re-activates.
+        let existing_id = self
+            .entries
+            .iter()
+            .find(|(_, e)| {
+                e.inst_id == inst_id && e.apn_name == apn_name && e.profile_num == profile_num
+            })
+            .map(|(&id, _)| id);
+
+        let pdp_id = existing_id.unwrap_or_else(|| {
+            (1u8..=16u8)
+                .find(|id| !self.entries.contains_key(id))
+                .unwrap_or(1)
+        });
+
+        let other_ips: std::collections::HashSet<&str> = self
+            .entries
+            .iter()
+            .filter(|(&id, _)| id != pdp_id)
+            .filter_map(|(_, e)| e.ipv6.as_deref())
+            .collect();
+        let stale_ip = self.last_deactivated_by_inst.get(&inst_id).map(String::as_str);
+
+        // Prefer an IPv6 not bound to another SIM's active PDP and not equal to our own stale IP.
+        let picked = candidates
+            .iter()
+            .find(|ip| !other_ips.contains(ip.as_str()) && stale_ip != Some(ip.as_str()))
+            .or_else(|| candidates.iter().find(|ip| !other_ips.contains(ip.as_str())))
+            .or_else(|| candidates.first())
+            .cloned();
+
+        self.entries.insert(
+            pdp_id,
+            DcmPdpEntry {
+                inst_id,
+                apn_name: apn_name.to_string(),
+                profile_num,
+                ipv6: picked.clone(),
+            },
+        );
+        (pdp_id, picked)
+    }
+
+    pub fn deactivate(&mut self, pdp_id: u8, fallback_inst: u32) {
+        if let Some(removed) = self.entries.remove(&pdp_id) {
+            if let Some(ip) = removed.ipv6 {
+                self.last_deactivated_by_inst.insert(removed.inst_id, ip);
+            }
+        } else {
+            self.last_deactivated_by_inst.remove(&fallback_inst);
+        }
+    }
+
+    pub fn ip_for_pdp(&self, pdp_id: u8) -> Option<&str> {
+        self.entries.get(&pdp_id).and_then(|e| e.ipv6.as_deref())
+    }
+
+    pub fn last_deactivated_for_inst(&self, inst_id: u32) -> Option<&str> {
+        self.last_deactivated_by_inst.get(&inst_id).map(String::as_str)
+    }
+
+    pub fn is_ip_bound_to_other_inst(&self, inst_id: u32, ip: &str) -> bool {
+        self.entries
+            .values()
+            .any(|e| e.inst_id != inst_id && e.ipv6.as_deref() == Some(ip))
+    }
 }
 
 /// Encode `ims_dcm_ip_address_type_v01` (`TYPE[0]` in `lib-imscommon.so`):
@@ -1359,11 +1516,12 @@ fn encode_dcm_ip_type0(family: u32, ip_ascii: &str) -> Vec<u8> {
     out
 }
 
-/// Handle a single incoming MPSS `QMI_IMS_DCM (0x0302)` request frame and return
-/// the QMI response (and indication, when applicable) frames to send back over QRTR.
-pub fn handle_ims_dcm_request(
+/// Handle a single incoming MPSS `QMI_IMS_DCM (0x0302)` request frame using a persistent
+/// Dual-SIM `DcmPdpTable` and return the QMI response (and indication, when applicable) frames.
+pub fn handle_ims_dcm_request_with_table(
     frame: &[u8],
-    active_ipv6: Option<&str>,
+    table: &mut DcmPdpTable,
+    active_ipv6_candidates: &[String],
     active_ipv4: Option<&str>,
 ) -> Vec<Vec<u8>> {
     let Some((hdr, payload)) = decode_qmi_frame(frame) else {
@@ -1433,10 +1591,15 @@ pub fn handle_ims_dcm_request(
                     None
                 }
             });
-            let pdp_id = 1u8;
+            let (pdp_id, active_ipv6) = table.activate(
+                inst_id.unwrap_or(0),
+                &apn_name,
+                profile_num,
+                active_ipv6_candidates,
+            );
             ims_log(&format!(
-                "QMI_IMS_DCM PDP_ACTIVATE txn={} apn='{}' apn_type={} rat={} fam={} prof={} cookie={:?} inst={:?} ipv6={:?}",
-                hdr.txn_id, apn_name, apn_type, rat_type, requested_family, profile_num, cookie, inst_id, active_ipv6
+                "QMI_IMS_DCM PDP_ACTIVATE txn={} pdp_id={} apn='{}' apn_type={} rat={} fam={} prof={} cookie={:?} inst={:?} ipv6={:?}",
+                hdr.txn_id, pdp_id, apn_name, apn_type, rat_type, requested_family, profile_num, cookie, inst_id, active_ipv6
             ));
 
             // Wire-exact RESP 0x0020 (verified against lib-imscommon.so imsQmiDcmPdpActivateHandler):
@@ -1454,13 +1617,14 @@ pub fn handle_ims_dcm_request(
                 rsp.push_u32(0x12, inst);
             }
 
+            let active_v6_ref = active_ipv6.as_deref();
             let (fam, ip_opt) = if requested_family == 0 {
                 if let Some(v4) = active_ipv4 {
                     (0u32, Some(v4))
                 } else {
-                    (1u32, active_ipv6)
+                    (1u32, active_v6_ref)
                 }
-            } else if let Some(v6) = active_ipv6 {
+            } else if let Some(v6) = active_v6_ref {
                 (1u32, Some(v6))
             } else {
                 (0u32, active_ipv4)
@@ -1508,6 +1672,7 @@ pub fn handle_ims_dcm_request(
                     None
                 }
             });
+            table.deactivate(pdp_id, inst_id.unwrap_or(0));
             ims_log(&format!(
                 "QMI_IMS_DCM PDP_DEACTIVATE txn={} pdp_id={} inst={:?}",
                 hdr.txn_id, pdp_id, inst_id
@@ -1532,6 +1697,9 @@ pub fn handle_ims_dcm_request(
                     None
                 }
             });
+            let active_ipv6 = table
+                .ip_for_pdp(pdp_id)
+                .or_else(|| active_ipv6_candidates.first().map(String::as_str));
             ims_log(&format!(
                 "QMI_IMS_DCM GET_IP_ADDRESS txn={} pdp_id={} inst={:?} ipv6={:?}",
                 hdr.txn_id, pdp_id, inst_id, active_ipv6
@@ -1577,6 +1745,17 @@ pub fn handle_ims_dcm_request(
             vec![rsp.finish()]
         }
     }
+}
+
+/// Stateless single-request wrapper around `handle_ims_dcm_request_with_table`.
+pub fn handle_ims_dcm_request(
+    frame: &[u8],
+    active_ipv6: Option<&str>,
+    active_ipv4: Option<&str>,
+) -> Vec<Vec<u8>> {
+    let mut table = DcmPdpTable::new();
+    let candidates: Vec<String> = active_ipv6.map(|s| vec![s.to_string()]).unwrap_or_default();
+    handle_ims_dcm_request_with_table(frame, &mut table, &candidates, active_ipv4)
 }
 
 /// Register and run the `QMI_IMS_DCM (0x0302)` AP CSI server over `AF_QIPCRTR` so MPSS
@@ -1646,8 +1825,7 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
     ));
 
     let mut rx_buf = [0u8; QMI_RX_BUF_SIZE];
-    let mut last_activated_v6: Option<String> = None;
-    let mut last_deactivated_v6: Option<String> = None;
+    let mut pdp_table = DcmPdpTable::new();
     while !shutdown.load(Ordering::Acquire) {
         match poll_fd(fd, POLLIN, QMI_IND_POLL_TIMEOUT_MS) {
             Ok(true) => {}
@@ -1673,35 +1851,53 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
             continue;
         }
         let frame = &rx_buf[..n as usize];
-        let msg_id = decode_qmi_frame(frame).map(|(h, _)| h.msg_id).unwrap_or(0);
-        if msg_id == QMI_IMS_DCM_PDP_DEACTIVATE {
-            last_deactivated_v6 = last_activated_v6.take().or_else(discover_active_ims_ipv6);
-        }
-        let active_v6 = if msg_id == QMI_IMS_DCM_PDP_ACTIVATE {
+        let parsed = decode_qmi_frame(frame);
+        let msg_id = parsed.map(|(h, _)| h.msg_id).unwrap_or(0);
+        let req_inst_id = parsed
+            .and_then(|(_, payload)| find_tlv(payload, 0x13))
+            .and_then(|v| {
+                if v.len() >= 4 {
+                    Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+
+        let candidates = if msg_id == QMI_IMS_DCM_PDP_ACTIVATE {
             // MPSS often sends PDP_ACTIVATE 20-300ms before ConnectivityService/netd finishes
             // assigning the new rmnet_data* IPv6 address after Airplane Mode / PDN bounce.
-            // Poll briefly until a fresh non-stale IPv6 address appears.
-            let mut found = None;
+            // Poll briefly until a fresh, unbound, non-stale IPv6 address appears for this inst.
+            let stale_ip = pdp_table
+                .last_deactivated_for_inst(req_inst_id)
+                .map(str::to_string);
+            let mut picked_list = Vec::new();
             for _ in 0..50 {
-                let candidate = discover_active_ims_ipv6();
-                if let Some(ref ip) = candidate {
-                    if last_deactivated_v6.as_deref() != Some(ip.as_str()) {
-                        found = candidate;
-                        break;
-                    }
+                // Wait strictly for a CLEAN (non-deprecated interface) unbound, non-stale IPv6
+                // so leftover deprecated rmnet_data* from earlier Airplane Mode cycles are never picked.
+                let list = discover_clean_ims_ipv6_list();
+                let has_fresh = list.iter().any(|ip| {
+                    stale_ip.as_deref() != Some(ip.as_str())
+                        && !pdp_table.is_ip_bound_to_other_inst(req_inst_id, ip)
+                });
+                if has_fresh {
+                    picked_list = list;
+                    break;
                 }
                 if shutdown.load(Ordering::Acquire) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            let picked = found.or_else(discover_active_ims_ipv6);
-            last_activated_v6 = picked.clone();
-            picked
+            if picked_list.is_empty() {
+                discover_active_ims_ipv6_list()
+            } else {
+                picked_list
+            }
         } else {
-            discover_active_ims_ipv6()
+            discover_active_ims_ipv6_list()
         };
-        let replies = handle_ims_dcm_request(frame, active_v6.as_deref(), None);
+        let replies = handle_ims_dcm_request_with_table(frame, &mut pdp_table, &candidates, None);
         for reply in replies {
             let _ = unsafe {
                 sendto(
@@ -4559,6 +4755,76 @@ fe8000000000000010d544fffe404986 1e 40 20 80 rmnet_data3
         assert_eq!(dh.ctrl_flags, QMI_CTRL_RESP);
         assert_eq!(dh.msg_id, QMI_IMS_DCM_PDP_DEACTIVATE);
         assert_eq!(parse_qmi_result(dp), Some((0, 0)));
+    }
+
+    #[test]
+    fn qmi_ims_dcm_dual_sim_simultaneous_pdps_and_isolation() {
+        // Two active global rmnet_data* IMS IPv6 interfaces (Slot 0 + Slot 1)
+        let proc_dual = concat!(
+            "24048000100000010000000000000001 1a 40 00 80 rmnet_data3\n",
+            "24048000200000020000000000000002 1b 40 00 80 rmnet_data5\n",
+            "fe800000000000000000000000000001 1a 40 20 80 rmnet_data3\n",
+        );
+        let candidates = parse_proc_if_inet6_ims_ips(proc_dual);
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0], "2404:8000:2000:2::2");
+        assert_eq!(candidates[1], "2404:8000:1000:1::1");
+
+        let mut table = DcmPdpTable::new();
+
+        // Slot 0 (eInstID=1) activates IMS PDP -> gets pdp_id=1 and IP #0
+        let mut req0 = TlvBuilder::new_request(1, QMI_IMS_DCM_PDP_ACTIVATE, 48);
+        let mut t01 = Vec::new();
+        t01.push(3u8);
+        t01.extend_from_slice(b"ims");
+        t01.extend_from_slice(&0u32.to_le_bytes());
+        t01.extend_from_slice(&2u32.to_le_bytes());
+        t01.extend_from_slice(&1u32.to_le_bytes());
+        t01.extend_from_slice(&2u16.to_le_bytes());
+        req0.push_raw(0x01, &t01);
+        req0.push_u32(0x10, 100);
+        req0.push_u32(0x13, 1);
+        let r0 = handle_ims_dcm_request_with_table(&req0.finish(), &mut table, &candidates, None);
+        assert_eq!(r0.len(), 2);
+        let (_, rp0) = decode_qmi_frame(&r0[0]).unwrap();
+        let (_, ip0) = decode_qmi_frame(&r0[1]).unwrap();
+        assert_eq!(find_tlv(rp0, 0x10), Some(&[1u8][..]));
+        let addr0 = find_tlv(ip0, 0x11).unwrap();
+        let ip0_str = std::str::from_utf8(&addr0[5..5 + addr0[4] as usize]).unwrap();
+
+        // Slot 1 (eInstID=2) activates IMS PDP simultaneously -> gets pdp_id=2 and DISTINCT IP #1
+        let mut req1 = TlvBuilder::new_request(2, QMI_IMS_DCM_PDP_ACTIVATE, 48);
+        req1.push_raw(0x01, &t01);
+        req1.push_u32(0x10, 200);
+        req1.push_u32(0x13, 2);
+        let r1 = handle_ims_dcm_request_with_table(&req1.finish(), &mut table, &candidates, None);
+        assert_eq!(r1.len(), 2);
+        let (_, rp1) = decode_qmi_frame(&r1[0]).unwrap();
+        let (_, ip1) = decode_qmi_frame(&r1[1]).unwrap();
+        assert_eq!(find_tlv(rp1, 0x10), Some(&[2u8][..]));
+        let addr1 = find_tlv(ip1, 0x11).unwrap();
+        let ip1_str = std::str::from_utf8(&addr1[5..5 + addr1[4] as usize]).unwrap();
+        assert_ne!(ip0_str, ip1_str);
+
+        // GET_IP_ADDRESS for pdp_id=2 returns Slot 1's exact IP
+        let mut gip1 = TlvBuilder::new_request(3, QMI_IMS_DCM_GET_IP_ADDRESS, 8);
+        gip1.push_u8(0x01, 2);
+        gip1.push_u32(0x10, 2);
+        let gr1 = handle_ims_dcm_request_with_table(&gip1.finish(), &mut table, &candidates, None);
+        let (_, gp1) = decode_qmi_frame(&gr1[1]).unwrap();
+        let gaddr1 = find_tlv(gp1, 0x10).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&gaddr1[5..5 + gaddr1[4] as usize]).unwrap(),
+            ip1_str
+        );
+
+        // Deactivating Slot 0 (pdp_id=1) does NOT clobber Slot 1 (pdp_id=2)
+        let mut deact0 = TlvBuilder::new_request(4, QMI_IMS_DCM_PDP_DEACTIVATE, 8);
+        deact0.push_u8(0x01, 1);
+        deact0.push_u32(0x10, 1);
+        let _ = handle_ims_dcm_request_with_table(&deact0.finish(), &mut table, &candidates, None);
+        assert_eq!(table.ip_for_pdp(1), None);
+        assert_eq!(table.ip_for_pdp(2), Some(ip1_str));
     }
 
     #[test]

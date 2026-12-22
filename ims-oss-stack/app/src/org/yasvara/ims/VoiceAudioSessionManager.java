@@ -87,13 +87,46 @@ final class VoiceAudioSessionManager {
         @Override
         public void onCallStateChanged(int state) {
             boolean offhook = (state == TelephonyManager.CALL_STATE_OFFHOOK);
+            if (offhook) {
+                boolean needsRefresh;
+                synchronized (mLock) {
+                    needsRefresh = (mSubCallbacks.size() == 0);
+                }
+                if (needsRefresh) {
+                    refreshSubscriptionCallbacks();
+                }
+            }
+            int fallbackSlot = resolveDefaultVoiceSlot();
             synchronized (mLock) {
                 if (mSubCallbacks.size() == 0) {
-                    mSlotCsActive[0] = offhook;
-                    updateSlotAudioStateLocked(0, mSlotCsActive[0] || mSlotImsActive[0]);
+                    if (offhook) {
+                        mSlotCsActive[fallbackSlot] = true;
+                        updateSlotAudioStateLocked(
+                                fallbackSlot, mSlotCsActive[fallbackSlot] || mSlotImsActive[fallbackSlot]);
+                    } else {
+                        for (int slot = 0; slot < MAX_SLOTS; slot++) {
+                            mSlotCsActive[slot] = false;
+                            updateSlotAudioStateLocked(slot, mSlotImsActive[slot]);
+                        }
+                    }
                 }
             }
         }
+    }
+
+    private int resolveDefaultVoiceSlot() {
+        try {
+            int voiceSubId = SubscriptionManager.getDefaultVoiceSubscriptionId();
+            if (SubscriptionManager.isValidSubscriptionId(voiceSubId)) {
+                int slotIdx = SubscriptionManager.getSlotIndex(voiceSubId);
+                if (slotIdx >= 0 && slotIdx < MAX_SLOTS) {
+                    return slotIdx;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to slot 0 if SubscriptionManager is not ready.
+        }
+        return 0;
     }
 
     VoiceAudioSessionManager(@NonNull Context context, @NonNull Executor executor) {

@@ -354,10 +354,69 @@ public class YasvaraImsService extends ImsService
         synchronized (mSlotLock) {
             ImsConfigImplBase config = mConfigs.get(slotId);
             if (config == null) {
-                config = new ImsConfigImplBase(mExecutor);
+                config = new YasvaraImsConfig(mExecutor);
                 mConfigs.put(slotId, config);
             }
             return config;
+        }
+    }
+
+    /**
+     * Stateful {@link ImsConfigImplBase} implementation so AOSP {@code ProvisioningManager},
+     * Settings (Carrier Video Calling / ViLTE), and {@code *#*#4636#*#*} see VoLTE, ViLTE (LVC),
+     * EAB, and VoWiFi provisioned ON by default and persist runtime toggles cleanly.
+     */
+    private static final class YasvaraImsConfig extends ImsConfigImplBase {
+        private static final int KEY_VLT_SETTING_ENABLED = 10;
+        private static final int KEY_LVC_SETTING_ENABLED = 11; // ViLTE
+        private static final int KEY_EAB_SETTING_ENABLED = 25;
+        private static final int KEY_VOICE_OVER_WIFI_SETTING_ENABLED = 28;
+
+        private final Object mLock = new Object();
+        private final SparseIntArray mIntConfigs = new SparseIntArray();
+        private final SparseArray<String> mStrConfigs = new SparseArray<>();
+
+        YasvaraImsConfig(@NonNull Executor executor) {
+            super(executor);
+            mIntConfigs.put(KEY_VLT_SETTING_ENABLED, 1);
+            mIntConfigs.put(KEY_LVC_SETTING_ENABLED, 1);
+            mIntConfigs.put(KEY_EAB_SETTING_ENABLED, 1);
+            mIntConfigs.put(KEY_VOICE_OVER_WIFI_SETTING_ENABLED, 1);
+        }
+
+        @Override
+        public int setConfig(int item, int value) {
+            synchronized (mLock) {
+                mIntConfigs.put(item, value);
+            }
+            return CONFIG_RESULT_SUCCESS;
+        }
+
+        @Override
+        public int setConfig(int item, String value) {
+            synchronized (mLock) {
+                if (value == null) {
+                    mStrConfigs.remove(item);
+                } else {
+                    mStrConfigs.put(item, value);
+                }
+            }
+            return CONFIG_RESULT_SUCCESS;
+        }
+
+        @Override
+        public int getConfigInt(int item) {
+            synchronized (mLock) {
+                int idx = mIntConfigs.indexOfKey(item);
+                return idx >= 0 ? mIntConfigs.valueAt(idx) : CONFIG_RESULT_UNKNOWN;
+            }
+        }
+
+        @Override
+        public String getConfigString(int item) {
+            synchronized (mLock) {
+                return mStrConfigs.get(item);
+            }
         }
     }
 

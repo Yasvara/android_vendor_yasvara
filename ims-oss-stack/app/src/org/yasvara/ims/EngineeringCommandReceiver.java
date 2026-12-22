@@ -37,6 +37,8 @@ import org.json.JSONObject;
 import java.net.InetAddress;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -57,6 +59,7 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
     private static final String TAG = "YasvaraEngCmd";
     public static final String ACTION_ENG_CMD = "org.yasvara.ims.ACTION_ENG_CMD";
     private static final String ACTION_SECRET_CODE = "android.telephony.action.SECRET_CODE";
+    private static final ExecutorService ENG_EXECUTOR = Executors.newCachedThreadPool();
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -72,6 +75,12 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
             return;
         }
 
+        final PendingResult pending = goAsync();
+        final Context appContext = context.getApplicationContext();
+        ENG_EXECUTOR.execute(() -> handleCommandAsync(appContext, intent, pending));
+    }
+
+    private void handleCommandAsync(Context context, Intent intent, PendingResult pending) {
         JSONObject resp = new JSONObject();
         try {
             String cmd = intent.getStringExtra("cmd");
@@ -82,14 +91,14 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
             if (cmd == null || cmd.isEmpty()) {
                 resp.put("ok", false);
                 resp.put("error", "missing_cmd_extra");
-                finishJson(resp, Activity.RESULT_CANCELED);
+                finishJson(pending, resp, Activity.RESULT_CANCELED);
                 return;
             }
 
             if ("open_ui".equalsIgnoreCase(cmd)) {
                 launchEngineeringUi(context, slot);
                 resp.put("ok", true);
-                finishJson(resp, Activity.RESULT_OK);
+                finishJson(pending, resp, Activity.RESULT_OK);
                 return;
             }
 
@@ -97,7 +106,7 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
             if (svc == null) {
                 resp.put("ok", false);
                 resp.put("error", "ims_service_not_bound");
-                finishJson(resp, Activity.RESULT_CANCELED);
+                finishJson(pending, resp, Activity.RESULT_CANCELED);
                 return;
             }
 
@@ -136,10 +145,10 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
                 default:
                     resp.put("ok", false);
                     resp.put("error", "unknown_cmd:" + cmd);
-                    finishJson(resp, Activity.RESULT_CANCELED);
+                    finishJson(pending, resp, Activity.RESULT_CANCELED);
                     return;
             }
-            finishJson(resp, resp.optBoolean("ok", false)
+            finishJson(pending, resp, resp.optBoolean("ok", false)
                     ? Activity.RESULT_OK : Activity.RESULT_CANCELED);
         } catch (Exception e) {
             Log.e(TAG, "Engineering command failed", e);
@@ -148,7 +157,7 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
                 resp.put("error", e.getClass().getSimpleName() + ": " + e.getMessage());
             } catch (JSONException ignored) {
             }
-            finishJson(resp, Activity.RESULT_CANCELED);
+            finishJson(pending, resp, Activity.RESULT_CANCELED);
         }
     }
 
@@ -647,11 +656,15 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
         context.startActivity(ui);
     }
 
-    private void finishJson(JSONObject resp, int resultCode) {
+    private void finishJson(PendingResult pending, JSONObject resp, int resultCode) {
         String json = resp.toString();
         Log.i(TAG, "Result(" + resultCode + "): " + json);
-        setResultCode(resultCode);
-        setResultData(json);
+        try {
+            pending.setResultCode(resultCode);
+            pending.setResultData(json);
+        } finally {
+            pending.finish();
+        }
     }
 
     private static int clampSlot(int slot) {
@@ -660,5 +673,23 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
 
     private static String safeStr(String s) {
         return s != null ? s : "";
+    }
+
+    /**
+     * Handles {@code *#*#9278#*#*} ("YASV") dialer secret code to launch
+     * {@link TelephonyEngineeringActivity}. Protected by {@code MODIFY_PHONE_STATE}
+     * in AndroidManifest.xml so only system telephony can invoke it.
+     */
+    public static final class SecretCodeReceiver extends BroadcastReceiver {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || !ACTION_SECRET_CODE.equals(intent.getAction())) {
+                return;
+            }
+            Intent ui = new Intent(context, TelephonyEngineeringActivity.class);
+            ui.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ui.putExtra("slot", 0);
+            context.startActivity(ui);
+        }
     }
 }

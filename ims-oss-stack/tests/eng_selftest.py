@@ -416,7 +416,75 @@ def main() -> int:
 
     results.append(run_test("15. Event Ring Buffer & Engineering UI Launch", test_events_and_ui))
 
-    # 16. Daemon PID Continuity & Zero Crash / Tombstone Audit
+    # 17. Dual-SIM Simultaneous Slot 0 + Slot 1 Isolation (Diag + VSID + VoLTE + SMSoIP)
+    def test_dual_sim_simultaneous() -> str:
+        # 1) Diag on both slots responds cleanly
+        d0 = eng.cmd("diag", slot=0, wait=True, timeout_ms=500)
+        d1 = eng.cmd("diag", slot=1, wait=True, timeout_ms=500)
+        assert d0.get("ok") and d0.get("slot") == 0, d0
+        assert d1.get("ok") and d1.get("slot") == 1, d1
+
+        # 2) Activate both VSID_1 (Slot 0) and VSID_2 (Slot 1) simultaneously, then deactivate independently
+        try:
+            v0_on = eng.cmd("vsid", slot=0, active=True)
+            v1_on = eng.cmd("vsid", slot=1, active=True)
+            assert v0_on.get("appliedParams") == "vsid=297816064;call_state=2", v0_on
+            assert v1_on.get("appliedParams") == "vsid=299651072;call_state=2", v1_on
+            v0_off = eng.cmd("vsid", slot=0, active=False)
+            assert v0_off.get("appliedParams") == "vsid=297816064;call_state=1", v0_off
+        finally:
+            eng.cmd("vsid", slot=0, active=False)
+            eng.cmd("vsid", slot=1, active=False)
+
+        # 3) Simultaneous MT VoLTE call on Slot 0 + Slot 1 + MT SMSoIP on Slot 1
+        c0, c1 = args.base_call_id + 10, args.base_call_id + 11
+        try:
+            assert eng.cmd("inject_voice", slot=0, modem_call_id=c0, state="INCOMING", caller=args.caller, mt=True).get("ok")
+            assert eng.cmd("inject_voice", slot=1, modem_call_id=c1, state="INCOMING", caller=args.caller, mt=True).get("ok")
+            time.sleep(0.2)
+            assert eng.cmd("inject_voice", slot=0, modem_call_id=c0, state="ESTABLISHED", caller=args.caller, mt=True).get("ok")
+            assert eng.cmd("inject_voice", slot=1, modem_call_id=c1, state="ESTABLISHED", caller=args.caller, mt=True).get("ok")
+            time.sleep(0.2)
+            assert eng.cmd("inject_sms", slot=1).get("ok")
+        finally:
+            eng.cmd("inject_voice", slot=0, modem_call_id=c0, state="TERMINATED", caller=args.caller, mt=True, reason=16)
+            eng.cmd("inject_voice", slot=1, modem_call_id=c1, state="TERMINATED", caller=args.caller, mt=True, reason=16)
+            time.sleep(0.2)
+
+        return (
+            f"Slot 0 (simState={d0.get('radio', {}).get('simState')}, vsid=297816064) + "
+            f"Slot 1 (simState={d1.get('radio', {}).get('simState')}, vsid=299651072) "
+            f"simultaneous VoLTE+VSID+SMSoIP OK"
+        )
+
+    results.append(run_test("17. Dual-SIM Simultaneous Slot 0 + Slot 1 Isolation", test_dual_sim_simultaneous))
+
+    # 18. Engineering API Permission Hardening Audit
+    def test_permission_hardening() -> str:
+        pkg = eng.shell("dumpsys package org.yasvara.ims")
+        assert "EngineeringCommandReceiver" in pkg, "EngineeringCommandReceiver missing"
+        assert "SecretCodeReceiver" in pkg, "SecretCodeReceiver missing"
+        assert "android.permission.READ_PRIVILEGED_PHONE_STATE" in pkg, "Missing READ_PRIVILEGED_PHONE_STATE!"
+        assert "android.permission.MODIFY_PHONE_STATE" in pkg, "Missing MODIFY_PHONE_STATE!"
+        # Live runtime enforcement: unprivileged app (UID 10000) MUST be blocked from both UI and broadcast API
+        act_out = eng.shell(
+            "su 10000 sh -c 'am start --user 0 -n org.yasvara.ims/.TelephonyEngineeringActivity' 2>&1 || true"
+        )
+        assert "Permission Denial" in act_out or "SecurityException" in act_out, (
+            f"Unprivileged UID 10000 was NOT blocked from TelephonyEngineeringActivity: {act_out!r}"
+        )
+        bcast_out = eng.shell(
+            "su 10000 sh -c 'am broadcast --user 0 -a org.yasvara.ims.ACTION_ENG_CMD "
+            "-n org.yasvara.ims/.EngineeringCommandReceiver --es cmd diag' 2>&1 || true"
+        )
+        assert "nativeDiag" not in bcast_out and '"ok":true' not in bcast_out, (
+            f"Unprivileged UID 10000 was NOT blocked from ACTION_ENG_CMD: {bcast_out!r}"
+        )
+        return "UID 10000 blocked from Activity (Permission Denial) & ACTION_ENG_CMD; privapp perms verified"
+
+    results.append(run_test("18. Engineering API Permission Hardening Audit", test_permission_hardening))
+
+    # 19. Daemon PID Continuity & Zero Crash / Tombstone Audit
     def test_stability_audit() -> str:
         end_pids = eng.pids()
         for proc, pid0 in start_pids.items():
@@ -426,7 +494,7 @@ def main() -> int:
         assert "SIGSEGV" not in logs, "SIGSEGV found in logcat!"
         return f"PIDs unchanged ({end_pids}), 0 FATAL EXCEPTION, 0 SIGSEGV"
 
-    results.append(run_test("16. Daemon PID Continuity & Zero-Crash Audit", test_stability_audit))
+    results.append(run_test("19. Daemon PID Continuity & Zero-Crash Audit", test_stability_audit))
 
     passed = sum(1 for r in results if r.passed)
     print(f"\n=== Yasvara Carrier-Grade Telephony & Mobile Data Suite ({passed}/{len(results)} PASS) ===")
