@@ -149,10 +149,32 @@ const ETIMEDOUT: i32 = 110;
 
 // QMI Service IDs (Node 0 / AP CSI)
 pub const QMI_SVC_WMS: u32 = 0x0005;
+pub const QMI_SVC_VOICE: u32 = 0x0009;
 pub const QMI_SVC_IMSS: u32 = 0x0012;
 pub const QMI_SVC_IMSA: u32 = 0x0021;
 /// QMI IMS Data Connection Manager (`QMI_IMS_DCM`, 770, IDL v1.22, AP CSI server).
 pub const QMI_SVC_IMS_DCM: u32 = 0x0302;
+
+// QMI_VOICE (0x0009) Message IDs (verified from SM8735 libqcrilNrVoiceModule.so)
+pub const QMI_VOICE_IND_REGISTER: u16 = 0x0003;
+pub const QMI_VOICE_DIAL_CALL: u16 = 0x0020;
+pub const QMI_VOICE_END_CALL: u16 = 0x0021;
+pub const QMI_VOICE_ANSWER_CALL: u16 = 0x0022;
+pub const QMI_VOICE_START_CONT_DTMF: u16 = 0x0029;
+pub const QMI_VOICE_STOP_CONT_DTMF: u16 = 0x002A;
+pub const QMI_VOICE_ALL_CALL_STATUS_IND: u16 = 0x002E;
+pub const QMI_VOICE_GET_ALL_CALL_INFO: u16 = 0x002F;
+pub const QMI_VOICE_MANAGE_CALLS: u16 = 0x0031;
+pub const QMI_VOICE_BIND_SUBSCRIPTION: u16 = 0x0044;
+
+// Qualcomm `call_type_enum_v02` IMS/IP values (verified from libqcrilNrVoiceModule.so
+// `convert_call_info_to_qmi` @ 0xad950 and `qcril_qmi_voice_set_domain_elab_from_call_type` @ 0xb0950)
+pub const VOICE_CALL_TYPE_VOICE_IP: u8 = 0x02;
+pub const VOICE_CALL_TYPE_VT: u8 = 0x03;
+pub const VOICE_CALL_TYPE_EMERGENCY_IP: u8 = 0x0B;
+pub const VOICE_CALL_TYPE_EMERGENCY_VT: u8 = 0x0D;
+pub const VOICE_ANSWER_REJECT_FLAG: u8 = 0x01;
+pub const VOICE_SUPS_HOLD_ACTIVE_ACCEPT_HELD_OR_WAITING: u8 = 0x03;
 
 // QMI SDU Header constants
 pub const QMI_HDR_LEN: usize = 7;
@@ -1900,6 +1922,228 @@ struct OutboundEvent {
     payload: Vec<u8>,
 }
 
+#[inline]
+pub fn is_ims_voice_call_type(call_type: u8) -> bool {
+    matches!(
+        call_type,
+        VOICE_CALL_TYPE_VOICE_IP
+            | VOICE_CALL_TYPE_VT
+            | VOICE_CALL_TYPE_EMERGENCY_IP
+            | VOICE_CALL_TYPE_EMERGENCY_VT
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QmiImsCallStatus {
+    pub call_id: u8,
+    pub raw_state: u8,
+    pub call_type: u8,
+    pub is_mt: bool,
+    pub is_video: bool,
+    pub number: String,
+    pub end_reason: u16,
+}
+
+fn build_qmi_req(txn_id: u16, msg_id: u16, tlvs: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(QMI_HDR_LEN + tlvs.len());
+    out.push(QMI_CTRL_REQ);
+    out.extend_from_slice(&txn_id.to_le_bytes());
+    out.extend_from_slice(&msg_id.to_le_bytes());
+    out.extend_from_slice(&(tlvs.len() as u16).to_le_bytes());
+    out.extend_from_slice(tlvs);
+    out
+}
+
+fn push_tlv(buf: &mut Vec<u8>, tag: u8, val: &[u8]) {
+    buf.push(tag);
+    buf.extend_from_slice(&(val.len() as u16).to_le_bytes());
+    buf.extend_from_slice(val);
+}
+
+/// Encode `QMI_VOICE_BIND_SUBSCRIPTION` (`0x0044`): `TLV 0x01` = `u8` slot (`0=PRIMARY, 1=SECONDARY`).
+pub fn encode_voice_bind_subscription(txn_id: u16, slot: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(4);
+    push_tlv(&mut tlvs, 0x01, &[slot]);
+    build_qmi_req(txn_id, QMI_VOICE_BIND_SUBSCRIPTION, &tlvs)
+}
+
+/// Encode `QMI_VOICE_IND_REGISTER` (`0x0003`) for DTMF (`0x10`), SUPS (`0x12`),
+/// call events / `ALL_CALL_STATUS_IND` (`0x13`), and speech codec (`0x15`).
+pub fn encode_voice_ind_register(txn_id: u16) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(16);
+    push_tlv(&mut tlvs, 0x10, &[1]);
+    push_tlv(&mut tlvs, 0x12, &[1]);
+    push_tlv(&mut tlvs, 0x13, &[1]);
+    push_tlv(&mut tlvs, 0x15, &[1]);
+    build_qmi_req(txn_id, QMI_VOICE_IND_REGISTER, &tlvs)
+}
+
+/// Strip `tel:` / `sip:` URI wrappers so `QMI_VOICE_DIAL_CALL` receives a clean dial string.
+pub fn normalize_dial_number(raw: &str) -> String {
+    let s = raw.trim();
+    let stripped = s
+        .strip_prefix("tel:")
+        .or_else(|| s.strip_prefix("sip:"))
+        .unwrap_or(s);
+    let no_params = stripped.split(';').next().unwrap_or(stripped);
+    let user_part = no_params.split('@').next().unwrap_or(no_params);
+    user_part.trim().to_string()
+}
+
+/// Encode `QMI_VOICE_DIAL_CALL` (`0x0020`) for VoLTE (`0x02`) / ViLTE (`0x03`) / Emergency IP (`0x0B`).
+pub fn encode_voice_dial_call_ims(txn_id: u16, number: &str, call_type: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(16 + number.len());
+    push_tlv(&mut tlvs, 0x01, number.as_bytes());
+    push_tlv(&mut tlvs, 0x10, &[call_type]);
+    build_qmi_req(txn_id, QMI_VOICE_DIAL_CALL, &tlvs)
+}
+
+/// Encode `QMI_VOICE_END_CALL` (`0x0021`).
+pub fn encode_voice_end_call(txn_id: u16, call_id: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(4);
+    push_tlv(&mut tlvs, 0x01, &[call_id]);
+    build_qmi_req(txn_id, QMI_VOICE_END_CALL, &tlvs)
+}
+
+/// Encode `QMI_VOICE_ANSWER_CALL` (`0x0022`).
+pub fn encode_voice_answer_call_ims(
+    txn_id: u16,
+    call_id: u8,
+    call_type: u8,
+    reject: bool,
+) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(12);
+    push_tlv(&mut tlvs, 0x01, &[call_id]);
+    push_tlv(&mut tlvs, 0x10, &[call_type]);
+    if reject {
+        push_tlv(&mut tlvs, 0x15, &[VOICE_ANSWER_REJECT_FLAG]);
+    }
+    build_qmi_req(txn_id, QMI_VOICE_ANSWER_CALL, &tlvs)
+}
+
+/// Encode `QMI_VOICE_MANAGE_CALLS` (`0x0031`).
+pub fn encode_voice_manage_calls(txn_id: u16, sups_type: u8, call_id: Option<u8>) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(8);
+    push_tlv(&mut tlvs, 0x01, &[sups_type]);
+    if let Some(id) = call_id {
+        if id != 0 {
+            push_tlv(&mut tlvs, 0x10, &[id]);
+        }
+    }
+    build_qmi_req(txn_id, QMI_VOICE_MANAGE_CALLS, &tlvs)
+}
+
+/// Encode `QMI_VOICE_START_CONT_DTMF` (`0x0029`).
+pub fn encode_voice_start_cont_dtmf(txn_id: u16, call_id: u8, digit: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(5);
+    push_tlv(&mut tlvs, 0x01, &[call_id, digit]);
+    build_qmi_req(txn_id, QMI_VOICE_START_CONT_DTMF, &tlvs)
+}
+
+/// Encode `QMI_VOICE_STOP_CONT_DTMF` (`0x002A`).
+pub fn encode_voice_stop_cont_dtmf(txn_id: u16, call_id: u8) -> Vec<u8> {
+    let mut tlvs = Vec::with_capacity(4);
+    push_tlv(&mut tlvs, 0x01, &[call_id]);
+    build_qmi_req(txn_id, QMI_VOICE_STOP_CONT_DTMF, &tlvs)
+}
+
+/// Decode `call_id` from `QMI_VOICE_DIAL_CALL` / `END_CALL` / `ANSWER_CALL` response.
+pub fn decode_voice_call_id_resp(payload: &[u8]) -> Result<u8, u16> {
+    let (res, err) = parse_qmi_result(payload).ok_or(QMI_ERR_MALFORMED_MSG)?;
+    if res != QMI_RESULT_SUCCESS {
+        return Err(err);
+    }
+    if let Some(tlv) = find_tlv(payload, 0x10).or_else(|| find_tlv(payload, 0x01)) {
+        if let Some(&call_id) = tlv.first() {
+            return Ok(call_id);
+        }
+    }
+    Err(QMI_ERR_MALFORMED_MSG)
+}
+
+/// Decode `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) filtering strictly for IMS/IP calls
+/// (`call_type` in `{0x02, 0x03, 0x0B, 0x0D}`).
+pub fn decode_voice_all_call_status_ims(payload: &[u8]) -> Option<Vec<QmiImsCallStatus>> {
+    let call_tlv = find_tlv(payload, 0x01)?;
+    if call_tlv.is_empty() {
+        return None;
+    }
+    let count = call_tlv[0] as usize;
+    let mut out = Vec::with_capacity(count);
+    let mut off = 1usize;
+
+    for _ in 0..count {
+        if off + 7 > call_tlv.len() {
+            return None;
+        }
+        let call_id = call_tlv[off];
+        let raw_state = call_tlv[off + 1];
+        let call_type = call_tlv[off + 2];
+        let direction = call_tlv[off + 3];
+        off += 7;
+
+        if !is_ims_voice_call_type(call_type) {
+            continue;
+        }
+        out.push(QmiImsCallStatus {
+            call_id,
+            raw_state,
+            call_type,
+            is_mt: direction == 0x02,
+            is_video: matches!(call_type, VOICE_CALL_TYPE_VT | VOICE_CALL_TYPE_EMERGENCY_VT),
+            number: String::new(),
+            end_reason: 0,
+        });
+    }
+
+    // Parse optional remote_party_number array (`TLV 0x10`).
+    if let Some(num_tlv) = find_tlv(payload, 0x10) {
+        if !num_tlv.is_empty() {
+            let num_count = num_tlv[0] as usize;
+            let mut noff = 1usize;
+            for _ in 0..num_count {
+                if noff + 3 > num_tlv.len() {
+                    break;
+                }
+                let cid = num_tlv[noff];
+                let _pi = num_tlv[noff + 1];
+                let nlen = num_tlv[noff + 2] as usize;
+                noff += 3;
+                if noff + nlen > num_tlv.len() {
+                    break;
+                }
+                if let Ok(num_str) = core::str::from_utf8(&num_tlv[noff..noff + nlen]) {
+                    if let Some(entry) = out.iter_mut().find(|c| c.call_id == cid) {
+                        entry.number = num_str.to_string();
+                    }
+                }
+                noff += nlen;
+            }
+        }
+    }
+
+    // Parse optional call_end_reason array (`TLV 0x20`: `[call_id, reason_lo, reason_hi]`).
+    if let Some(cer_tlv) = find_tlv(payload, 0x20) {
+        if !cer_tlv.is_empty() {
+            let cer_count = cer_tlv[0] as usize;
+            let mut coff = 1usize;
+            for _ in 0..cer_count {
+                if coff + 3 > cer_tlv.len() {
+                    break;
+                }
+                let cid = cer_tlv[coff];
+                let reason = u16::from_le_bytes([cer_tlv[coff + 1], cer_tlv[coff + 2]]);
+                if let Some(entry) = out.iter_mut().find(|c| c.call_id == cid) {
+                    entry.end_reason = reason;
+                }
+                coff += 3;
+            }
+        }
+    }
+
+    Some(out)
+}
+
 struct ActiveCall {
     dialog: CallDialog,
     audio_rtp: RtpPacketizer,
@@ -1907,14 +2151,17 @@ struct ActiveCall {
     dtmf_gen: DtmfGenerator,
     muted: bool,
     held: bool,
+    is_video: bool,
+    modem_call_id: Option<u8>,
     rtp_packets_sent: u32,
 }
 
-/// Per-slot live QRTR/QMI clients (`QMI_IMSA`, `QMI_IMSS`, `QMI_WMS`).
+/// Per-slot live QRTR/QMI clients (`QMI_IMSA`, `QMI_IMSS`, `QMI_WMS`, `QMI_VOICE`).
 struct QmiSlotClients {
     imsa: Option<QrtrServiceClient>,
     imss: Option<QrtrServiceClient>,
     wms: Option<QrtrServiceClient>,
+    voice: Option<QrtrServiceClient>,
 }
 
 impl QmiSlotClients {
@@ -1923,6 +2170,7 @@ impl QmiSlotClients {
             imsa: None,
             imss: None,
             wms: None,
+            voice: None,
         }
     }
 
@@ -2019,6 +2267,48 @@ impl QmiSlotClients {
             }
         }
         self.wms.as_mut()
+    }
+
+    fn ensure_voice(&mut self, slot_id: i32) -> Option<&mut QrtrServiceClient> {
+        if self.voice.is_none() {
+            if let Ok(mut client) = QrtrServiceClient::open_and_discover(QMI_SVC_VOICE) {
+                let slot = slot_id.max(0) as u8;
+                let mut ignored_inds = Vec::new();
+
+                let txn_bind = client.alloc_txn_id();
+                let req_bind = encode_voice_bind_subscription(txn_bind, slot);
+                let bind_res = client
+                    .rpc(
+                        &req_bind,
+                        QMI_VOICE_BIND_SUBSCRIPTION,
+                        txn_bind,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored_inds,
+                    )
+                    .ok()
+                    .and_then(|p| parse_qmi_result(&p));
+
+                let txn_ind = client.alloc_txn_id();
+                let req_ind = encode_voice_ind_register(txn_ind);
+                let ind_res = client
+                    .rpc(
+                        &req_ind,
+                        QMI_VOICE_IND_REGISTER,
+                        txn_ind,
+                        QMI_RPC_TIMEOUT_MS,
+                        &mut ignored_inds,
+                    )
+                    .ok()
+                    .and_then(|p| parse_qmi_result(&p));
+
+                ims_log(&format!(
+                    "QMI_VOICE init slot={} bind={:?} ind_reg={:?}",
+                    slot_id, bind_res, ind_res
+                ));
+                self.voice = Some(client);
+            }
+        }
+        self.voice.as_mut()
     }
 }
 
@@ -2225,6 +2515,150 @@ impl SlotState {
             }
         }
     }
+
+    /// Dispatch a single decoded `QMI_VOICE` indication (`0x002E` `ALL_CALL_STATUS_IND`)
+    /// for IMS/VoLTE/ViLTE calls (`call_type` in `{0x02, 0x03, 0x0B, 0x0D}`).
+    fn handle_voice_indication(
+        &mut self,
+        slot_id: i32,
+        msg_id: u16,
+        payload: &[u8],
+        events: &mut Vec<OutboundEvent>,
+    ) {
+        if msg_id != QMI_VOICE_ALL_CALL_STATUS_IND {
+            return;
+        }
+        let Some(entries) = decode_voice_all_call_status_ims(payload) else {
+            return;
+        };
+
+        for entry in entries {
+            let mut matched_key = self
+                .calls
+                .iter()
+                .find(|(_, c)| c.modem_call_id == Some(entry.call_id))
+                .map(|(k, _)| k.clone());
+
+            if matched_key.is_none() && !entry.is_mt {
+                if let Some((k, c)) = self
+                    .calls
+                    .iter_mut()
+                    .find(|(_, c)| c.modem_call_id.is_none())
+                {
+                    c.modem_call_id = Some(entry.call_id);
+                    matched_key = Some(k.clone());
+                }
+            }
+
+            // New incoming MT VoLTE/ViLTE call (0x02 INCOMING, 0x07 WAITING, 0x0A SETUP).
+            if matched_key.is_none() && entry.is_mt && matches!(entry.raw_state, 0x02 | 0x07 | 0x0A)
+            {
+                let call_id = format!("mt-{}-{}", slot_id, entry.call_id);
+                let session_id = self.next_session_id;
+                self.next_session_id = self.next_session_id.wrapping_add(1);
+                let audio_port = self.alloc_audio_port();
+                let local_ip = self.registration.config.local_ip.clone();
+                let sdp_offer = if entry.is_video {
+                    let video_port = self.alloc_video_port();
+                    SdpSession::build_vilte_offer(&local_ip, audio_port, video_port, session_id)
+                } else {
+                    SdpSession::build_volte_offer(&local_ip, audio_port, session_id)
+                };
+                let remote_uri = if entry.number.is_empty() {
+                    "tel:unknown".to_string()
+                } else {
+                    format!("tel:{}", entry.number)
+                };
+                let params = OutgoingCallParams {
+                    call_id: call_id.clone(),
+                    local_tag: format!("tag-{session_id}"),
+                    local_uri: self.registration.preferred_identity().to_string(),
+                    remote_uri,
+                    local_contact: self.registration.config.local_contact_uri(),
+                    local_via_host: self.registration.config.local_via_host(),
+                    transport: self.registration.config.transport,
+                    route_set: self.registration.service_route_uris(),
+                    access_network_info: Some(self.registration.config.access_network_info.clone()),
+                    sdp_offer,
+                    is_video: entry.is_video,
+                };
+                let (mut dialog, _) = CallDialog::start_outgoing(params);
+                dialog.state = CallState::Incoming;
+                let ssrc = 0x5956_0000u32 ^ (session_id as u32);
+                self.calls.insert(
+                    call_id.clone(),
+                    ActiveCall {
+                        dialog,
+                        audio_rtp: RtpPacketizer::new(ssrc, 107, 1, 0),
+                        _jitter_buf: AdaptiveJitterBuffer::with_default_plc(
+                            JitterConfig::default(),
+                        ),
+                        dtmf_gen: DtmfGenerator::new(16_000, 20),
+                        muted: false,
+                        held: false,
+                        is_video: entry.is_video,
+                        modem_call_id: Some(entry.call_id),
+                        rtp_packets_sent: 0,
+                    },
+                );
+                ims_log(&format!(
+                    "QMI_VOICE MT VoLTE slot={} modem_cid={} callId={} caller={} video={}",
+                    slot_id, entry.call_id, call_id, entry.number, entry.is_video
+                ));
+                let body = format!(
+                    "callId={};caller={};video={};modemCallId={}",
+                    call_id, entry.number, entry.is_video, entry.call_id
+                );
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_INCOMING_CALL,
+                    token: entry.call_id as u32,
+                    payload: body.into_bytes(),
+                });
+                continue;
+            }
+
+            let Some(call_id) = matched_key else {
+                continue;
+            };
+
+            let (state_str, next_dialog_state, is_held, is_ended) = match entry.raw_state {
+                0x01 | 0x04 => ("CALLING", CallState::Calling, false, false),
+                0x02 | 0x07 | 0x0A => ("INCOMING", CallState::Incoming, false, false),
+                0x05 => ("ALERTING", CallState::Ringing, false, false),
+                0x03 => ("ESTABLISHED", CallState::Established, false, false),
+                0x06 => ("HOLDING", CallState::Established, true, false),
+                0x08 | 0x09 => ("TERMINATED", CallState::Terminated, false, true),
+                _ => continue,
+            };
+
+            let mut changed = true;
+            if is_ended {
+                self.calls.remove(&call_id);
+            } else if let Some(call) = self.calls.get_mut(&call_id) {
+                changed = call.dialog.state != next_dialog_state || call.held != is_held;
+                call.dialog.state = next_dialog_state;
+                call.held = is_held;
+            }
+
+            if changed {
+                ims_log(&format!(
+                    "QMI_VOICE IND slot={} modem_cid={} callId={} raw_state=0x{:02X} -> {} held={} reason={}",
+                    slot_id, entry.call_id, call_id, entry.raw_state, state_str, is_held, entry.end_reason
+                ));
+                let body = format!(
+                    "callId={};state={};video={};held={};modemCallId={};reason={}",
+                    call_id, state_str, entry.is_video, is_held, entry.call_id, entry.end_reason
+                );
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_CALL_STATE_CHANGED,
+                    token: entry.call_id as u32,
+                    payload: body.into_bytes(),
+                });
+            }
+        }
+    }
 }
 
 struct EngineInner {
@@ -2300,17 +2734,16 @@ fn dispatch_events(binding: CallbackBinding, events: &[OutboundEvent]) {
 
 impl YasvaraImsEngine {
     /// Lazily spawns the background QRTR indication listener thread once any live
-    /// `QMI_IMSA` or `QMI_WMS` socket is open.
+    /// `QMI_IMSA`, `QMI_WMS`, or `QMI_VOICE` socket is open.
     fn ensure_indication_thread(&self) {
         let has_live_fd = self
             .inner
             .lock()
             .ok()
             .map(|inner| {
-                inner
-                    .slots
-                    .values()
-                    .any(|s| s.qmi.imsa.is_some() || s.qmi.wms.is_some())
+                inner.slots.values().any(|s| {
+                    s.qmi.imsa.is_some() || s.qmi.wms.is_some() || s.qmi.voice.is_some()
+                })
             })
             .unwrap_or(false);
         if !has_live_fd {
@@ -2335,21 +2768,33 @@ impl YasvaraImsEngine {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QmiWatchKind {
+    Imsa,
+    Wms,
+    Voice,
+}
+
 fn qmi_indication_loop(inner: Arc<Mutex<EngineInner>>, shutdown: Arc<AtomicBool>) {
     let mut rx_buf = [0u8; QMI_RX_BUF_SIZE];
     while !shutdown.load(Ordering::Acquire) {
-        // Snapshot (slot_id, is_imsa, fd) without holding the mutex across poll().
-        let mut watch: Vec<(i32, bool, i32)> = Vec::new();
+        // Snapshot (slot_id, kind, fd) without holding the mutex across poll().
+        let mut watch: Vec<(i32, QmiWatchKind, i32)> = Vec::new();
         if let Ok(guard) = inner.lock() {
             for (&slot_id, slot) in &guard.slots {
                 if let Some(ref imsa) = slot.qmi.imsa {
                     if imsa.fd() >= 0 {
-                        watch.push((slot_id, true, imsa.fd()));
+                        watch.push((slot_id, QmiWatchKind::Imsa, imsa.fd()));
                     }
                 }
                 if let Some(ref wms) = slot.qmi.wms {
                     if wms.fd() >= 0 {
-                        watch.push((slot_id, false, wms.fd()));
+                        watch.push((slot_id, QmiWatchKind::Wms, wms.fd()));
+                    }
+                }
+                if let Some(ref voice) = slot.qmi.voice {
+                    if voice.fd() >= 0 {
+                        watch.push((slot_id, QmiWatchKind::Voice, voice.fd()));
                     }
                 }
             }
@@ -2382,88 +2827,135 @@ fn qmi_indication_loop(inner: Arc<Mutex<EngineInner>>, shutdown: Arc<AtomicBool>
 
         if let Ok(mut guard) = inner.lock() {
             binding = guard.callback;
-            for (i, &(slot_id, is_imsa, expected_fd)) in watch.iter().enumerate() {
+            for (i, &(slot_id, kind, expected_fd)) in watch.iter().enumerate() {
                 if (pfds[i].revents & (POLLIN | POLLERR | POLLHUP)) == 0 {
                     continue;
                 }
                 let Some(slot) = guard.slots.get_mut(&slot_id) else {
                     continue;
                 };
-                if is_imsa {
-                    let mut dropped = false;
-                    if let Some(ref imsa) = slot.qmi.imsa {
-                        if imsa.fd() == expected_fd {
-                            match imsa.recv_nonblocking(&mut rx_buf) {
-                                Ok((len, src)) => {
-                                    if src.sq_port == QRTR_PORT_CTRL {
-                                        if let Some((cmd, _)) = parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                match kind {
+                    QmiWatchKind::Imsa => {
+                        let mut dropped = false;
+                        if let Some(ref imsa) = slot.qmi.imsa {
+                            if imsa.fd() == expected_fd {
+                                match imsa.recv_nonblocking(&mut rx_buf) {
+                                    Ok((len, src)) => {
+                                        if src.sq_port == QRTR_PORT_CTRL {
+                                            if let Some((cmd, _)) =
+                                                parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                                            {
+                                                if cmd == QRTR_TYPE_DEL_SERVER
+                                                    || cmd == QRTR_TYPE_BYE
+                                                {
+                                                    dropped = true;
+                                                }
+                                            }
+                                        } else if let Some((hdr, payload)) =
+                                            decode_qmi_frame(&rx_buf[..len])
                                         {
-                                            if cmd == QRTR_TYPE_DEL_SERVER || cmd == QRTR_TYPE_BYE {
-                                                dropped = true;
+                                            if hdr.ctrl_flags == QMI_CTRL_IND {
+                                                slot.handle_imsa_indication(
+                                                    slot_id,
+                                                    hdr.msg_id,
+                                                    payload,
+                                                    &mut events,
+                                                );
                                             }
                                         }
-                                    } else if let Some((hdr, payload)) =
-                                        decode_qmi_frame(&rx_buf[..len])
-                                    {
-                                        if hdr.ctrl_flags == QMI_CTRL_IND {
-                                            slot.handle_imsa_indication(
-                                                slot_id,
-                                                hdr.msg_id,
-                                                payload,
-                                                &mut events,
-                                            );
-                                        }
                                     }
+                                    Err(ETIMEDOUT) => {}
+                                    Err(_) => dropped = true,
                                 }
-                                Err(ETIMEDOUT) => {}
-                                Err(_) => dropped = true,
                             }
                         }
+                        if dropped {
+                            slot.qmi.imsa = None;
+                            let info = ImsaRegistrationInfo {
+                                status: ImsaRegStatus::NotRegistered,
+                                error_code: None,
+                                error_string: Some("modem_ssr".to_string()),
+                                network: ImsaRatType::Unknown,
+                                p_associated_uris: Vec::new(),
+                            };
+                            slot.apply_modem_reg_status(slot_id, 0, &info, &mut events);
+                        }
                     }
-                    if dropped {
-                        slot.qmi.imsa = None;
-                        let info = ImsaRegistrationInfo {
-                            status: ImsaRegStatus::NotRegistered,
-                            error_code: None,
-                            error_string: Some("modem_ssr".to_string()),
-                            network: ImsaRatType::Unknown,
-                            p_associated_uris: Vec::new(),
-                        };
-                        slot.apply_modem_reg_status(slot_id, 0, &info, &mut events);
-                    }
-                } else {
-                    let mut dropped = false;
-                    if let Some(ref wms) = slot.qmi.wms {
-                        if wms.fd() == expected_fd {
-                            match wms.recv_nonblocking(&mut rx_buf) {
-                                Ok((len, src)) => {
-                                    if src.sq_port == QRTR_PORT_CTRL {
-                                        if let Some((cmd, _)) = parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                    QmiWatchKind::Wms => {
+                        let mut dropped = false;
+                        if let Some(ref wms) = slot.qmi.wms {
+                            if wms.fd() == expected_fd {
+                                match wms.recv_nonblocking(&mut rx_buf) {
+                                    Ok((len, src)) => {
+                                        if src.sq_port == QRTR_PORT_CTRL {
+                                            if let Some((cmd, _)) =
+                                                parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                                            {
+                                                if cmd == QRTR_TYPE_DEL_SERVER
+                                                    || cmd == QRTR_TYPE_BYE
+                                                {
+                                                    dropped = true;
+                                                }
+                                            }
+                                        } else if let Some((hdr, payload)) =
+                                            decode_qmi_frame(&rx_buf[..len])
                                         {
-                                            if cmd == QRTR_TYPE_DEL_SERVER || cmd == QRTR_TYPE_BYE {
-                                                dropped = true;
+                                            if hdr.ctrl_flags == QMI_CTRL_IND {
+                                                slot.handle_wms_indication(
+                                                    slot_id,
+                                                    hdr.msg_id,
+                                                    payload,
+                                                    &mut events,
+                                                );
                                             }
                                         }
-                                    } else if let Some((hdr, payload)) =
-                                        decode_qmi_frame(&rx_buf[..len])
-                                    {
-                                        if hdr.ctrl_flags == QMI_CTRL_IND {
-                                            slot.handle_wms_indication(
-                                                slot_id,
-                                                hdr.msg_id,
-                                                payload,
-                                                &mut events,
-                                            );
-                                        }
                                     }
+                                    Err(ETIMEDOUT) => {}
+                                    Err(_) => dropped = true,
                                 }
-                                Err(ETIMEDOUT) => {}
-                                Err(_) => dropped = true,
                             }
                         }
+                        if dropped {
+                            slot.qmi.wms = None;
+                        }
                     }
-                    if dropped {
-                        slot.qmi.wms = None;
+                    QmiWatchKind::Voice => {
+                        let mut dropped = false;
+                        if let Some(ref voice) = slot.qmi.voice {
+                            if voice.fd() == expected_fd {
+                                match voice.recv_nonblocking(&mut rx_buf) {
+                                    Ok((len, src)) => {
+                                        if src.sq_port == QRTR_PORT_CTRL {
+                                            if let Some((cmd, _)) =
+                                                parse_qrtr_ctrl_pkt(&rx_buf[..len])
+                                            {
+                                                if cmd == QRTR_TYPE_DEL_SERVER
+                                                    || cmd == QRTR_TYPE_BYE
+                                                {
+                                                    dropped = true;
+                                                }
+                                            }
+                                        } else if let Some((hdr, payload)) =
+                                            decode_qmi_frame(&rx_buf[..len])
+                                        {
+                                            if hdr.ctrl_flags == QMI_CTRL_IND {
+                                                slot.handle_voice_indication(
+                                                    slot_id,
+                                                    hdr.msg_id,
+                                                    payload,
+                                                    &mut events,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Err(ETIMEDOUT) => {}
+                                    Err(_) => dropped = true,
+                                }
+                            }
+                        }
+                        if dropped {
+                            slot.qmi.voice = None;
+                        }
                     }
                 }
             }
@@ -2584,8 +3076,9 @@ impl EngineInner {
                         }
                     }
                 }
-                // Pre-bind QMI_WMS for SMSoIP if available.
+                // Pre-bind QMI_WMS (SMSoIP) and QMI_VOICE (VoLTE/ViLTE) if available.
                 let _ = slot.qmi.ensure_wms(slot_id);
+                let _ = slot.qmi.ensure_voice(slot_id);
                 // Bind QMI_IMSA, register indications, and query real modem reg & service status.
                 // Never emit fake/synthetic REGISTERED or SMS capabilities!
                 events.extend(Self::query_imsa_status(slot, slot_id, token));
@@ -2771,30 +3264,123 @@ impl EngineInner {
                 let state_str = call_state_name(dialog.state);
 
                 let ssrc = 0x5956_0000u32 ^ (session_id as u32);
-                let active_call = ActiveCall {
-                    dialog,
-                    audio_rtp: RtpPacketizer::new(ssrc, 107, 1, 0),
-                    _jitter_buf: AdaptiveJitterBuffer::with_default_plc(JitterConfig::default()),
-                    dtmf_gen: DtmfGenerator::new(16_000, 20),
-                    muted: false,
-                    held: false,
-                    rtp_packets_sent: 0,
+                let dial_num = normalize_dial_number(callee);
+                let qmi_call_type = if is_video {
+                    VOICE_CALL_TYPE_VT
+                } else {
+                    VOICE_CALL_TYPE_VOICE_IP
                 };
-                slot.calls.insert(call_id.clone(), active_call);
 
-                let body = format!(
-                    "callId={call_id};state={state_str};video={is_video};sipLen={sip_len}"
-                );
-                events.push(OutboundEvent {
-                    slot_id,
-                    opcode: EVT_CALL_STATE_CHANGED,
-                    token,
-                    payload: body.into_bytes(),
-                });
+                let mut pending_voice_inds = Vec::new();
+                let mut modem_call_id: Option<u8> = None;
+                let mut dial_err: Option<u16> = None;
+
+                if !dial_num.is_empty() {
+                    if let Some(voice) = slot.qmi.ensure_voice(slot_id) {
+                        let txn = voice.alloc_txn_id();
+                        let req = encode_voice_dial_call_ims(txn, &dial_num, qmi_call_type);
+                        match voice.rpc(
+                            &req,
+                            QMI_VOICE_DIAL_CALL,
+                            txn,
+                            QMI_RPC_TIMEOUT_MS,
+                            &mut pending_voice_inds,
+                        ) {
+                            Ok(resp) => match decode_voice_call_id_resp(&resp) {
+                                Ok(cid) => {
+                                    modem_call_id = Some(cid);
+                                    ims_log(&format!(
+                                        "QMI_VOICE_DIAL_CALL slot={} num={} type=0x{:02X} -> modem_cid={}",
+                                        slot_id, dial_num, qmi_call_type, cid
+                                    ));
+                                }
+                                Err(err) => {
+                                    dial_err = Some(err);
+                                    ims_log(&format!(
+                                        "QMI_VOICE_DIAL_CALL slot={} num={} type=0x{:02X} qmi_err=0x{:04X}",
+                                        slot_id, dial_num, qmi_call_type, err
+                                    ));
+                                }
+                            },
+                            Err(e) => {
+                                dial_err = Some(0xFFFF);
+                                ims_log(&format!(
+                                    "QMI_VOICE_DIAL_CALL slot={} num={} rpc_err={}",
+                                    slot_id, dial_num, e
+                                ));
+                            }
+                        }
+                    }
+                }
+
+                if let Some(err_code) = dial_err {
+                    let body = format!(
+                        "callId={call_id};state=TERMINATED;video={is_video};reason={err_code}"
+                    );
+                    events.push(OutboundEvent {
+                        slot_id,
+                        opcode: EVT_CALL_STATE_CHANGED,
+                        token,
+                        payload: body.into_bytes(),
+                    });
+                } else {
+                    let active_call = ActiveCall {
+                        dialog,
+                        audio_rtp: RtpPacketizer::new(ssrc, 107, 1, 0),
+                        _jitter_buf: AdaptiveJitterBuffer::with_default_plc(
+                            JitterConfig::default(),
+                        ),
+                        dtmf_gen: DtmfGenerator::new(16_000, 20),
+                        muted: false,
+                        held: false,
+                        is_video,
+                        modem_call_id,
+                        rtp_packets_sent: 0,
+                    };
+                    slot.calls.insert(call_id.clone(), active_call);
+
+                    let body = format!(
+                        "callId={call_id};state={state_str};video={is_video};sipLen={sip_len}"
+                    );
+                    events.push(OutboundEvent {
+                        slot_id,
+                        opcode: EVT_CALL_STATE_CHANGED,
+                        token,
+                        payload: body.into_bytes(),
+                    });
+
+                    for (hdr, ind_payload) in pending_voice_inds {
+                        slot.handle_voice_indication(slot_id, hdr.msg_id, &ind_payload, &mut events);
+                    }
+                }
             }
             CMD_CALL_ACCEPT => {
                 let kv = parse_kv(payload);
                 if let Some(call_id) = kv.get("callId").copied() {
+                    let (modem_cid, is_video) = slot
+                        .calls
+                        .get(call_id)
+                        .map(|c| (c.modem_call_id, c.is_video))
+                        .unwrap_or((None, false));
+                    let mut pending_inds = Vec::new();
+                    if let Some(cid) = modem_cid {
+                        if let Some(voice) = slot.qmi.ensure_voice(slot_id) {
+                            let txn = voice.alloc_txn_id();
+                            let ct = if is_video {
+                                VOICE_CALL_TYPE_VT
+                            } else {
+                                VOICE_CALL_TYPE_VOICE_IP
+                            };
+                            let req = encode_voice_answer_call_ims(txn, cid, ct, false);
+                            let _ = voice.rpc(
+                                &req,
+                                QMI_VOICE_ANSWER_CALL,
+                                txn,
+                                QMI_RPC_TIMEOUT_MS,
+                                &mut pending_inds,
+                            );
+                        }
+                    }
                     if let Some(call) = slot.calls.get_mut(call_id) {
                         call.dialog.state = CallState::Established;
                         let body = format!(
@@ -2808,6 +3394,9 @@ impl EngineInner {
                             payload: body.into_bytes(),
                         });
                     }
+                    for (hdr, ind_payload) in pending_inds {
+                        slot.handle_voice_indication(slot_id, hdr.msg_id, &ind_payload, &mut events);
+                    }
                 }
             }
             CMD_CALL_REJECT | CMD_CALL_TERMINATE => {
@@ -2815,7 +3404,11 @@ impl EngineInner {
                 if let Some(call_id) = kv.get("callId").copied() {
                     let mut sip_len = 0usize;
                     let mut rtcp_len = 0usize;
+                    let mut modem_cid = None;
+                    let mut is_video = false;
                     if let Some(mut call) = slot.calls.remove(call_id) {
+                        modem_cid = call.modem_call_id;
+                        is_video = call.is_video;
                         let req = if call.dialog.state == CallState::Established {
                             call.dialog.create_bye()
                         } else {
@@ -2828,6 +3421,36 @@ impl EngineInner {
                         });
                         if let Ok(bytes) = RtcpPacket::serialize_compound(&[bye]) {
                             rtcp_len = bytes.len();
+                        }
+                    }
+                    if let Some(cid) = modem_cid {
+                        let mut ignored = Vec::new();
+                        if let Some(voice) = slot.qmi.ensure_voice(slot_id) {
+                            let txn = voice.alloc_txn_id();
+                            if opcode == CMD_CALL_REJECT {
+                                let ct = if is_video {
+                                    VOICE_CALL_TYPE_VT
+                                } else {
+                                    VOICE_CALL_TYPE_VOICE_IP
+                                };
+                                let req = encode_voice_answer_call_ims(txn, cid, ct, true);
+                                let _ = voice.rpc(
+                                    &req,
+                                    QMI_VOICE_ANSWER_CALL,
+                                    txn,
+                                    QMI_RPC_TIMEOUT_MS,
+                                    &mut ignored,
+                                );
+                            } else {
+                                let req = encode_voice_end_call(txn, cid);
+                                let _ = voice.rpc(
+                                    &req,
+                                    QMI_VOICE_END_CALL,
+                                    txn,
+                                    QMI_RPC_TIMEOUT_MS,
+                                    &mut ignored,
+                                );
+                            }
                         }
                     }
                     let body = format!(
@@ -2844,6 +3467,25 @@ impl EngineInner {
             CMD_CALL_HOLD | CMD_CALL_RESUME => {
                 let kv = parse_kv(payload);
                 if let Some(call_id) = kv.get("callId").copied() {
+                    let modem_cid = slot.calls.get(call_id).and_then(|c| c.modem_call_id);
+                    if let Some(cid) = modem_cid {
+                        let mut ignored = Vec::new();
+                        if let Some(voice) = slot.qmi.ensure_voice(slot_id) {
+                            let txn = voice.alloc_txn_id();
+                            let req = encode_voice_manage_calls(
+                                txn,
+                                VOICE_SUPS_HOLD_ACTIVE_ACCEPT_HELD_OR_WAITING,
+                                Some(cid),
+                            );
+                            let _ = voice.rpc(
+                                &req,
+                                QMI_VOICE_MANAGE_CALLS,
+                                txn,
+                                QMI_RPC_TIMEOUT_MS,
+                                &mut ignored,
+                            );
+                        }
+                    }
                     if let Some(call) = slot.calls.get_mut(call_id) {
                         call.held = opcode == CMD_CALL_HOLD;
                         let body = format!(
@@ -2870,11 +3512,50 @@ impl EngineInner {
             }
             CMD_CALL_DTMF => {
                 let kv = parse_kv(payload);
+                let action = kv.get("action").copied().unwrap_or("burst");
                 let digit = kv
                     .get("digit")
                     .and_then(|s| s.chars().next())
                     .unwrap_or('0');
                 if let Some(call_id) = kv.get("callId").copied() {
+                    let modem_cid = slot.calls.get(call_id).and_then(|c| c.modem_call_id);
+                    if let Some(cid) = modem_cid {
+                        let mut ignored = Vec::new();
+                        if let Some(voice) = slot.qmi.ensure_voice(slot_id) {
+                            if action == "stop" {
+                                let txn = voice.alloc_txn_id();
+                                let req = encode_voice_stop_cont_dtmf(txn, cid);
+                                let _ = voice.rpc(
+                                    &req,
+                                    QMI_VOICE_STOP_CONT_DTMF,
+                                    txn,
+                                    QMI_RPC_TIMEOUT_MS,
+                                    &mut ignored,
+                                );
+                            } else {
+                                let txn = voice.alloc_txn_id();
+                                let req = encode_voice_start_cont_dtmf(txn, cid, digit as u8);
+                                let _ = voice.rpc(
+                                    &req,
+                                    QMI_VOICE_START_CONT_DTMF,
+                                    txn,
+                                    QMI_RPC_TIMEOUT_MS,
+                                    &mut ignored,
+                                );
+                                if action != "start" {
+                                    let txn2 = voice.alloc_txn_id();
+                                    let req2 = encode_voice_stop_cont_dtmf(txn2, cid);
+                                    let _ = voice.rpc(
+                                        &req2,
+                                        QMI_VOICE_STOP_CONT_DTMF,
+                                        txn2,
+                                        QMI_RPC_TIMEOUT_MS,
+                                        &mut ignored,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if let Some(call) = slot.calls.get_mut(call_id) {
                         if let Ok(events_seq) = call.dtmf_gen.generate_digit(digit, 10, 100) {
                             let mut sent = 0u32;
@@ -3824,5 +4505,42 @@ fe8000000000000010d544fffe404986 1e 40 20 80 rmnet_data3
         assert_eq!(opcode, CMD_UPDATE_CAPABILITIES);
         assert_eq!(token, 99);
         assert_eq!(plen as usize, payload.len());
+    }
+
+    #[test]
+    fn qmi_voice_volte_dial_and_all_call_status_ind_filtering() {
+        assert_eq!(normalize_dial_number("tel:185"), "185");
+        assert_eq!(normalize_dial_number("sip:+62816124@ims.indosat.com;user=phone"), "+62816124");
+        assert!(is_ims_voice_call_type(VOICE_CALL_TYPE_VOICE_IP));
+        assert!(is_ims_voice_call_type(VOICE_CALL_TYPE_VT));
+        assert!(is_ims_voice_call_type(VOICE_CALL_TYPE_EMERGENCY_IP));
+        assert!(is_ims_voice_call_type(VOICE_CALL_TYPE_EMERGENCY_VT));
+        assert!(!is_ims_voice_call_type(0x00)); // CS voice
+
+        let dial = encode_voice_dial_call_ims(7, "185", VOICE_CALL_TYPE_VOICE_IP);
+        let (hdr, body) = decode_qmi_frame(&dial).expect("valid QMI dial frame");
+        assert_eq!(hdr.msg_id, QMI_VOICE_DIAL_CALL);
+        assert_eq!(find_tlv(body, 0x01), Some(&b"185"[..]));
+        assert_eq!(find_tlv(body, 0x10), Some(&[VOICE_CALL_TYPE_VOICE_IP][..]));
+
+        // Build ALL_CALL_STATUS_IND with 1 CS call (0x00, must be ignored) + 1 VoLTE call (0x02, ALERTING)
+        let mut ind_payload = Vec::new();
+        let call_info = [
+            2u8, // count = 2
+            1, 0x03, 0x00, 0x01, 0x01, 0x00, 0x00, // CS call id=1 (ignored)
+            2, 0x05, 0x02, 0x01, 0x01, 0x00, 0x00, // VoLTE call id=2 ALERTING MO
+        ];
+        push_tlv(&mut ind_payload, 0x01, &call_info);
+        let mut num_info = vec![1u8, 2, 0x00, 3];
+        num_info.extend_from_slice(b"185");
+        push_tlv(&mut ind_payload, 0x10, &num_info);
+
+        let parsed = decode_voice_all_call_status_ims(&ind_payload).expect("decoded IMS status");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].call_id, 2);
+        assert_eq!(parsed[0].raw_state, 0x05);
+        assert_eq!(parsed[0].number, "185");
+        assert!(!parsed[0].is_mt);
+        assert!(!parsed[0].is_video);
     }
 }

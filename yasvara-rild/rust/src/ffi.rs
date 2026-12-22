@@ -21,12 +21,13 @@ use crate::network_data::{
     DataCallParams, NetworkDataEngine, NetworkSignal, OperatorInfo, RadioTech, RegState,
     MAX_DATA_CALLS, MAX_SIM_SLOTS,
 };
+use crate::pdc::{self, PdcAction, PdcManager, PDC_CONFIG_TYPE_MODEM_SW};
 use crate::qmi_codecs::{self, QMI_CTRL_IND, QMI_CTRL_RESP};
 use crate::qmi_ims::{self, DsdsImsState};
 use crate::qrtr::{
     self, QrtrEndpoint, QrtrSocket, SockAddrQrtr, QMI_SVC_DMS, QMI_SVC_DSD, QMI_SVC_IMSA,
-    QMI_SVC_CAT, QMI_SVC_IMSS, QMI_SVC_NAS, QMI_SVC_PBM, QMI_SVC_UIM, QMI_SVC_VOICE, QMI_SVC_WDA,
-    QMI_SVC_WDS, QMI_SVC_WMS,
+    QMI_SVC_CAT, QMI_SVC_IMSS, QMI_SVC_NAS, QMI_SVC_PBM, QMI_SVC_PDC, QMI_SVC_UIM, QMI_SVC_VOICE,
+    QMI_SVC_WDA, QMI_SVC_WDS, QMI_SVC_WMS,
     QRTR_PORT_CTRL, QRTR_TYPE_BYE, QRTR_TYPE_DEL_SERVER, QRTR_TYPE_NEW_SERVER,
 };
 use crate::rmnet::NetlinkRmnet;
@@ -330,8 +331,15 @@ pub struct RildRuntime {
     completed_uim_txns: [u16; 32],
     completed_uim_cursor: usize,
     last_nas_poll_ms: u64,
+    nas_fast_poll_ticks: u8,
+    /// Last emitted `(lte_rsrp, lte_rsrq, nr5g_rsrp, gsm_rssi)` per slot for hysteresis deduplication.
+    last_emitted_signal: [(i32, i32, i32, i32); NUM_SIM_SLOTS],
     /// Last `(mcc, mnc)` queried via `NAS_GET_PLMN_NAME`/`NAS_GET_SERVING_SYSTEM` per slot to avoid 3s spam.
     plmn_name_queried: [(u16, u16); NUM_SIM_SLOTS],
+    /// Bounded retry count for `NAS_GET_PLMN_NAME` per slot when `alpha_long` is still empty.
+    plmn_name_retries: [u8; NUM_SIM_SLOTS],
+    /// QMI PDC (`0x24`) carrier MBN discovery & activation state machine.
+    pdc: PdcManager,
 }
 
 impl RildRuntime {
@@ -345,7 +353,26 @@ impl RildRuntime {
             SlotQrtrSockets::open_or_offline(),
             SlotQrtrSockets::open_or_offline(),
         ];
-        let rmnet = NetlinkRmnet::open().unwrap_or_else(|_| NetlinkRmnet::new_offline());
+        let mut rmnet = NetlinkRmnet::open().unwrap_or_else(|_| NetlinkRmnet::new_offline());
+        // Flush and bring down any stale rmnet_data0..7 interfaces left behind by a
+        // previous yasvara_rild instance so fresh WDS calls start cleanly on rmnet_data0/1
+        // and imsdaemon never attaches to an orphaned IPv6 address from a dead session.
+        if rmnet.fd() >= 0 {
+            for idx in 0..8usize {
+                let name = alloc::format!("rmnet_data{idx}");
+                if crate::rmnet::iface_is_up(&name) {
+                    if let Some(ifidx) = crate::rmnet::iface_index(&name) {
+                        let _ = rmnet.flush_iface_addrs(ifidx);
+                        let seq = rmnet.seq();
+                        let down_msg = crate::rmnet::build_rtm_setlink(ifidx, false, 0, seq);
+                        let _ = rmnet.send_msg(&down_msg);
+                        log_rild(&alloc::format!(
+                            "Startup cleanup: flushed and downed stale {name} (ifindex={ifidx})"
+                        ));
+                    }
+                }
+            }
+        }
 
         let core_services = [
             QMI_SVC_DMS,
@@ -357,6 +384,7 @@ impl RildRuntime {
             QMI_SVC_PBM,
             QMI_SVC_VOICE,
             QMI_SVC_WMS,
+            QMI_SVC_PDC,
             QMI_SVC_DSD,
             QMI_SVC_IMSS,
             QMI_SVC_IMSA,
@@ -416,7 +444,11 @@ impl RildRuntime {
             completed_uim_txns: [0; 32],
             completed_uim_cursor: 0,
             last_nas_poll_ms: 0,
+            nas_fast_poll_ticks: 0,
+            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
+            plmn_name_retries: [0; NUM_SIM_SLOTS],
+            pdc: PdcManager::new(),
         }
     }
 
@@ -473,7 +505,11 @@ impl RildRuntime {
             completed_uim_txns: [0; 32],
             completed_uim_cursor: 0,
             last_nas_poll_ms: 0,
+            nas_fast_poll_ticks: 0,
+            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
+            plmn_name_retries: [0; NUM_SIM_SLOTS],
+            pdc: PdcManager::new(),
         }
     }
 
@@ -906,6 +942,8 @@ impl RildRuntime {
         self.completed_uim_txns = [0; 32];
         self.completed_uim_cursor = 0;
         self.plmn_name_queried = [(0, 0); NUM_SIM_SLOTS];
+        self.plmn_name_retries = [0; NUM_SIM_SLOTS];
+        self.pdc.reset();
 
         // 5. Explicitly close() all per-slot QMI sockets and UIM socket (never reuse stale FDs).
         self.uim_sock.close_and_reset();
@@ -1203,7 +1241,7 @@ impl RildRuntime {
         }
 
         // 3. QMI_IMSS (0x0012 / 18) on per-slot sockets:
-        //    Bind subscription (0x0098) and query initial service enable config (0x006A).
+        //    Bind subscription (0x0098), register indications (0x002A), and query service enable config (0x0090).
         if (self.probed_svcs & 0x40) == 0 {
             if let Some(imss_ep) = self.qrtr.registry.lookup(QMI_SVC_IMSS) {
                 log_rild(&alloc::format!(
@@ -1214,10 +1252,15 @@ impl RildRuntime {
                     self.slot_socks[s].imss.registry.on_new_server(imss_ep);
                     if self.slot_socks[s].imss.fd() >= 0 {
                         let t_bind = self.alloc_qmi_txn();
+                        let t_reg = self.alloc_qmi_txn();
                         let t_cfg = self.alloc_qmi_txn();
                         let _ = self.slot_socks[s].imss.send_qmi(
                             imss_ep,
                             &qmi_ims::encode_imss_bind_subscription(t_bind, s as u32),
+                        );
+                        let _ = self.slot_socks[s].imss.send_qmi(
+                            imss_ep,
+                            &qmi_ims::encode_imss_reg_ind(t_reg),
                         );
                         let _ = self.slot_socks[s].imss.send_qmi(
                             imss_ep,
@@ -1227,6 +1270,80 @@ impl RildRuntime {
                 }
                 self.probed_svcs |= 0x40;
             }
+        }
+        // Discover available modem SW MBN configs via QMI_PDC (0x24) once.
+        if (self.probed_svcs & 0x80) == 0 {
+            if let Some(pdc_ep) = self.qrtr.registry.lookup(QMI_SVC_PDC) {
+                let t_reg = self.alloc_qmi_txn();
+                let _ = self
+                    .qrtr
+                    .send_qmi(pdc_ep, &pdc::encode_pdc_indication_register(t_reg));
+                let txn = self.alloc_qmi_txn();
+                let tok = self.pdc.alloc_token();
+                let req = pdc::encode_pdc_list_configs(txn, tok, PDC_CONFIG_TYPE_MODEM_SW);
+                let _ = self.qrtr.send_qmi(pdc_ep, &req);
+                log_rild("QMI_PDC discovered: registered IND (0x0020) & requested LIST_CONFIGS (0x0024)");
+                self.probed_svcs |= 0x80;
+            }
+        }
+    }
+
+    fn execute_pdc_actions(&mut self, actions: &[PdcAction]) {
+        let Some(pdc_ep) = self.qrtr.registry.lookup(QMI_SVC_PDC) else {
+            return;
+        };
+        for act in actions {
+            let txn = self.alloc_qmi_txn();
+            let req = match act {
+                PdcAction::GetConfigInfo {
+                    config_id,
+                    ind_token,
+                } => pdc::encode_pdc_get_config_info(
+                    txn,
+                    *ind_token,
+                    PDC_CONFIG_TYPE_MODEM_SW,
+                    config_id,
+                ),
+                PdcAction::GetSelectedConfig { slot, ind_token } => {
+                    pdc::encode_pdc_get_selected_config(
+                        txn,
+                        *ind_token,
+                        PDC_CONFIG_TYPE_MODEM_SW,
+                        *slot,
+                    )
+                }
+                PdcAction::SetSelectedConfig {
+                    slot,
+                    config_id,
+                    ind_token,
+                } => {
+                    log_rild(&alloc::format!(
+                        "QMI_PDC slot={}: selecting carrier MBN (id_len={})",
+                        slot,
+                        config_id.len()
+                    ));
+                    pdc::encode_pdc_set_selected_config(
+                        txn,
+                        *ind_token,
+                        PDC_CONFIG_TYPE_MODEM_SW,
+                        config_id,
+                        *slot,
+                    )
+                }
+                PdcAction::ActivateConfig { slot, ind_token } => {
+                    log_rild(&alloc::format!(
+                        "QMI_PDC slot={}: activating selected carrier MBN",
+                        slot
+                    ));
+                    pdc::encode_pdc_activate_config(
+                        txn,
+                        *ind_token,
+                        PDC_CONFIG_TYPE_MODEM_SW,
+                        *slot,
+                    )
+                }
+            };
+            let _ = self.qrtr.send_qmi(pdc_ep, &req);
         }
     }
 
@@ -1247,6 +1364,7 @@ impl RildRuntime {
             (QMI_SVC_WDS, qmi_codecs::QMI_SVC_WDS),
             (QMI_SVC_VOICE, qmi_codecs::QMI_SVC_VOICE),
             (QMI_SVC_WMS, qmi_codecs::QMI_SVC_WMS),
+            (QMI_SVC_PDC, QMI_SVC_PDC as u8),
             (QMI_SVC_DSD, QMI_SVC_DSD as u8),
             (QMI_SVC_IMSA, qmi_ims::QMI_SVC_IMSA as u8),
             (QMI_SVC_IMSS, qmi_ims::QMI_SVC_IMSS as u8),
@@ -1637,8 +1755,11 @@ impl RildRuntime {
                                 for s in 0..NUM_SIM_SLOTS {
                                     // If a slot has a PRESENT card whose primary USIM/SIM app is still
                                     // in DETECTED state (common for secondary DSDS slot 1), activate its
-                                    // provisioning session once so the modem transitions it to READY.
-                                    let needs_provision = if !self.provisioned_slots[s] {
+                                    // provisioning session once so the modem transitions it to READY —
+                                    // unless the user/framework explicitly disabled UICC applications.
+                                    let needs_provision = if !self.provisioned_slots[s]
+                                        && !self.modem_sim.is_uicc_apps_user_disabled(s)
+                                    {
                                         self.modem_sim.get_sim_slot(s).and_then(|info| {
                                             let aid = info.primary_aid();
                                             if info.card_state == CardState::Present
@@ -1805,28 +1926,49 @@ impl RildRuntime {
                                         );
                                     }
                                 }
-                                // Fetch operator alpha name ONCE per (mcc, mnc) when registered
-                                // and alpha_long is still empty (prevents 3s QMI 0x003E err=0x0019 spam).
+                                // Notify QMI_PDC of the slot's active PLMN so the matching carrier
+                                // MBN (Telkomsel/Indosat/XL/Smartfren/ROW) is verified/activated.
+                                if reg.mcc > 0 {
+                                    if let Some(pdc_act) =
+                                        self.pdc.notify_slot_plmn(slot, reg.mcc, reg.mnc)
+                                    {
+                                        self.execute_pdc_actions(&[pdc_act]);
+                                    }
+                                }
+                                // Fetch operator alpha name with bounded retries (up to 5x per PLMN)
+                                // while alpha_long is still empty (recovers from transient 0x0019).
                                 if Self::is_reg_in_service(reg.voice_reg, reg.data_reg)
                                     && reg.mcc > 0
-                                    && self.plmn_name_queried[slot] != (reg.mcc, reg.mnc)
                                     && self
                                         .modem_sim
                                         .get_operator(slot)
                                         .map_or(true, |o| o.alpha_long.is_empty())
                                 {
-                                    self.plmn_name_queried[slot] = (reg.mcc, reg.mnc);
-                                    if let Some(nas_ep) = self.qrtr.registry.lookup(QMI_SVC_NAS) {
-                                        if self.slot_socks[slot].nas.fd() >= 0 {
-                                            let txn_ss = self.alloc_qmi_txn();
-                                            let req_ss = modem_sim::encode_nas_get_serving_system(txn_ss);
-                                            let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_ss);
+                                    if self.plmn_name_queried[slot] != (reg.mcc, reg.mnc) {
+                                        self.plmn_name_queried[slot] = (reg.mcc, reg.mnc);
+                                        self.plmn_name_retries[slot] = 0;
+                                    }
+                                    if self.plmn_name_retries[slot] < 5 {
+                                        self.plmn_name_retries[slot] =
+                                            self.plmn_name_retries[slot].saturating_add(1);
+                                        if let Some(nas_ep) = self.qrtr.registry.lookup(QMI_SVC_NAS)
+                                        {
+                                            if self.slot_socks[slot].nas.fd() >= 0 {
+                                                let txn_ss = self.alloc_qmi_txn();
+                                                let req_ss =
+                                                    modem_sim::encode_nas_get_serving_system(txn_ss);
+                                                let _ = self.slot_socks[slot]
+                                                    .nas
+                                                    .send_qmi(nas_ep, &req_ss);
 
-                                            let txn = self.alloc_qmi_txn();
-                                            let req = modem_sim::encode_nas_get_plmn_name(
-                                                txn, reg.mcc, reg.mnc,
-                                            );
-                                            let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req);
+                                                let txn = self.alloc_qmi_txn();
+                                                let req = modem_sim::encode_nas_get_plmn_name(
+                                                    txn, reg.mcc, reg.mnc,
+                                                );
+                                                let _ = self.slot_socks[slot]
+                                                    .nas
+                                                    .send_qmi(nas_ep, &req);
+                                            }
                                         }
                                     }
                                 }
@@ -1861,12 +2003,22 @@ impl RildRuntime {
                                 gsm_rssi: s.gsm_rssi,
                             };
                             self.network_data.update_signal(slot, net_sig);
-                            self.indications.push(RildIndication::new(
-                                IndicationKind::SignalStrengthChanged,
-                                slot as i32,
-                                s.lte_rsrp,
-                                s.nr5g_rsrp,
-                            ));
+                            let prev = self.last_emitted_signal[slot];
+                            let changed = prev.0 == i32::MIN
+                                || (s.lte_rsrp - prev.0).abs() >= 2
+                                || (s.lte_rsrq - prev.1).abs() >= 2
+                                || (s.nr5g_rsrp - prev.2).abs() >= 2
+                                || (s.gsm_rssi - prev.3).abs() >= 2;
+                            if changed {
+                                self.last_emitted_signal[slot] =
+                                    (s.lte_rsrp, s.lte_rsrq, s.nr5g_rsrp, s.gsm_rssi);
+                                self.indications.push(RildIndication::new(
+                                    IndicationKind::SignalStrengthChanged,
+                                    slot as i32,
+                                    s.lte_rsrp,
+                                    s.nr5g_rsrp,
+                                ));
+                            }
                         }
                         QmiDispatchEvent::AllowedNetworkUpdated { slot, bitmap } => {
                             self.network_data.set_preferred_network_bitmap(slot, bitmap);
@@ -1901,6 +2053,12 @@ impl RildRuntime {
                     &mut self.indications,
                     &mut self.mt_sms,
                 );
+            }
+            svc if svc == QMI_SVC_PDC as u8 => {
+                let actions = self.pdc.handle_frame(frame);
+                if !actions.is_empty() {
+                    self.execute_pdc_actions(&actions);
+                }
             }
             svc if svc == qmi_ims::QMI_SVC_IMSA as u8 || svc == qmi_ims::QMI_SVC_IMSS as u8 => {
                 let svc_name = if svc == qmi_ims::QMI_SVC_IMSA as u8 {
@@ -2324,37 +2482,47 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
         }
 
         // Periodic NAS + pending-SIM poll on timeout or steady cadence.
-        // Single-SIM safe guard: only poll at 3s when at least one PRESENT SIM is
-        // not yet registered; absent SIM slots never keep NAS locked at 3s polling.
-        let mut any_present = false;
-        let mut all_present_registered = true;
+        // Only fast-poll (3s) for up to 10 ticks (~30s) when an ENABLED & PRESENT SIM
+        // is not yet registered; disabled or persistently out-of-service SIMs settle to
+        // a low-overhead 30s keepalive (unsolicited NAS_SYS_INFO_IND / NAS_SIG_INFO_IND
+        // already push real-time changes immediately).
+        let mut any_enabled_present = false;
+        let mut all_enabled_registered = true;
         for s in 0..NUM_SIM_SLOTS {
-            let present = rt
-                .modem_sim
-                .get_sim_slot(s)
-                .is_some_and(|info| info.card_state == CardState::Present);
-            if present {
-                any_present = true;
+            let present_and_enabled = rt.modem_sim.are_uicc_applications_enabled(s)
+                && rt
+                    .modem_sim
+                    .get_sim_slot(s)
+                    .is_some_and(|info| info.card_state == CardState::Present);
+            if present_and_enabled {
+                any_enabled_present = true;
                 let (v, d, _) = rt.network_data.get_reg_state(s);
                 let slot_reg = matches!(v, RegState::RegHome | RegState::RegRoaming)
                     || matches!(d, RegState::RegHome | RegState::RegRoaming);
                 if !slot_reg {
-                    all_present_registered = false;
+                    all_enabled_registered = false;
                 }
             }
         }
-        let needs_fast_poll = any_present && !all_present_registered;
+        let needs_fast_poll =
+            any_enabled_present && !all_enabled_registered && rt.nas_fast_poll_ticks < 10;
+        if all_enabled_registered {
+            rt.nas_fast_poll_ticks = 0;
+        }
         let interval = if rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE || !needs_fast_poll {
-            15_000
+            30_000
         } else {
             3_000
         };
         if now.saturating_sub(rt.last_nas_poll_ms) >= interval {
             rt.last_nas_poll_ms = now;
+            if needs_fast_poll {
+                rt.nas_fast_poll_ticks = rt.nas_fast_poll_ticks.saturating_add(1);
+            }
             if rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE {
                 if let Some(nas_ep) = rt.qrtr.registry.lookup(QMI_SVC_NAS) {
                     for s in 0..NUM_SIM_SLOTS {
-                        if rt.nas_bind_ok[s] {
+                        if rt.nas_bind_ok[s] && rt.modem_sim.are_uicc_applications_enabled(s) {
                             rt.poll_nas_slot(nas_ep, s);
                         }
                     }
@@ -2362,13 +2530,14 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
             }
             if let Some(uim_ep) = rt.qrtr.registry.lookup(QMI_SVC_UIM) {
                 let any_detected = (0..NUM_SIM_SLOTS).any(|s| {
-                    rt.modem_sim.get_sim_slot(s).map_or(false, |info| {
-                        info.card_state == CardState::Present
-                            && info
-                                .applications
-                                .iter()
-                                .any(|a| a.app_state == modem_sim::AppState::Detected)
-                    })
+                    rt.modem_sim.are_uicc_applications_enabled(s)
+                        && rt.modem_sim.get_sim_slot(s).map_or(false, |info| {
+                            info.card_state == CardState::Present
+                                && info
+                                    .applications
+                                    .iter()
+                                    .any(|a| a.app_state == modem_sim::AppState::Detected)
+                        })
                 });
                 if any_detected {
                     let t3 = rt.alloc_qmi_txn();
@@ -3198,6 +3367,42 @@ pub unsafe extern "C" fn yasvara_rild_sms_send_ex(
         return voice_sms::RADIO_ERROR_INVALID_ARGUMENTS;
     };
     let outcome = voice_sms::send_sms_blocking(slot_idx, smsc_str, pdu_str, fallback_ref);
+    if !out_message_ref.is_null() {
+        *out_message_ref = outcome.message_ref;
+    }
+    if !out_error_code.is_null() {
+        *out_error_code = outcome.error_code;
+    }
+    outcome.radio_error
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_sms_send_expect_more_ex(
+    slot: i32,
+    smsc_pdu: *const c_char,
+    pdu: *const c_char,
+    out_message_ref: *mut i32,
+    out_error_code: *mut i32,
+) -> i32 {
+    if !out_message_ref.is_null() {
+        *out_message_ref = 0;
+    }
+    if !out_error_code.is_null() {
+        *out_error_code = -1;
+    }
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return voice_sms::RADIO_ERROR_INVALID_ARGUMENTS;
+    };
+    let smsc_str = cstr_to_str(smsc_pdu).unwrap_or("");
+    let Some(pdu_str) = cstr_to_str(pdu) else {
+        return voice_sms::RADIO_ERROR_INVALID_ARGUMENTS;
+    };
+    let fallback_ref = with_runtime(|rt| rt.voice_sms.send_sms(slot_idx, smsc_str, pdu_str));
+    let Some(fallback_ref) = fallback_ref else {
+        return voice_sms::RADIO_ERROR_INVALID_ARGUMENTS;
+    };
+    let outcome =
+        voice_sms::send_sms_expect_more_blocking(slot_idx, smsc_str, pdu_str, fallback_ref);
     if !out_message_ref.is_null() {
         *out_message_ref = outcome.message_ref;
     }
@@ -4601,7 +4806,13 @@ pub extern "C" fn yasvara_rild_enable_uicc_applications(slot: i32, enable: i32) 
             }
         }
 
+        rt.provisioned_slots[slot_idx] = true;
         rt.modem_sim.set_uicc_applications_enabled(slot_idx, en);
+        if en {
+            rt.nas_fast_poll_ticks = 0;
+        } else {
+            rt.imsi_req_sent[slot_idx] = false;
+        }
         rt.indications.push(RildIndication::new(
             IndicationKind::UiccApplicationsEnablementChanged,
             slot,
@@ -5931,6 +6142,195 @@ pub extern "C" fn yasvara_rild_get_last_call_fail_cause(slot: i32) -> i32 {
     let Ok(slot_idx) = usize::try_from(slot) else { return 16; };
     if slot_idx >= NUM_SIM_SLOTS { return 16; }
     with_runtime(|rt| rt.voice_sms.last_call_fail_cause(slot_idx))
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_set_uicc_subscription(
+    slot: i32,
+    sim_slot: i32,
+    app_index: i32,
+    sub_type: i32,
+    act_status: i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    let activate = act_status != 0;
+    with_runtime(|rt| {
+        rt.provisioned_slots[slot_idx] = activate;
+        log_rild(&alloc::format!(
+            "setUiccSubscription slot={} sim_slot={} app={} sub_type={} activate={}",
+            slot_idx, sim_slot, app_index, sub_type, activate
+        ));
+        let (card_state, aid) = rt
+            .modem_sim
+            .get_sim_slot(slot_idx)
+            .map(|s| (s.card_state as i32, s.primary_aid().to_vec()))
+            .unwrap_or((0, Vec::new()));
+        if let Some(ep) = rt.qrtr.registry.lookup(QMI_SVC_UIM) {
+            let txn = rt.alloc_qmi_txn();
+            let req = if activate {
+                modem_sim::encode_uim_activate_provisioning(txn, slot_idx, &aid)
+            } else {
+                modem_sim::encode_uim_deactivate_provisioning(txn, slot_idx)
+            };
+            let _ = rt.send_uim_qmi(ep, &req);
+        }
+        rt.modem_sim.set_uicc_applications_enabled(slot_idx, activate);
+        rt.indications.push(RildIndication::new(
+            IndicationKind::SimStatusChanged,
+            slot,
+            card_state,
+            0,
+        ));
+        rt.indications.push(RildIndication::new(
+            IndicationKind::UiccApplicationsEnablementChanged,
+            slot,
+            i32::from(activate),
+            0,
+        ));
+        if activate {
+            // Re-trigger QMI NAS/WMS/Voice subscription binds if not yet bound.
+            if !rt.nas_bind_ok[slot_idx] {
+                rt.nas_bind_sent[slot_idx] = false;
+            }
+            if !rt.wms_bind_ok[slot_idx] {
+                rt.wms_bind_sent[slot_idx] = false;
+            }
+            if !rt.voice_bind_ok[slot_idx] {
+                rt.voice_bind_sent[slot_idx] = false;
+            }
+            rt.probe_discovered_services();
+        }
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_ims_update_reg_info(
+    slot: i32,
+    reg_state: i32,
+    reg_tech: i32,
+    rat: i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    log_rild(&alloc::format!(
+        "IRadioIms updateImsRegistrationInfo slot={} state={} tech={} action={}",
+        slot_idx, reg_state, reg_tech, rat
+    ));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_ims_set_service_enable(
+    slot: i32,
+    volte: i32,
+    vilte: i32,
+    sms: i32,
+    wfc: i32,
+    vonr: i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| {
+        if let Some(imss_ep) = rt.qrtr.registry.lookup(QMI_SVC_IMSS) {
+            let sock = if rt.slot_socks[slot_idx].imss.fd() >= 0 {
+                &mut rt.slot_socks[slot_idx].imss
+            } else {
+                &mut rt.qrtr
+            };
+            let txn = rt.next_qmi_txn;
+            rt.next_qmi_txn = rt.next_qmi_txn.wrapping_add(1).max(1);
+            let cfg = qmi_ims::ImsServiceEnableConfig {
+                volte_enabled: Some(volte != 0),
+                vilte_enabled: Some(vilte != 0),
+                mobile_data_enabled: None,
+                wifi_calling_enabled: Some(wfc != 0),
+                wifi_calling_preference: None,
+                wifi_calling_roam_enabled: None,
+                ims_service_enable: Some((volte | vilte | sms | wfc | vonr) != 0),
+                ut_enabled: Some(volte != 0),
+                smsoip_enabled: Some(sms != 0),
+                vonr_enabled: Some(vonr != 0),
+            };
+            let req = qmi_ims::encode_imss_set_service_enable_config(txn, &cfg);
+            let _ = sock.send_qmi(imss_ep, &req);
+            log_rild(&alloc::format!(
+                "IRadioIms -> QMI_IMSS SET_SERVICE_ENABLE slot={} volte={} vilte={} sms={} wfc={} vonr={}",
+                slot_idx, volte, vilte, sms, wfc, vonr
+            ));
+        }
+        0
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_ims_traffic_control(
+    slot: i32,
+    token: i32,
+    traffic_type: i32,
+    access_network: i32,
+    direction: i32,
+    start: i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    log_rild(&alloc::format!(
+        "IRadioIms {}ImsTraffic slot={} token={} type={} net={} dir={}",
+        if start != 0 { "start" } else { "stop" },
+        slot_idx,
+        token,
+        traffic_type,
+        access_network,
+        direction
+    ));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_ims_trigger_eps_fallback(slot: i32, reason: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    log_rild(&alloc::format!(
+        "IRadioIms triggerEpsFallback slot={} reason={}",
+        slot_idx, reason
+    ));
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn yasvara_rild_ims_update_call_status(slot: i32, active_count: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    log_rild(&alloc::format!(
+        "IRadioIms updateImsCallStatus slot={} active_calls={}",
+        slot_idx, active_count
+    ));
+    0
 }
 
 

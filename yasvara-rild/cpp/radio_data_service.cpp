@@ -43,21 +43,6 @@ using ::ndk::ScopedAStatus;
 constexpr const char* kLogTag = "yasvara_rild_data";
 constexpr int32_t kDefaultMtuV4 = 1420;
 
-bool isPermanent3gppCause(int32_t cause) {
-    switch (cause) {
-        case 27:  // MISSING_UKNOWN_APN
-        case 28:  // UNKNOWN_PDP_ADDRESS_TYPE
-        case 32:  // SERVICE_OPTION_NOT_SUPPORTED
-        case 33:  // SERVICE_OPTION_NOT_SUBSCRIBED
-        case 35:  // NSAPI_IN_USE
-        case 50:  // ONLY_IPV4_ALLOWED
-        case 51:  // ONLY_IPV6_ALLOWED
-            return true;
-        default:
-            return false;
-    }
-}
-
 void appendSplitCsv(std::vector<std::string>& out, const char* csv) {
     if (!csv || csv[0] == '\0') return;
     std::stringstream ss(csv);
@@ -237,7 +222,9 @@ class YasvaraRadioData final : public BnRadioData {
             const int32_t raw_cause =
                 (cid < -1) ? -cid : static_cast<int32_t>(DataCallFailCause::ERROR_UNSPECIFIED);
             res.cause = static_cast<DataCallFailCause>(raw_cause);
-            res.suggestedRetryTime = isPermanent3gppCause(raw_cause) ? -1 : 3000;
+            // Return -1 (RETRY_DURATION_UNDEFINED) so Android DataRetryManager uses its
+            // exponential backoff instead of hammering setupDataCall every 3s forever.
+            res.suggestedRetryTime = -1;
             res.cid = -1;
             res.active = SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
         }

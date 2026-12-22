@@ -311,6 +311,18 @@ public class YasvaraMmTelFeature extends MmTelFeature {
         return mActiveSessions.get(callId);
     }
 
+    /** Dispatches a native VoLTE/ViLTE call state update from {@link NativeImsBridge}. */
+    public void handleNativeCallStateChanged(@NonNull String callId, @NonNull String state,
+            boolean held, int reason) {
+        YasvaraImsCallSession session = mActiveSessions.get(callId);
+        if (session == null) {
+            Log.d(TAG, "handleNativeCallStateChanged: slot=" + mSlotId
+                    + " unknown callId=" + callId + " state=" + state);
+            return;
+        }
+        session.handleNativeStateChanged(state, held, reason);
+    }
+
     /** Delivers a native MO SMS send success event to {@link YasvaraImsSmsImpl}. */
     public void handleNativeSmsSendSuccess(int token, int messageRef) {
         mSmsImpl.onSendSmsResultSuccess(token, messageRef);

@@ -1082,6 +1082,13 @@ pub fn decode_voice_all_call_status(msg_id: u16, payload: &[u8]) -> Option<Vec<Q
         off += 7;
 
         let is_mt = direction == 0x02;
+        // Skip IMS/VoLTE/ViLTE IP calls (verified from SM8735 libqcrilNrVoiceModule.so
+        // qcril_qmi_voice_set_domain_elab_from_call_type @ 0xb0950: 0x02=VOICE_IP, 0x03=VT,
+        // 0x0B=EMERGENCY_IP, 0x0D=EMERGENCY_VT) so RadioVoice CS call tracker does not collide
+        // with imsdaemon_yasvara / YasvaraImsService.
+        if matches!(call_type, 0x02 | 0x03 | 0x0B | 0x0D) {
+            continue;
+        }
         let is_emergency = call_type == VOICE_CALL_TYPE_EMERGENCY;
         let (state, is_ended) = map_qmi_call_state(raw_state);
 

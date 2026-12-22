@@ -25,6 +25,7 @@ using ::aidl::android::hardware::radio::ims::EpsFallbackReason;
 using ::aidl::android::hardware::radio::ims::ImsCall;
 using ::aidl::android::hardware::radio::ims::ImsRegistration;
 using ::aidl::android::hardware::radio::ims::ImsService;
+using ::aidl::android::hardware::radio::ims::ImsServiceType;
 using ::aidl::android::hardware::radio::ims::ImsStreamDirection;
 using ::aidl::android::hardware::radio::ims::ImsStreamType;
 using ::aidl::android::hardware::radio::ims::ImsTrafficType;
@@ -62,32 +63,50 @@ class YasvaraRadioIms final : public BnRadioIms {
             std::lock_guard<std::mutex> lock(mutex_);
             last_reg_ = in_reg;
         }
+        int32_t rc = yasvara_rild_ims_update_reg_info(
+            slot_,
+            static_cast<int32_t>(in_reg.regState),
+            static_cast<int32_t>(in_reg.accessNetworkType),
+            static_cast<int32_t>(in_reg.suggestedAction));
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->updateImsRegistrationInfoResponse(makeResponseInfo(in_serial, RadioError::NONE));
+            r->updateImsRegistrationInfoResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus startImsTraffic(int32_t in_serial, int32_t /*in_token*/,
-                                  ImsTrafficType /*in_imsTrafficType*/,
-                                  AccessNetwork /*in_accessNetworkType*/,
-                                  ImsCall::Direction /*in_trafficDirection*/) override {
+    ScopedAStatus startImsTraffic(int32_t in_serial, int32_t in_token,
+                                  ImsTrafficType in_imsTrafficType,
+                                  AccessNetwork in_accessNetworkType,
+                                  ImsCall::Direction in_trafficDirection) override {
+        int32_t rc = yasvara_rild_ims_traffic_control(
+            slot_,
+            in_token,
+            static_cast<int32_t>(in_imsTrafficType),
+            static_cast<int32_t>(in_accessNetworkType),
+            static_cast<int32_t>(in_trafficDirection),
+            1);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->startImsTrafficResponse(makeResponseInfo(in_serial, RadioError::NONE), std::nullopt);
+            r->startImsTrafficResponse(makeResponseInfo(in_serial, err), std::nullopt);
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus stopImsTraffic(int32_t in_serial, int32_t /*in_token*/) override {
+    ScopedAStatus stopImsTraffic(int32_t in_serial, int32_t in_token) override {
+        int32_t rc = yasvara_rild_ims_traffic_control(slot_, in_token, 0, 0, 0, 0);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->stopImsTrafficResponse(makeResponseInfo(in_serial, RadioError::NONE));
+            r->stopImsTrafficResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus triggerEpsFallback(int32_t in_serial, EpsFallbackReason /*in_reason*/) override {
+    ScopedAStatus triggerEpsFallback(int32_t in_serial, EpsFallbackReason in_reason) override {
+        int32_t rc = yasvara_rild_ims_trigger_eps_fallback(slot_, static_cast<int32_t>(in_reason));
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->triggerEpsFallbackResponse(makeResponseInfo(in_serial, RadioError::NONE));
+            r->triggerEpsFallbackResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
@@ -102,17 +121,43 @@ class YasvaraRadioIms final : public BnRadioIms {
     }
 
     ScopedAStatus updateImsCallStatus(int32_t in_serial,
-                                      const std::vector<ImsCall>& /*in_imsCalls*/) override {
+                                      const std::vector<ImsCall>& in_imsCalls) override {
+        int32_t rc = yasvara_rild_ims_update_call_status(
+            slot_, static_cast<int32_t>(in_imsCalls.size()));
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->updateImsCallStatusResponse(makeResponseInfo(in_serial, RadioError::NONE));
+            r->updateImsCallStatusResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus updateAllowedServices(int32_t in_serial,
-                                        const std::vector<ImsService>& /*in_imsServices*/) override {
+                                        const std::vector<ImsService>& in_imsServices) override {
+        int32_t volte = 0, vilte = 0, sms = 0, wfc = 0, vonr = 0;
+        for (const auto& svc : in_imsServices) {
+            switch (svc.serviceType) {
+                case ImsServiceType::VOLTE:
+                    volte = 1;
+                    vilte = 1;
+                    sms = 1;
+                    break;
+                case ImsServiceType::VOWIFI:
+                    wfc = 1;
+                    sms = 1;
+                    break;
+                case ImsServiceType::VONR:
+                    vonr = 1;
+                    volte = 1;
+                    sms = 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+        int32_t rc = yasvara_rild_ims_set_service_enable(slot_, volte, vilte, sms, wfc, vonr);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INTERNAL_ERR;
         if (auto r = getResponse()) {
-            r->updateAllowedServicesResponse(makeResponseInfo(in_serial, RadioError::NONE));
+            r->updateAllowedServicesResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }

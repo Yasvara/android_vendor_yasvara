@@ -11,8 +11,10 @@ allow yasvara_rild self:socket ioctl;
 allowxperm yasvara_rild self:socket ioctl msm_sock_ipc_ioctls;
 
 # Netlink route socket, UDP ioctl socket (if_nametoindex, SIOCSIFFLAGS, SIOCSIFMTU, SIOCETHTOOL, RMNET_IOCTL_EXTENDED/0x89fd),
-# and capabilities for rmnet / cellular data interface management
+# and capabilities for rmnet / cellular data interface management + wakelock (BLOCK_SUSPEND)
 allow yasvara_rild self:capability { net_admin net_raw };
+allow yasvara_rild self:capability2 block_suspend;
+wakelock_use(yasvara_rild)
 allow yasvara_rild self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
 allow yasvara_rild self:udp_socket create_socket_perms;
 allowxperm yasvara_rild self:udp_socket ioctl priv_sock_ioctls;

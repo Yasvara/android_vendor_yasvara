@@ -36,7 +36,7 @@ on property:persist.vendor.data.offload_ko_load=1
 on property:persist.vendor.data.offload_ko_load=0
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -r -d /vendor/lib/modules rmnet_offload
 
-# Yasvara clean-room Stable AIDL V3 Radio daemon (IRadioModem/Sim/Config/Network/Data/Voice/Messaging).
+# Yasvara clean-room Stable AIDL V5 Radio daemon (IRadioModem/Sim/Config/Network/Data/Voice/Messaging/Ims).
 service vendor.yasvara_rild /vendor/bin/yasvara_rild
     class main
     user radio

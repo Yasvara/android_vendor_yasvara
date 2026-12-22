@@ -188,10 +188,12 @@ class YasvaraRadioSim final : public BnRadioSim {
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus setUiccSubscription(int32_t in_serial, const SelectUiccSub& /*in_sub*/) override {
+    ScopedAStatus setUiccSubscription(int32_t in_serial, const SelectUiccSub& in_sub) override {
+        int32_t rc = yasvara_rild_set_uicc_subscription(
+            slot_, in_sub.slot, in_sub.appIndex, in_sub.subType, in_sub.actStatus);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
-            resp->setUiccSubscriptionResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED));
+            resp->setUiccSubscriptionResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }

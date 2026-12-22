@@ -79,7 +79,7 @@ pub const DMS_OP_MODE_PERSISTENT_LOW_POWER: u8 = 6;
 pub const QMI_NAS_INDICATION_REGISTER: u16 = 0x0003;
 pub const QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const QMI_NAS_GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
-pub const QMI_NAS_GET_PLMN_NAME: u16 = 0x003E;
+pub const QMI_NAS_GET_PLMN_NAME: u16 = 0x0044;
 pub const QMI_NAS_GET_CELL_LOCATION_INFO: u16 = 0x0043;
 pub const QMI_NAS_GET_SYS_INFO: u16 = 0x004D;
 pub const QMI_NAS_SYS_INFO_IND: u16 = 0x004E;
@@ -819,6 +819,7 @@ pub struct ModemSimEngine {
     pub radio_state: [RadioState; NUM_SIM_SLOTS],
     pub radio_power_requested: [bool; NUM_SIM_SLOTS],
     pub uicc_apps_enabled: [bool; NUM_SIM_SLOTS],
+    pub uicc_apps_user_disabled: [bool; NUM_SIM_SLOTS],
     pub identities: [ModemIdentity; NUM_SIM_SLOTS],
     pub slots: [SimSlotInfo; NUM_SIM_SLOTS],
     pub reg_states: [NasRegState; NUM_SIM_SLOTS],
@@ -862,6 +863,7 @@ impl ModemSimEngine {
             radio_state: [RadioState::Off; NUM_SIM_SLOTS],
             radio_power_requested: [true; NUM_SIM_SLOTS],
             uicc_apps_enabled: [true; NUM_SIM_SLOTS],
+            uicc_apps_user_disabled: [false; NUM_SIM_SLOTS],
             identities: [ModemIdentity::default(), ModemIdentity::default()],
             slots: [SimSlotInfo::new(0), SimSlotInfo::new(1)],
             reg_states: [NasRegState::default(), NasRegState::default()],
@@ -915,10 +917,31 @@ impl ModemSimEngine {
         self.uicc_apps_enabled.get(slot).copied().unwrap_or(false)
     }
 
+    /// Returns whether the user/framework explicitly disabled UICC applications on `slot`.
+    pub fn is_uicc_apps_user_disabled(&self, slot: usize) -> bool {
+        self.uicc_apps_user_disabled
+            .get(slot)
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// Updates cached UICC application enablement state for `slot`.
     pub fn set_uicc_applications_enabled(&mut self, slot: usize, enabled: bool) {
         if let Some(flag) = self.uicc_apps_enabled.get_mut(slot) {
             *flag = enabled;
+        }
+        if let Some(disabled) = self.uicc_apps_user_disabled.get_mut(slot) {
+            *disabled = !enabled;
+        }
+        if !enabled {
+            if let Some(slot_info) = self.slots.get_mut(slot) {
+                slot_info.gsm_umts_app_index = -1;
+                slot_info.cdma_app_index = -1;
+                slot_info.ims_app_index = -1;
+                for app in &mut slot_info.applications {
+                    app.app_state = AppState::Detected;
+                }
+            }
         }
     }
 
@@ -1464,8 +1487,19 @@ impl ModemSimEngine {
                     slot_info.iccid.clear();
                     slot_info.atr.clear();
                     self.uicc_apps_enabled[card_idx] = false;
+                    self.uicc_apps_user_disabled[card_idx] = false;
                 } else if card_state == CardState::Present {
-                    self.uicc_apps_enabled[card_idx] = has_active_app;
+                    if self.uicc_apps_user_disabled[card_idx] {
+                        self.uicc_apps_enabled[card_idx] = false;
+                        slot_info.gsm_umts_app_index = -1;
+                        slot_info.cdma_app_index = -1;
+                        slot_info.ims_app_index = -1;
+                        for app in &mut slot_info.applications {
+                            app.app_state = AppState::Detected;
+                        }
+                    } else {
+                        self.uicc_apps_enabled[card_idx] = has_active_app;
+                    }
                 }
             }
         }
@@ -2174,6 +2208,14 @@ impl ModemSimEngine {
         // [8..11]=lac, [11..16]=cell_id(valid+u32), [16..19]=reg_reject,
         // [19..26]=network_id(valid+mcc[3]+mnc[3]), [26..29]=tac(valid+u16)
         if let Some(v) = find_tlv(payload, 0x19) {
+            // Respect srv_domain (1=CS_ONLY, 2=PS_ONLY, 3=CS_PS) when LTE is the active RAT
+            if v.len() >= 2 && v[0] != 0 && reg.rat == 14 {
+                match v[1] {
+                    1 => reg.data_reg = 0,  // CS_ONLY
+                    2 => reg.voice_reg = 0, // PS_ONLY (no CSFB/SGs)
+                    _ => {}                 // CS_PS (3) or other: keep both
+                }
+            }
             if v.len() >= 6 && v[4] != 0 && v[5] != 0 && v[5] != 0xFF {
                 // QMI NAS sys_info roam_status_enum: 0=OFF (HOME), 1=ON (ROAMING), 2=BLINK, 0xFF=UNKNOWN
                 if reg.voice_reg == 1 {
@@ -2283,7 +2325,16 @@ impl ModemSimEngine {
 
         if let Some(v) = find_tlv(payload, tag_nr_sys) {
             saw_real_nr5g = true;
-            if v.len() >= 6 && v[4] != 0 && v[5] == 0 {
+            // Respect srv_domain (1=CS_ONLY, 2=PS_ONLY, 3=CS_PS) when NR5G is active
+            if v.len() >= 2 && v[0] != 0 && reg.rat == 20 {
+                match v[1] {
+                    1 => reg.data_reg = 0,
+                    2 => reg.voice_reg = 0,
+                    _ => {}
+                }
+            }
+            // QMI NAS sys_info roam_status_enum: 0=OFF (HOME), 1=ON (ROAMING), 2=BLINK, 0xFF=UNKNOWN
+            if v.len() >= 6 && v[4] != 0 && v[5] != 0 && v[5] != 0xFF {
                 if reg.voice_reg == 1 {
                     reg.voice_reg = 5;
                 }
@@ -2394,41 +2445,118 @@ impl ModemSimEngine {
         Some(QmiDispatchEvent::NetworkStateUpdated { slot })
     }
 
+/// Decodes a QMI NAS PLMN string (`enc`: `0` = GSM default alphabet — either
+/// unpacked 1-byte-per-char ASCII on SM8735 MPSS or 3GPP TS 23.038 7-bit packed,
+/// `1` = UCS-2 BE, other/raw = ASCII/UTF-8).
+fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    match enc {
+        0 => {
+            // SM8735 MPSS returns enc=0 in QMI_NAS_GET_PLMN_NAME (0x0044) as
+            // already-unpacked 1-byte-per-char printable ASCII (e.g. "INDOSAT").
+            // Only run 7-bit septet unpacking when packed high-bit bytes (>=0x80)
+            // or non-ASCII bytes are present.
+            if bytes.iter().all(|&b| (0x20..=0x7E).contains(&b)) {
+                return hw_simd::trim_ascii_modem_str(bytes);
+            }
+            // 3GPP TS 23.038 GSM 7-bit packed septets.
+            let total_bits = bytes.len() * 8;
+            let usable_bits = total_bits.saturating_sub(spare_bits as usize);
+            let num_septets = usable_bits / 7;
+            let mut out = String::with_capacity(num_septets);
+            for i in 0..num_septets {
+                let bit_off = i * 7;
+                let byte_idx = bit_off / 8;
+                let shift = bit_off % 8;
+                let low = (bytes[byte_idx] >> shift) & 0x7F;
+                let val = if shift > 1 && byte_idx + 1 < bytes.len() {
+                    (low | (bytes[byte_idx + 1] << (8 - shift))) & 0x7F
+                } else {
+                    low
+                };
+                if val == 0 {
+                    out.push('@');
+                } else if (0x20..=0x7E).contains(&val) {
+                    out.push(val as char);
+                }
+            }
+            let trimmed = out.trim();
+            if trimmed.is_empty() {
+                hw_simd::trim_ascii_modem_str(bytes)
+            } else {
+                String::from(trimmed)
+            }
+        }
+        1 => {
+            // UCS-2 / UTF-16BE
+            let mut u16s = Vec::with_capacity(bytes.len() / 2);
+            for chunk in bytes.chunks_exact(2) {
+                let code = u16::from_be_bytes([chunk[0], chunk[1]]);
+                if code != 0xFFFF && code != 0x0000 {
+                    u16s.push(code);
+                }
+            }
+            String::from_utf16_lossy(&u16s).trim().into()
+        }
+        _ => hw_simd::trim_ascii_modem_str(bytes),
+    }
+}
+
     fn parse_nas_plmn_name(&mut self, slot: usize, payload: &[u8]) -> Option<QmiDispatchEvent> {
         let v = find_tlv(payload, 0x10)?;
-        if v.len() < 6 {
+        if v.len() < 10 {
             return None;
         }
-        let _spn_enc = v[0];
+        // nas_plmn_name_type_v01:
+        //   spn:   spn_enc(1) + spn_len(1) + spn[spn_len]
+        //   short: enc(1) + ci(1) + spare_bits(1) + len(1) + short[len]
+        //   long:  enc(1) + ci(1) + spare_bits(1) + len(1) + long[len]
+        let spn_enc = v[0];
         let spn_len = v[1] as usize;
+        if 2 + spn_len > v.len() {
+            return None;
+        }
+        let spn_name = Self::decode_plmn_str(spn_enc, 0, &v[2..2 + spn_len]);
         let mut off = 2usize + spn_len;
-        if off + 2 > v.len() {
+        if off + 4 > v.len() {
             return None;
         }
-        let _short_enc = v[off];
-        let short_len = v[off + 1] as usize;
-        off += 2;
-        if off + short_len + 2 > v.len() {
+        let short_enc = v[off];
+        let short_spare = v[off + 2];
+        let short_len = v[off + 3] as usize;
+        off += 4;
+        if off + short_len + 4 > v.len() {
             return None;
         }
-        let short_name = hw_simd::trim_ascii_modem_str(&v[off..off + short_len]);
+        let short_name = Self::decode_plmn_str(short_enc, short_spare, &v[off..off + short_len]);
         off += short_len;
 
-        let _long_enc = v[off];
-        let long_len = v[off + 1] as usize;
-        off += 2;
+        let long_enc = v[off];
+        let long_spare = v[off + 2];
+        let long_len = v[off + 3] as usize;
+        off += 4;
         if off + long_len > v.len() {
             return None;
         }
-        let long_name = hw_simd::trim_ascii_modem_str(&v[off..off + long_len]);
+        let long_name = Self::decode_plmn_str(long_enc, long_spare, &v[off..off + long_len]);
 
         let op = &mut self.operators[slot];
-        op.alpha_long = if long_name.is_empty() {
+        op.alpha_long = if !long_name.is_empty() {
+            long_name
+        } else if !short_name.is_empty() {
             short_name.clone()
         } else {
-            long_name
+            spn_name.clone()
         };
-        op.alpha_short = short_name;
+        op.alpha_short = if !short_name.is_empty() {
+            short_name
+        } else if !spn_name.is_empty() {
+            spn_name
+        } else {
+            op.alpha_long.clone()
+        };
         if !self.reg_states[slot].registered_plmn.is_empty() {
             op.numeric = self.reg_states[slot].registered_plmn.clone();
         }
@@ -2740,12 +2868,12 @@ mod tests {
         assert_eq!(s0.nr5g_snr, 180);
         assert_eq!(s0.nr5g_rsrq, -9);
 
-        // NAS_GET_PLMN_NAME
+        // NAS_GET_PLMN_NAME (0x0044) with enc=0 unpacked ASCII (as sent by SM8735 MPSS)
         let mut plmn_tlv = Vec::new();
-        plmn_tlv.extend_from_slice(&[0, 0]); // spn
-        plmn_tlv.extend_from_slice(&[0, 4]);
+        plmn_tlv.extend_from_slice(&[0, 0]); // spn (enc, len)
+        plmn_tlv.extend_from_slice(&[0, 0, 0, 4]); // short (enc=0 unpacked ASCII, ci, spare, len)
         plmn_tlv.extend_from_slice(b"TSEL");
-        plmn_tlv.extend_from_slice(&[0, 9]);
+        plmn_tlv.extend_from_slice(&[0, 0, 0, 9]); // long (enc=0 unpacked ASCII, ci, spare, len)
         plmn_tlv.extend_from_slice(b"Telkomsel");
         let plmn_resp = build_qmi_resp(QMI_NAS_GET_PLMN_NAME, &[(0x10, &plmn_tlv)]);
         assert_eq!(
@@ -2756,6 +2884,7 @@ mod tests {
         assert_eq!(op0.alpha_long, "Telkomsel");
         assert_eq!(op0.alpha_short, "TSEL");
         assert_eq!(op0.numeric, "51010");
+        assert_eq!(ModemSimEngine::decode_plmn_str(0, 0, b"INDOSAT"), "INDOSAT");
 
         // NAS_GET_SYSTEM_SELECTION_PREFERENCE
         let pref_resp = build_qmi_resp(

@@ -7,6 +7,7 @@ pub mod ffi;
 pub mod indications;
 pub mod modem_sim;
 pub mod network_data;
+pub mod pdc;
 pub mod qmi_codecs;
 pub mod qmi_ims;
 pub mod qrtr;

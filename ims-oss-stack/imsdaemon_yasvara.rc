@@ -1,5 +1,9 @@
+on post-fs-data
+    mkdir /data/vendor/yasvara_ims 0770 radio radio
+
 service vendor.imsdaemon /vendor/bin/imsdaemon
     class main
     user radio
-    group radio wifi inet log
+    group radio wifi inet log wakelock
+    capabilities NET_BIND_SERVICE NET_ADMIN NET_RAW WAKE_ALARM BLOCK_SUSPEND
     socket ims_ipc stream 0660 radio radio

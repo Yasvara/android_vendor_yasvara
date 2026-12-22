@@ -9,6 +9,7 @@
 #include <android/log.h>
 
 #include <array>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -94,7 +95,7 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
     ScopedAStatus sendSmsExpectMore(int32_t in_serial, const GsmSmsMessage& in_message) override {
         int32_t msg_ref = -1;
         int32_t err_code = -1;
-        int32_t radio_err = yasvara_rild_sms_send_ex(
+        int32_t radio_err = yasvara_rild_sms_send_expect_more_ex(
             slot_, in_message.smscPdu.c_str(), in_message.pdu.c_str(), &msg_ref, &err_code);
         RadioError err = static_cast<RadioError>(radio_err);
         SendSmsResult res{};
@@ -123,8 +124,22 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
     }
 
     ScopedAStatus acknowledgeIncomingGsmSmsWithPdu(int32_t in_serial, bool in_success,
-                                                   const std::string& /*in_ackPdu*/) override {
-        int32_t rc = yasvara_rild_sms_ack(slot_, in_success ? 1 : 0, 0);
+                                                   const std::string& in_ackPdu) override {
+        int32_t fail_cause = 0;
+        if (!in_success) {
+            // 3GPP TS 23.040 SMS-DELIVER-REPORT (RP-ERROR): TP-FCS is typically at byte offset 1
+            // (hex chars 2..3) when ackPdu is provided, else default to 0xFF (unspecified error).
+            fail_cause = 0xFF;
+            if (in_ackPdu.size() >= 4) {
+                char hex_byte[3] = {in_ackPdu[2], in_ackPdu[3], '\0'};
+                char* end = nullptr;
+                long parsed = std::strtol(hex_byte, &end, 16);
+                if (end != hex_byte && parsed > 0 && parsed <= 0xFF) {
+                    fail_cause = static_cast<int32_t>(parsed);
+                }
+            }
+        }
+        int32_t rc = yasvara_rild_sms_ack(slot_, in_success ? 1 : 0, fail_cause);
         if (auto r = getResponse()) {
             RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_STATE;
             r->acknowledgeIncomingGsmSmsWithPduResponse(makeResponseInfo(in_serial, err));

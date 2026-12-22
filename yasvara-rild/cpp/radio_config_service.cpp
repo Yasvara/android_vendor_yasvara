@@ -66,7 +66,7 @@ class YasvaraRadioConfig final : public BnRadioConfig {
         cap.maxActiveData = 1;
         cap.maxActiveInternetData = 1;
         cap.isInternetLingeringSupported = false;
-        cap.maxActiveVoice = 1;
+        cap.maxActiveVoice = 2;
         for (int32_t i = 0; i < slots; ++i) {
             cap.logicalModemIds.push_back(static_cast<uint8_t>(i));
         }

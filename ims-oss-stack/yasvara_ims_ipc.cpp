@@ -131,8 +131,8 @@ int getInitControlSocket(const char* name) {
 }
 
 int openListenSocket() {
-    // Prefer init.rc-provisioned /dev/socket/yasvara_ims_ipc via
-    // android_get_control_socket("yasvara_ims_ipc") / ANDROID_SOCKET_yasvara_ims_ipc.
+    // Prefer init.rc-provisioned /dev/socket/ims_ipc via
+    // android_get_control_socket("ims_ipc") / ANDROID_SOCKET_ims_ipc.
     int fd = getInitControlSocket(YIMS_SOCKET_NAME);
     if (fd >= 0) {
         if (::listen(fd, kListenBacklog) == 0) {

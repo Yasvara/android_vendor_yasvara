@@ -105,7 +105,19 @@ pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 fn push_uim_session_tlv(b: &mut TlvBuilder, slot: usize, aid: &[u8]) {
-    let session_type = if slot == 0 {
+    // Per SM8735 libqcrilNr.so (`qcril_uim_request_isim_authenticate`):
+    // ISIM AID (3GPP TS 31.103: A0 00 00 00 87 10 04 ...) is a non-provisioning
+    // application and must use NON_PROVISIONING_SLOT_1 (0x04) / SLOT_2 (0x05),
+    // not GW_PRI (0x00) / GW_SEC (0x02).
+    const ISIM_AID_PREFIX: &[u8] = &[0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x04];
+    let is_isim = aid.len() >= ISIM_AID_PREFIX.len() && &aid[..ISIM_AID_PREFIX.len()] == ISIM_AID_PREFIX;
+    let session_type = if is_isim {
+        if slot == 0 {
+            0x04 // UIM_SESSION_NON_PROVISIONING_SLOT_1
+        } else {
+            0x05 // UIM_SESSION_NON_PROVISIONING_SLOT_2
+        }
+    } else if slot == 0 {
         UIM_SESSION_GW_PRI
     } else {
         UIM_SESSION_GW_SEC

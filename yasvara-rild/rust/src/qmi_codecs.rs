@@ -76,7 +76,7 @@ pub const QMI_NAS_PERFORM_NETWORK_SCAN: u16 = 0x0021;
 pub const QMI_NAS_GET_SERVING_SYSTEM: u16 = 0x0024;
 pub const QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const QMI_NAS_GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
-pub const QMI_NAS_GET_PLMN_NAME: u16 = 0x003E;
+pub const QMI_NAS_GET_PLMN_NAME: u16 = 0x0044;
 pub const QMI_NAS_GET_CELL_LOCATION_INFO: u16 = 0x0043;
 pub const QMI_NAS_BIND_SUBSCRIPTION: u16 = 0x0045;
 pub const QMI_NAS_GET_SYS_INFO: u16 = 0x004D;
@@ -154,6 +154,7 @@ pub const QMI_WDS_GET_DEFAULT_PROFILE_NUM: u16 = 0x0049;
 pub const QMI_WDS_SET_CLIENT_IP_FAMILY: u16 = 0x004D;
 pub const QMI_WDS_EXTENDED_IP_CONFIG_IND: u16 = 0x008C;
 pub const QMI_WDS_SET_LTE_ATTACH_PDN_LIST: u16 = 0x0093;
+pub const QMI_WDS_GET_LTE_ATTACH_PDN_LIST: u16 = 0x0094;
 pub const QMI_WDS_BIND_MUX_DATA_PORT: u16 = 0x00A2;
 pub const QMI_WDS_BIND_SUBSCRIPTION: u16 = 0x00AF;
 
@@ -1269,17 +1270,17 @@ pub fn decode_nas_sys_info(payload: &[u8]) -> NasSysInfo {
 
     for (tag, v) in TlvIter::new(payload) {
         match tag {
-            // LTE service status info
-            0x12 if !v.is_empty() => {
+            // LTE service status info (TLV 0x14; 0x12 is GSM)
+            0x14 if !v.is_empty() => {
                 info.lte_srv_status = Some(v[0]);
             }
-            // LTE sys info (compact extraction of cell_id/tac when present)
-            0x18 if v.len() >= 15 => {
-                if v[8] != 0 {
-                    info.lte_tac = read_u16_le(v, 9);
-                }
-                if v[11] != 0 && v.len() >= 16 {
+            // LTE sys info (TLV 0x19; 0x18 is WCDMA)
+            0x19 if v.len() >= 16 => {
+                if v[11] != 0 {
                     info.lte_cell_id = read_u32_le(v, 12);
+                }
+                if v.len() >= 29 && v[26] != 0 {
+                    info.lte_tac = read_u16_le(v, 27);
                 }
             }
             // NR5G service status info (0x4E)
@@ -2505,6 +2506,34 @@ pub fn decode_wds_extended_ip_config_ind(payload: &[u8]) -> Option<WdsExtendedIp
     }
 }
 
+/// Encode `WDS_GET_LTE_ATTACH_PDN_LIST` (`0x0094`) empty request.
+pub fn encode_wds_get_lte_attach_pdn_list(txn: u16) -> Vec<u8> {
+    StackTlvBuilder::<8>::new_request(txn, QMI_WDS_GET_LTE_ATTACH_PDN_LIST).finish_vec()
+}
+
+/// Decode `WDS_GET_LTE_ATTACH_PDN_LIST` (`0x0094`) response (`TLV 0x10`: `count(u8)` + `u16 LE[]`).
+pub fn decode_wds_get_lte_attach_pdn_list(payload: &[u8]) -> Vec<u16> {
+    let mut out = Vec::new();
+    if !result_ok_or_absent(payload) {
+        return out;
+    }
+    if let Some(v) = find_tlv(payload, 0x10) {
+        if !v.is_empty() {
+            let count = v[0] as usize;
+            let mut off = 1usize;
+            for _ in 0..count {
+                if let Some(id) = read_u16_le(v, off) {
+                    out.push(id);
+                    off += 2;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Encode SM8735 ephemeral `WDS_CREATE_PROFILE_SETTINGS` (`0x0027`) request.
 ///
 /// Emits `TLV 0x01 = 0u8` (3GPP), `TLV 0x11` home `pdp_type` (`0=V4, 2=V6, 3=V4V6`),
@@ -3011,7 +3040,7 @@ pub fn encode_wms_bind_subscription(txn: u16, subs_type: u32) -> Vec<u8> {
     b.finish_vec()
 }
 
-/// Encode `WMS_SET_PRIMARY_CLIENT` (`0x004A`) request (TLV `0x01: u8 = 1`).
+/// Encode `WMS_SET_PRIMARY_CLIENT` (`0x0045`) request (TLV `0x01: u8 = 1`).
 pub fn encode_wms_set_primary_client(txn: u16, primary: bool) -> Vec<u8> {
     let mut b = StackTlvBuilder::<16>::new_request(txn, QMI_WMS_SET_PRIMARY_CLIENT);
     b.push_u8(0x01, u8::from(primary));
@@ -3558,7 +3587,7 @@ mod tests {
             0,
             0,
             &[
-                (0x12, &[2]),
+                (0x14, &[2]),
                 (0x4E, &[2, 2, 1]),
                 (0x5B, &[1]),
                 (0x5C, &[1]),

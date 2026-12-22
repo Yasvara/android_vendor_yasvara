@@ -117,7 +117,7 @@ int main() {
 
     if (!ok) {
         __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                            "One or more AIDL V3 Radio HAL registrations returned non-OK");
+                            "One or more AIDL V5 Radio HAL registrations returned non-OK");
     }
 
     std::thread qrtr_thread([]() {

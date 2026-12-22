@@ -5,19 +5,26 @@ package org.yasvara.ims;
 
 import android.annotation.NonNull;
 import android.annotation.Nullable;
+import android.content.Context;
+import android.media.AudioManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.TelephonyNetworkSpecifier;
 import android.net.Uri;
+import android.os.Bundle;
+import android.telephony.PreciseCallState;
 import android.telephony.SmsManager;
 import android.telephony.SmsMessage;
+import android.telephony.SubscriptionInfo;
 import android.telephony.SubscriptionManager;
+import android.telephony.TelephonyCallback;
 import android.telephony.TelephonyManager;
 import android.telephony.ims.DelegateMessageCallback;
 import android.telephony.ims.DelegateRequest;
 import android.telephony.ims.DelegateStateCallback;
+import android.telephony.ims.ImsCallProfile;
 import android.telephony.ims.ImsReasonInfo;
 import android.telephony.ims.ImsService;
 import android.telephony.ims.SipDelegateManager;
@@ -33,6 +40,7 @@ import android.telephony.ims.stub.SipDelegate;
 import android.telephony.ims.stub.SipTransportImplBase;
 import android.util.Log;
 import android.util.SparseArray;
+import android.util.SparseIntArray;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -67,6 +75,7 @@ public class YasvaraImsService extends ImsService
     });
 
     private final NativeImsBridge mBridge = new NativeImsBridge();
+    private VoiceAudioSessionManager mVoiceAudioManager;
     private final Object mSlotLock = new Object();
     private final SparseArray<YasvaraMmTelFeature> mMmTelFeatures = new SparseArray<>();
     private final SparseArray<YasvaraImsRegistration> mRegistrations = new SparseArray<>();
@@ -74,11 +83,15 @@ public class YasvaraImsService extends ImsService
     private final SparseArray<YasvaraSipTransport> mSipTransports = new SparseArray<>();
     private final SparseArray<ConnectivityManager.NetworkCallback> mImsPdnCallbacks =
             new SparseArray<>();
+    private final SparseArray<Set<String>> mActiveImsCallIds = new SparseArray<>();
+    private final SparseIntArray mSlotRegTech = new SparseIntArray();
 
     @Override
     public void onCreate() {
         super.onCreate();
         Log.i(TAG, "onCreate: initializing YasvaraImsService");
+        mVoiceAudioManager = new VoiceAudioSessionManager(this, mExecutor);
+        mVoiceAudioManager.start();
         mBridge.addEventListener(this);
         mBridge.start();
     }
@@ -86,6 +99,10 @@ public class YasvaraImsService extends ImsService
     @Override
     public void onDestroy() {
         Log.i(TAG, "onDestroy: shutting down YasvaraImsService");
+        if (mVoiceAudioManager != null) {
+            mVoiceAudioManager.stop();
+            mVoiceAudioManager = null;
+        }
         releaseAllImsPdns();
         mBridge.removeEventListener(this);
         mBridge.close();
@@ -315,6 +332,11 @@ public class YasvaraImsService extends ImsService
             for (int i = 0; i < mRegistrations.size(); i++) {
                 registrations.add(mRegistrations.valueAt(i));
             }
+            mActiveImsCallIds.clear();
+            mSlotRegTech.clear();
+        }
+        if (mVoiceAudioManager != null) {
+            mVoiceAudioManager.clearAllImsCalls();
         }
         for (YasvaraMmTelFeature feature : features) {
             feature.clearAvailableCapabilities();
@@ -358,11 +380,89 @@ public class YasvaraImsService extends ImsService
             case NativeImsBridge.EVT_SMS_RECEIVED:
                 handleSmsReceivedEvent(slotId, feature, token, payload);
                 break;
+            case NativeImsBridge.EVT_INCOMING_CALL: {
+                Map<String, String> kv = parseKv(payload);
+                String callId = kv.getOrDefault("callId",
+                        kv.getOrDefault("call_id", "incoming_" + token));
+                String caller = kv.getOrDefault("caller", "");
+                boolean isVideo = "true".equalsIgnoreCase(kv.getOrDefault("video", "false"));
+                updateImsCallVoiceAudio(slotId, callId, true);
+                if (feature != null) {
+                    int callType = isVideo
+                            ? ImsCallProfile.CALL_TYPE_VT
+                            : ImsCallProfile.CALL_TYPE_VOICE;
+                    ImsCallProfile profile = new ImsCallProfile(
+                            ImsCallProfile.SERVICE_TYPE_NORMAL, callType);
+                    if (!caller.isEmpty()) {
+                        profile.setCallExtra(ImsCallProfile.EXTRA_OI, caller);
+                    }
+                    Bundle extras = new Bundle();
+                    extras.putString(ImsCallProfile.EXTRA_OI, caller);
+                    feature.handleNativeIncomingCall(callId, profile, extras);
+                }
+                break;
+            }
+            case NativeImsBridge.EVT_CALL_STATE_CHANGED: {
+                Map<String, String> kv = parseKv(payload);
+                String callId = kv.getOrDefault("callId",
+                        kv.getOrDefault("call_id", "call_" + token));
+                String state = kv.getOrDefault("state", "").toUpperCase(Locale.US);
+                boolean held = "true".equalsIgnoreCase(kv.getOrDefault("held", "false"));
+                int reason = 0;
+                String reasonStr = kv.get("reason");
+                if (reasonStr != null && !reasonStr.isEmpty()) {
+                    try {
+                        reason = Integer.parseInt(reasonStr);
+                    } catch (NumberFormatException ignored) {
+                        reason = 0;
+                    }
+                }
+                boolean active = "CALLING".equals(state)
+                        || "INCOMING".equals(state)
+                        || "EARLY_MEDIA".equals(state)
+                        || "RINGING".equals(state)
+                        || "ESTABLISHED".equals(state)
+                        || "RENEGOTIATING".equals(state)
+                        || "ACTIVE".equals(state)
+                        || "DIALING".equals(state)
+                        || "ALERTING".equals(state)
+                        || "HOLDING".equals(state);
+                updateImsCallVoiceAudio(slotId, callId, active);
+                if (feature != null) {
+                    feature.handleNativeCallStateChanged(callId, state, held, reason);
+                }
+                break;
+            }
             default:
                 Log.d(TAG, "onNativeEvent: unhandled opcode=0x"
                         + Integer.toHexString(eventOpcode) + " slot=" + slotId);
                 break;
         }
+    }
+
+    private void updateImsCallVoiceAudio(int slotId, @NonNull String callId, boolean active) {
+        if (mVoiceAudioManager == null) {
+            return;
+        }
+        boolean anyActive;
+        synchronized (mSlotLock) {
+            int tech = mSlotRegTech.get(slotId, ImsRegistrationImplBase.REGISTRATION_TECH_LTE);
+            if (active && tech == ImsRegistrationImplBase.REGISTRATION_TECH_IWLAN) {
+                return;
+            }
+            Set<String> ids = mActiveImsCallIds.get(slotId);
+            if (active) {
+                if (ids == null) {
+                    ids = new HashSet<>();
+                    mActiveImsCallIds.put(slotId, ids);
+                }
+                ids.add(callId);
+            } else if (ids != null) {
+                ids.remove(callId);
+            }
+            anyActive = ids != null && !ids.isEmpty();
+        }
+        mVoiceAudioManager.notifyImsCallActive(slotId, anyActive);
     }
 
     private void handleRegStateChangedEvent(int slotId, @Nullable YasvaraImsRegistration reg,
@@ -377,6 +477,9 @@ public class YasvaraImsService extends ImsService
             case "REGISTERING_AUTH":
             case "REREGISTERING": {
                 int tech = parseRegistrationTech(kv, ImsRegistrationImplBase.REGISTRATION_TECH_LTE);
+                synchronized (mSlotLock) {
+                    mSlotRegTech.put(slotId, tech);
+                }
                 if (reg != null) {
                     reg.handleNativeRegistering(tech, featureTags);
                 }
@@ -384,6 +487,9 @@ public class YasvaraImsService extends ImsService
             }
             case "REGISTERED": {
                 int tech = parseRegistrationTech(kv, ImsRegistrationImplBase.REGISTRATION_TECH_LTE);
+                synchronized (mSlotLock) {
+                    mSlotRegTech.put(slotId, tech);
+                }
                 if (reg != null) {
                     reg.handleNativeRegistered(tech, featureTags);
                 }

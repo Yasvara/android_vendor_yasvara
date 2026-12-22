@@ -405,11 +405,116 @@ public class YasvaraImsCallSession extends ImsCallSessionImplBase {
     public void handleNativeTerminated(@NonNull ImsReasonInfo reason) {
         ImsCallSessionListener listener;
         synchronized (mLock) {
+            if (mState == State.TERMINATED) {
+                return;
+            }
             mState = State.TERMINATED;
             listener = mListener;
         }
         if (listener != null) {
             listener.callSessionTerminated(reason);
+        }
+        if (mCloseCallback != null) {
+            mCloseCallback.onSessionClosed(mCallId);
+        }
+    }
+
+    /**
+     * Applies a native modem/SIP call state transition (from {@code EVT_CALL_STATE_CHANGED})
+     * and dispatches the matching {@link ImsCallSessionListener} callback into Android Telephony.
+     */
+    public void handleNativeStateChanged(@NonNull String state, boolean held, int reason) {
+        ImsCallSessionListener listener;
+        ImsCallProfile profile;
+        boolean wasEstablished;
+        boolean wasHeld;
+        int prevState;
+        synchronized (mLock) {
+            listener = mListener;
+            profile = mCallProfile;
+            prevState = mState;
+            wasEstablished = (mState == State.ESTABLISHED || mState == State.RENEGOTIATING);
+            wasHeld = mHeld;
+            switch (state) {
+                case "ALERTING":
+                case "EARLY_MEDIA":
+                case "RINGING":
+                    if (mState != State.ESTABLISHED && mState != State.TERMINATED) {
+                        mState = State.NEGOTIATING;
+                    }
+                    break;
+                case "ESTABLISHED":
+                case "ACTIVE":
+                    mState = State.ESTABLISHED;
+                    mHeld = held;
+                    break;
+                case "HOLDING":
+                case "HELD":
+                    mState = State.ESTABLISHED;
+                    mHeld = true;
+                    break;
+                case "TERMINATED":
+                case "DISCONNECTED":
+                    mState = State.TERMINATED;
+                    mHeld = false;
+                    break;
+                default:
+                    return;
+            }
+        }
+        if (listener == null) {
+            if ("TERMINATED".equals(state) || "DISCONNECTED".equals(state)) {
+                if (mCloseCallback != null) {
+                    mCloseCallback.onSessionClosed(mCallId);
+                }
+            }
+            return;
+        }
+        Log.i(TAG, "handleNativeStateChanged: slot=" + mSlotId + " callId=" + mCallId
+                + " prev=" + prevState + " -> " + state + " held=" + held + " reason=" + reason);
+        switch (state) {
+            case "ALERTING":
+            case "EARLY_MEDIA":
+            case "RINGING":
+                if (prevState != State.NEGOTIATING && prevState != State.ESTABLISHED) {
+                    listener.callSessionProgressing(profile.getMediaProfile());
+                }
+                break;
+            case "ESTABLISHED":
+            case "ACTIVE":
+                if (wasEstablished && wasHeld && !held) {
+                    listener.callSessionResumed(profile);
+                } else if (!wasEstablished) {
+                    listener.callSessionInitiated(profile);
+                }
+                break;
+            case "HOLDING":
+            case "HELD":
+                if (!wasHeld) {
+                    listener.callSessionHeld(profile);
+                }
+                break;
+            case "TERMINATED":
+            case "DISCONNECTED":
+                if (prevState != State.TERMINATED) {
+                    ImsReasonInfo info = new ImsReasonInfo(
+                            reason != 0
+                                    ? ImsReasonInfo.CODE_USER_TERMINATED_BY_REMOTE
+                                    : ImsReasonInfo.CODE_USER_TERMINATED,
+                            reason,
+                            "Call ended");
+                    if (!wasEstablished && !mIncoming && reason != 0) {
+                        listener.callSessionInitiatingFailed(info);
+                    } else {
+                        listener.callSessionTerminated(info);
+                    }
+                }
+                if (mCloseCallback != null) {
+                    mCloseCallback.onSessionClosed(mCallId);
+                }
+                break;
+            default:
+                break;
         }
     }
 

@@ -362,7 +362,7 @@ pub enum ImsRatType {
     Wlan = 0,
     Wwan = 1,
     Iwlan = 2,
-    Nr5g = 3,
+    CIwlan = 3,
     #[default]
     Unknown = 0xFF,
 }
@@ -374,7 +374,7 @@ impl ImsRatType {
             0 => Self::Wlan,
             1 => Self::Wwan,
             2 => Self::Iwlan,
-            3 => Self::Nr5g,
+            3 => Self::CIwlan,
             _ => Self::Unknown,
         }
     }
@@ -612,6 +612,14 @@ pub struct ImsRegMgrConfig {
 pub fn encode_imss_bind_subscription(txn: u16, subscription_type: u32) -> Vec<u8> {
     let mut b = TlvBuilder::new_request(txn, QMI_IMSS_BIND_SUBSCRIPTION, 8);
     b.push_u32(0x01, subscription_type);
+    b.finish()
+}
+
+/// Encode `QMI_IMSS_REG_IND` (`0x002A`) request to subscribe to modem-initiated
+/// `IMS_SERVICE_ENABLE_CONFIG_IND` (`0x0091`) updates.
+pub fn encode_imss_reg_ind(txn: u16) -> Vec<u8> {
+    let mut b = TlvBuilder::new_request(txn, QMI_IMSS_REG_IND, 16);
+    b.push_u8(0x10, 1); // reg_service_enable_config_ind = true
     b.finish()
 }
 
@@ -1665,6 +1673,11 @@ impl ImsModemState {
                 self.apply_service_enable_config(&resp.config);
                 Some(ImsEvent::ServiceEnableConfigUpdated(resp.config))
             }
+            (QMI_SVC_IMSS, QMI_CTRL_IND, QMI_IMSS_IMS_SERVICE_ENABLE_CONFIG_IND) => {
+                let resp = decode_imss_get_service_enable_resp(payload)?;
+                self.apply_service_enable_config(&resp.config);
+                Some(ImsEvent::ServiceEnableConfigUpdated(resp.config))
+            }
             (QMI_SVC_IMSS, QMI_CTRL_RESP, QMI_IMSS_GET_IMS_SIP_CONFIG) => {
                 let cfg = decode_imss_get_sip_config_resp(payload)?;
                 self.apply_sip_config(cfg);
@@ -2012,14 +2025,14 @@ mod tests {
             .push_u32(0x11, ImsServiceStatus::FullService.to_u32())
             .push_u32(0x12, ImsServiceStatus::FullService.to_u32())
             .push_u32(0x13, ImsRatType::Wwan.to_u32())
-            .push_u32(0x14, ImsRatType::Nr5g.to_u32())
+            .push_u32(0x14, ImsRatType::CIwlan.to_u32())
             .push_u32(0x15, ImsRatType::Wwan.to_u32())
             .push_u32(0x16, ImsServiceStatus::FullService.to_u32())
             .push_u32(0x17, ImsRatType::Wwan.to_u32());
         let svc_frame = svc_ind.finish();
         let svc = decode_imsa_service_status(decode_ims_frame(&svc_frame).unwrap().1).unwrap();
         assert_eq!(svc.voip_status, Some(ImsServiceStatus::FullService));
-        assert_eq!(svc.voip_rat, Some(ImsRatType::Nr5g));
+        assert_eq!(svc.voip_rat, Some(ImsRatType::CIwlan));
         assert_eq!(svc.vt_status, Some(ImsServiceStatus::FullService));
         assert_eq!(svc.sms_status, Some(ImsServiceStatus::FullService));
         assert_eq!(svc.ut_status, Some(ImsServiceStatus::FullService));

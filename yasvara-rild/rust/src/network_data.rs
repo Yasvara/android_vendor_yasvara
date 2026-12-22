@@ -2974,9 +2974,33 @@ impl NetworkDataEngine {
             return false;
         };
 
+        // Preserve existing attach PDNs (e.g. carrier IMS PDN) when updating the
+        // initial attach list so dual-PDN carriers like Telkomsel do not lose IMS.
+        let t_get = Self::alloc_txn_local(&mut txn_c);
+        let req_get = qmi_codecs::encode_wds_get_lte_attach_pdn_list(t_get);
+        let existing = Self::send_qmi_and_wait(
+            &mut sock,
+            wds_ep,
+            &req_get,
+            qmi_codecs::QMI_WDS_GET_LTE_ATTACH_PDN_LIST,
+            t_get,
+            QMI_WAIT_TIMEOUT_MS,
+        )
+        .map(|p| qmi_codecs::decode_wds_get_lte_attach_pdn_list(&p))
+        .unwrap_or_default();
+
+        let target_u16 = u16::from(target_idx);
+        let mut attach_list = Vec::with_capacity(existing.len().saturating_add(1));
+        attach_list.push(target_u16);
+        for id in existing {
+            if id != target_u16 && id != 0 {
+                attach_list.push(id);
+            }
+        }
+
         let t_attach = Self::alloc_txn_local(&mut txn_c);
         let req_attach =
-            qmi_codecs::encode_wds_set_lte_attach_pdn_list(t_attach, &[u16::from(target_idx)]);
+            qmi_codecs::encode_wds_set_lte_attach_pdn_list(t_attach, &attach_list);
         Self::send_qmi_and_wait(
             &mut sock,
             wds_ep,
@@ -3435,7 +3459,11 @@ impl NetworkDataEngine {
                 };
                 if let Some(rt) = rt_opt {
                     if let Some(entry) = self.data_calls[cid_idx].as_mut() {
-                        return Self::apply_runtime_settings_update(entry, is_v6, &rt);
+                        let changed = Self::apply_runtime_settings_update(entry, is_v6, &rt);
+                        if changed {
+                            cache_net_info(&entry.record);
+                        }
+                        return changed;
                     }
                 }
                 false
@@ -3524,15 +3552,19 @@ impl NetworkDataEngine {
         let cid_idx = self.data_calls.iter().position(|c| c.is_none())?;
         let cid = cid_idx as i32;
 
-        let mut used_mux = [false; RMNET_IFACE_COUNT];
+        let mut owned_mux = [false; RMNET_IFACE_COUNT];
         for entry in self.data_calls.iter().flatten() {
             let idx = entry.record.mux_id.saturating_sub(1) as usize;
             if idx < RMNET_IFACE_COUNT {
-                used_mux[idx] = true;
+                owned_mux[idx] = true;
             }
         }
-        // Skip any rmnet_dataN that is not owned by yasvara_rild yet is already
-        // IFF_UP in the kernel (e.g., rmnet_data1 owned by imsdaemon).
+        // Prefer an unowned rmnet_dataN that is currently DOWN (avoids colliding with
+        // an active interface owned by another daemon like imsdaemon). If all unowned
+        // rmnet_data0..7 are stale IFF_UP interfaces left behind across yasvara_rild
+        // restarts, reclaim the first unowned slot by flushing its stale addresses
+        // and bringing the link down cleanly.
+        let mut used_mux = owned_mux;
         for (idx, used) in used_mux.iter_mut().enumerate() {
             if !*used {
                 let candidate = format!("rmnet_data{idx}");
@@ -3541,7 +3573,24 @@ impl NetworkDataEngine {
                 }
             }
         }
-        let iface_idx = used_mux.iter().position(|&used| !used)?;
+        let iface_idx = if let Some(idx) = used_mux.iter().position(|&used| !used) {
+            idx
+        } else {
+            let reclaimed = owned_mux.iter().position(|&owned| !owned)?;
+            let stale_name = format!("rmnet_data{reclaimed}");
+            crate::ffi::log_rild(&format!(
+                "Reclaiming stale IFF_UP interface {stale_name} (all {RMNET_IFACE_COUNT} rmnet slots busy)"
+            ));
+            if let Ok(mut nl) = NetlinkRmnet::open() {
+                if let Some(ifidx) = rmnet::iface_index(&stale_name) {
+                    let _ = nl.flush_iface_addrs(ifidx);
+                    let seq = nl.seq();
+                    let down_msg = rmnet::build_rtm_setlink(ifidx, false, 0, seq);
+                    let _ = nl.send_msg(&down_msg);
+                }
+            }
+            reclaimed
+        };
         let mux_id = (iface_idx as u8) + 1;
         let iface_name = format!("rmnet_data{iface_idx}");
 
@@ -3863,11 +3912,13 @@ impl NetworkDataEngine {
                 (None, Some(d2)) => dns_v6 = format_ipv6(d2),
                 (None, None) => {}
             }
-            for ip in &rt6.pcscf_v6 {
-                if !pcscf_v6.is_empty() {
-                    pcscf_v6.push(',');
+            if pcscf_v6.is_empty() {
+                for ip in &rt6.pcscf_v6 {
+                    if !pcscf_v6.is_empty() {
+                        pcscf_v6.push(',');
+                    }
+                    pcscf_v6.push_str(&format_ipv6(*ip));
                 }
-                pcscf_v6.push_str(&format_ipv6(*ip));
             }
             if pcscf_v4.is_empty() {
                 for ip in &rt6.pcscf_v4 {

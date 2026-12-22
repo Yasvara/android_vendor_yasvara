@@ -259,6 +259,11 @@ int32_t yasvara_rild_sms_send_ex(int32_t slot,
                                  const char* pdu,
                                  int32_t* out_message_ref,
                                  int32_t* out_error_code);
+int32_t yasvara_rild_sms_send_expect_more_ex(int32_t slot,
+                                             const char* smsc_pdu,
+                                             const char* pdu,
+                                             int32_t* out_message_ref,
+                                             int32_t* out_error_code);
 int32_t yasvara_rild_send_ims_sms(int32_t slot,
                                   const char* smsc_pdu,
                                   const char* pdu,
@@ -325,6 +330,31 @@ int32_t yasvara_rild_get_clip(int32_t slot, int32_t* out_status);
 int32_t yasvara_rild_get_clir(int32_t slot, int32_t* out_n, int32_t* out_m);
 int32_t yasvara_rild_set_clir(int32_t slot, int32_t status);
 int32_t yasvara_rild_get_last_call_fail_cause(int32_t slot);
+
+// Gap 5: UICC Subscription Binding & IRadioIms Control Bridge
+int32_t yasvara_rild_set_uicc_subscription(int32_t slot,
+                                           int32_t sim_slot,
+                                           int32_t app_index,
+                                           int32_t sub_type,
+                                           int32_t act_status);
+int32_t yasvara_rild_ims_update_reg_info(int32_t slot,
+                                         int32_t reg_state,
+                                         int32_t reg_tech,
+                                         int32_t rat);
+int32_t yasvara_rild_ims_set_service_enable(int32_t slot,
+                                            int32_t volte,
+                                            int32_t vilte,
+                                            int32_t sms,
+                                            int32_t wfc,
+                                            int32_t vonr);
+int32_t yasvara_rild_ims_traffic_control(int32_t slot,
+                                         int32_t token,
+                                         int32_t traffic_type,
+                                         int32_t access_network,
+                                         int32_t direction,
+                                         int32_t start);
+int32_t yasvara_rild_ims_trigger_eps_fallback(int32_t slot, int32_t reason);
+int32_t yasvara_rild_ims_update_call_status(int32_t slot, int32_t active_count);
 
 #ifdef __cplusplus
 }  // extern "C"
