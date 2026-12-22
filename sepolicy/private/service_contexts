@@ -2,6 +2,7 @@ yasvara_attestation                       u:object_r:yasvara_attestation_service
 yasvara_update_policy                     u:object_r:yasvara_update_policy_service:s0
 yasvara_app_visibility                    u:object_r:yasvara_update_policy_service:s0
 yasvara_lelap                             u:object_r:yasvara_update_policy_service:s0
+yasvara_privacy                           u:object_r:yasvara_update_policy_service:s0
 yasvara_session                           u:object_r:yasvara_root_service:s0
 yasvara_layang                            u:object_r:yasvara_layang_service:s0
 layang                                    u:object_r:yasvara_layang_service:s0

@@ -405,7 +405,15 @@ pub unsafe extern "C" fn yas_rect_crop_and_dst(
     dst_w: *mut f32,
     dst_h: *mut f32,
 ) -> i32 {
-    if crop.is_null() || dst.is_null() || !(*crop).is_valid() || !(*dst).is_valid() {
+    if crop.is_null()
+        || dst.is_null()
+        || crop_w.is_null()
+        || crop_h.is_null()
+        || dst_w.is_null()
+        || dst_h.is_null()
+        || !(*crop).is_valid()
+        || !(*dst).is_valid()
+    {
         return 1;
     }
     let (c, d) = (&*crop, &*dst);
@@ -429,6 +437,9 @@ pub unsafe extern "C" fn yas_rect_scale_factor(
     scale_x: *mut f32,
     scale_y: *mut f32,
 ) -> i32 {
+    if scale_x.is_null() || scale_y.is_null() {
+        return 1;
+    }
     let (mut cw, mut ch, mut dw, mut dh) = (1.0f32, 1.0f32, 1.0f32, 1.0f32);
     if yas_rect_crop_and_dst(crop, dst, rotated90, &mut cw, &mut ch, &mut dw, &mut dh) != 0 {
         return 1;
@@ -443,7 +454,14 @@ pub extern "C" fn yas_compute_transform(rotation: f32, flip_h: bool, flip_v: boo
     // Matches sdm::SdmTransform enum:
     // 0=90, 1=180, 2=270, 3=FlipH, 4=FlipV, 5=None
     let rot = rotation as i32;
-    if flip_h {
+    if flip_h && flip_v {
+        match rot {
+            90 => 2,
+            180 => 5,
+            270 => 0,
+            _ => 1,
+        }
+    } else if flip_h {
         match rot {
             90 => 2,
             270 => 0,
@@ -471,6 +489,9 @@ pub unsafe extern "C" fn yas_rect_split_from_left(
     start: f32,
     out: *mut YasLayerRect,
 ) {
+    if src.is_null() || out.is_null() {
+        return;
+    }
     let s = &*src;
     let w = factor * (s.right - s.left);
     *out = YasLayerRect {
@@ -488,6 +509,9 @@ pub unsafe extern "C" fn yas_rect_split_from_right(
     start: f32,
     out: *mut YasLayerRect,
 ) {
+    if src.is_null() || out.is_null() {
+        return;
+    }
     let s = &*src;
     let w = factor * (s.right - s.left);
     *out = YasLayerRect {
@@ -505,6 +529,9 @@ pub unsafe extern "C" fn yas_rect_split_from_top(
     start: f32,
     out: *mut YasLayerRect,
 ) {
+    if src.is_null() || out.is_null() {
+        return;
+    }
     let s = &*src;
     let h = factor * (s.bottom - s.top);
     *out = YasLayerRect {
@@ -522,6 +549,9 @@ pub unsafe extern "C" fn yas_rect_split_from_bottom(
     start: f32,
     out: *mut YasLayerRect,
 ) {
+    if src.is_null() || out.is_null() {
+        return;
+    }
     let s = &*src;
     let h = factor * (s.bottom - s.top);
     *out = YasLayerRect {
@@ -540,6 +570,9 @@ pub unsafe extern "C" fn yas_adjust_size(
     input_start: *mut i32,
     input_end: *mut i32,
 ) {
+    if input_start.is_null() || input_end.is_null() {
+        return;
+    }
     let mut start = *input_start;
     let mut end = *input_end;
     let corr = min_size - (end - start);
@@ -558,12 +591,18 @@ pub unsafe extern "C" fn yas_adjust_size(
 
 #[no_mangle]
 pub extern "C" fn yas_gcd_f32(mut a: f32, mut b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() {
+        return 0.0;
+    }
     if a < b {
         core::mem::swap(&mut a, &mut b);
     }
-    while b != 0.0 {
+    while b != 0.0 && b.is_finite() {
         let tmp = b;
         b = fmod_f32(a, b);
+        if !b.is_finite() {
+            return 0.0;
+        }
         a = tmp;
     }
     a

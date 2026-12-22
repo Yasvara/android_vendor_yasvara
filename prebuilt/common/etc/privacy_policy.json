@@ -1,0 +1,224 @@
+{
+  "version": 1,
+  "enabled": true,
+  "settings_pins": [
+    {
+      "table": "global",
+      "key": "multi_cb",
+      "value": "0",
+      "deny_write_packages": [
+        "com.google.android.gms",
+        "com.android.vending"
+      ]
+    },
+    {
+      "table": "global",
+      "key": "wifi_networks_available_notification_on",
+      "value": "0",
+      "deny_write_packages": [
+        "com.google.android.gms",
+        "com.android.vending"
+      ]
+    }
+  ],
+  "component_deny_rules": {
+    "com.google.android.webview": {
+      "exact": [
+        "org.chromium.android_webview.services.MetricsBridgeService",
+        "org.chromium.android_webview.services.CrashReceiverService",
+        "org.chromium.android_webview.services.AwMinidumpUploadJobService",
+        "org.chromium.android_webview.services.AwVariationsSeedFetcher",
+        "org.chromium.android_webview.services.VariationsSeedServer",
+        "org.chromium.android_webview.services.AwNetLogService",
+        "com.android.webview.chromium.SafeModeAppDoctorReceiver"
+      ],
+      "prefixes": []
+    },
+    "com.google.android.gms": {
+      "exact": [
+        "com.google.android.gms.common.appdoctor.LocalAppDoctorReceiver",
+        "com.google.android.gms.common.appdoctor.LocalAppDoctorChimeraReceiver",
+        "com.google.android.gms.usagereporting.service.CheckboxRestoringTaskBoundService",
+        "com.google.android.gms.clearcut.debug.ClearcutDebugDumpService",
+        "com.google.android.gms.clearcut.uploader.QosUploaderService",
+        "com.google.android.gms.play.cloud.search.PlayCloudSearchEndpointService",
+        "com.google.android.gms.analytics.AnalyticsService",
+        "com.google.android.gms.analytics.AnalyticsTaskService",
+        "com.google.android.gms.analytics.AnalyticsReceiver",
+        "com.google.android.gms.analytics.CampaignTrackingService",
+        "com.google.android.gms.analytics.CampaignTrackingReceiver",
+        "com.google.android.gms.analytics.internal.PlayLogReportingService",
+        "com.google.android.gms.measurement.AppMeasurementService",
+        "com.google.android.gms.measurement.AppMeasurementJobService",
+        "com.google.android.gms.measurement.AppMeasurementReceiver",
+        "com.google.android.gms.measurement.PackageMeasurementService",
+        "com.google.android.gms.measurement.PackageMeasurementTaskService",
+        "com.google.android.gms.measurement.PackageMeasurementReceiver",
+        "com.google.android.gms.semanticlocationhistory.federated.BrellaFrequentInvocationService",
+        "com.google.android.gms.stats.eastworld.EastworldService",
+        "com.google.android.gms.stats.PlatformStatsCollectorService",
+        "com.google.android.gms.tron.CollectionService",
+        "com.google.android.gms.tron.AlarmReceiver",
+        "com.google.android.gms.westworld.WestworldService",
+        "com.google.android.gms.common.stats.StatsUploadService",
+        "com.google.android.gms.stats.service.DropBoxEntryAddedService",
+        "com.google.android.gms.stats.service.DropBoxEntryAddedReceiver",
+        "com.google.android.gms.clearcut.appdoctor.TestQosOverrideReceiver",
+        "com.google.android.gms.semanticlocation.service.SemanticLocationService",
+        "com.google.android.location.reporting.service.ReportingSyncService"
+      ],
+      "prefixes": [
+        "com.google.android.gms.learning.",
+        "com.google.android.gms.agenticsafety.",
+        "com.google.android.gms.spoon.",
+        "com.google.android.gms.home.wifipresence.",
+        "com.google.android.gms.appsearch.indexing.",
+        "com.google.android.gms.games.upload.",
+        "com.google.android.gms.westworld."
+      ]
+    },
+    "com.android.vending": {
+      "exact": [
+        "com.google.android.finsky.appusage.AppUsageCollectionJob",
+        "com.google.android.finsky.games.usage.GameUsageCollectionAndUploadSchedulerHygieneJob",
+        "com.google.android.finsky.logging.FlushLogsJob",
+        "com.google.android.finsky.logging.FlushCountersJob",
+        "com.google.android.finsky.logging.BackgroundLoggerHygieneJob",
+        "com.google.android.finsky.logging.PhoneskyDataUsageLoggingHygieneJob",
+        "com.google.android.finsky.art.ArtProfilesUploadHygieneJob"
+      ],
+      "prefixes": [
+        "com.google.android.finsky.engage.",
+        "com.google.android.finsky.appcontentservice.engage.",
+        "com.google.android.finsky.gameusage."
+      ]
+    },
+    "com.google.android.as.oss": {
+      "exact": [
+        "com.google.android.gms.learning.internal.training.InAppJobService",
+        "com.google.android.gms.learning.internal.training.InAppTrainingService",
+        "com.google.android.apps.miphone.astrea.fl.brella.service.AstreaExampleStoreService",
+        "com.google.android.apps.miphone.astrea.fl.brella.service.AstreaResultHandlingService",
+        "com.google.android.apps.miphone.astrea.networkusage.db.impl.NetworkUsageLogTtlService",
+        "com.google.android.apps.miphone.astrea.common.broadcastreceivers.BootCompletedBroadcastReceiver",
+        "com.google.android.libraries.phenotype.client.stable.PhenotypeUpdateBackgroundBroadcastReceiver"
+      ],
+      "prefixes": [
+        "com.google.android.gms.learning.",
+        "com.google.android.apps.miphone.astrea.fl.brella."
+      ]
+    },
+    "com.android.ondevicepersonalization.services": {
+      "exact": [
+        "com.android.ondevicepersonalization.services.OnDevicePersonalizationBroadcastReceiver",
+        "com.android.ondevicepersonalization.services.OnDevicePersonalizationManagingServiceImpl",
+        "com.android.ondevicepersonalization.services.federatedcompute.OdpExampleStoreService",
+        "com.android.ondevicepersonalization.services.federatedcompute.OdpResultHandlingService"
+      ],
+      "prefixes": []
+    },
+    "com.android.federatedcompute.services": {
+      "exact": [
+        "com.android.federatedcompute.services.FederatedComputeBroadcastReceiver",
+        "com.android.federatedcompute.services.FederatedComputeManagingServiceImpl"
+      ],
+      "prefixes": []
+    }
+  },
+  "broadcast_drop_actions": [
+    "com.google.android.gms.common.appdoctor.ACTION_TELE_DOCTOR_FIX",
+    "com.google.android.gms.learning.REQUEST_FULL_FEATURE",
+    "org.chromium.android_webview.ACTION_UPDATE_VARIATIONS",
+    "android.app.action.STATSD_STARTED",
+    "com.google.android.gms.westworld.perfetto.ACTION_PROCESS_TRACE"
+  ],
+  "clearcut_noop_actions": [
+    "com.google.android.gms.clearcut.service.START"
+  ],
+  "metadata_injections": {
+    "exclude_packages": [
+      "android",
+      "com.android.systemui",
+      "com.android.providers.settings",
+      "com.google.android.gms",
+      "com.android.vending",
+      "com.google.android.webview"
+    ],
+    "booleans": {
+      "firebase_analytics_collection_deactivated": true,
+      "google_analytics_adid_collection_enabled": false,
+      "google_analytics_sgtm_upload_enabled": false
+    }
+  },
+  "appops_ignore": [
+    {
+      "package": "com.android.vending",
+      "ops": [
+        "GET_USAGE_STATS"
+      ]
+    },
+    {
+      "package": "com.google.android.gms",
+      "ops": [
+        "GET_USAGE_STATS"
+      ]
+    }
+  ],
+  "dns_block_hosts": [
+    "beacons.gvt2.com",
+    "beacons2.gvt2.com",
+    "beacons3.gvt2.com",
+    "beacons4.gvt2.com",
+    "beacons5.gvt2.com",
+    "beacons.gcp.gvt2.com",
+    "beacons5.gvt3.com",
+    "federatedcompute-pa.googleapis.com",
+    "ondevicesafety-pa.googleapis.com",
+    "psi.pa.googleapis.com",
+    "playgateway-pa.googleapis.com",
+    "playatoms-pa.googleapis.com",
+    "kollektomat-pa.googleapis.com",
+    "infinitedata-pa.googleapis.com",
+    "intrusionlogging.pa.googleapis.com",
+    "auditrecording-pa.googleapis.com",
+    "flexagon-pa.googleapis.com",
+    "reach-pa.googleapis.com",
+    "scone-pa.googleapis.com",
+    "ces.googleapis.com",
+    "mobilemlaccelerationcompatibility.googleapis.com",
+    "android-context-data.googleapis.com",
+    "alioth-pa.googleapis.com",
+    "ulp1p-pa.googleapis.com",
+    "userlocation.googleapis.com",
+    "semanticlocation-pa.googleapis.com",
+    "timelineoperatoruploads.pa.googleapis.com",
+    "quake-pa.googleapis.com",
+    "spot-pa.googleapis.com",
+    "footprints-pa.googleapis.com",
+    "ogads-pa.googleapis.com"
+  ],
+  "phenotype_overrides": {
+    "allowlist_core": [
+      "com.google.android.gms.auth",
+      "com.google.android.gms.auth_account",
+      "com.google.android.gms.checkin",
+      "com.google.android.gms.droidguard",
+      "com.google.android.gms.fido",
+      "com.google.android.gms.gcm",
+      "com.google.android.gms.location",
+      "com.google.android.gms.playintegrity",
+      "com.google.android.finsky.regular",
+      "com.google.android.finsky.billing"
+    ],
+    "flags": {
+      "com.google.android.gms.agenticsafety": {
+        "45848586": false,
+        "45844979": false
+      },
+      "com.google.android.gms.learning": {
+        "TrainerFeature__inapp_training_blacklist": "*",
+        "enable_brella_invocation": false
+      }
+    }
+  }
+}

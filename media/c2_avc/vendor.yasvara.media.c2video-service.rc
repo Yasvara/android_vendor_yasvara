@@ -1,0 +1,7 @@
+service vendor.yasvara-media-c2video /vendor/bin/hw/vendor.yasvara.media.c2video-service
+    interface aidl android.hardware.media.c2.IComponentStore/yasvara_video
+    class hal
+    user mediacodec
+    group camera drmrpc mediadrm
+    ioprio rt 4
+    task_profiles ProcessCapacityHigh

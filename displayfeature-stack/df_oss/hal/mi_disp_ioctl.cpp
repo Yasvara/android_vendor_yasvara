@@ -53,7 +53,10 @@ public:
         if (fd_ < 0) {
             return -EBADF;
         }
-        int ret = ::ioctl(fd_, request, arg);
+        int ret = 0;
+        do {
+            ret = ::ioctl(fd_, request, arg);
+        } while (ret < 0 && errno == EINTR);
         if (ret < 0) {
             return -errno;
         }
@@ -64,11 +67,17 @@ public:
         if (path == nullptr) {
             return -EINVAL;
         }
-        int fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        int fd = -1;
+        do {
+            fd = ::open(path, O_WRONLY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
         if (fd < 0) {
             return -errno;
         }
-        ssize_t n = ::write(fd, value.data(), value.size());
+        ssize_t n = 0;
+        do {
+            n = ::write(fd, value.data(), value.size());
+        } while (n < 0 && errno == EINTR);
         int err = (n < 0) ? -errno : 0;
         ::close(fd);
         return err;
@@ -78,13 +87,31 @@ public:
         if (path == nullptr || out_value == nullptr) {
             return -EINVAL;
         }
-        std::ifstream ifs(path);
-        if (!ifs.is_open()) {
+        int fd = -1;
+        do {
+            fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
             return -errno;
         }
-        std::ostringstream ss;
-        ss << ifs.rdbuf();
-        *out_value = ss.str();
+        out_value->clear();
+        char buf[256];
+        for (;;) {
+            ssize_t n = 0;
+            do {
+                n = ::read(fd, buf, sizeof(buf));
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                int err = -errno;
+                ::close(fd);
+                return err;
+            }
+            if (n == 0) {
+                break;
+            }
+            out_value->append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
         return 0;
     }
 

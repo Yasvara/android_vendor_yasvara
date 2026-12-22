@@ -2974,9 +2974,16 @@ bool DisplayBuiltIn::CanSkipDisplayPrepare(LayerStack *layer_stack) {
   for (auto& info : disp_layer_stack_->info) {
     // Update Surface Damage rectangle(s) in HW layers.
     uint32_t hw_layer_count = UINT32(info.second.hw_layers.size());
+    if (hw_layer_count != info.second.index.size()) {
+      return false;
+    }
     for (uint32_t j = 0; j < hw_layer_count; j++) {
       Layer &hw_layer = info.second.hw_layers.at(j);
-      Layer *sdm_layer = layer_stack->layers.at(info.second.index.at(j));
+      uint32_t sdm_idx = info.second.index.at(j);
+      if (sdm_idx >= layer_stack->layers.size()) {
+        return false;
+      }
+      Layer *sdm_layer = layer_stack->layers.at(sdm_idx);
       if (hw_layer.dirty_regions.size() != sdm_layer->dirty_regions.size()) {
         return false;
       }
@@ -2984,18 +2991,35 @@ bool DisplayBuiltIn::CanSkipDisplayPrepare(LayerStack *layer_stack) {
         hw_layer.dirty_regions.at(k) = sdm_layer->dirty_regions.at(k);
       }
     }
+  }
 
-    // Set the composition type for SDM layers.
-    size_t size_ff = 1;  // GPU Target Layer always present in input
-    if (layer_stack->flags.stitch_present)
-      size_ff++;
-    if (layer_stack->flags.demura_present)
-      size_ff++;
-    if (disp_layer_stack_->stack_info.common_info.flags.noise_present)
-      size_ff++;
+  // Restore each cached layer's composition type instead of forcing kCompositionSDE.
+  size_t size_ff = 1;  // GPU Target Layer always present in input
+  if (layer_stack->flags.stitch_present)
+    size_ff++;
+  if (layer_stack->flags.demura_present)
+    size_ff++;
+  if (disp_layer_stack_->stack_info.common_info.flags.noise_present)
+    size_ff++;
 
-    for (uint32_t j = 0; j < (layer_stack->layers.size() - size_ff); j++) {
-      layer_stack->layers.at(j)->composition = kCompositionSDE;
+  if (layer_stack->layers.size() < size_ff) {
+    return false;
+  }
+
+  const size_t app_count = layer_stack->layers.size() - size_ff;
+  for (const auto& info : disp_layer_stack_->info) {
+    uint32_t hw_layer_count = UINT32(info.second.hw_layers.size());
+    for (uint32_t j = 0; j < hw_layer_count; j++) {
+      const Layer &hw_layer = info.second.hw_layers.at(j);
+      uint32_t sdm_idx = info.second.index.at(j);
+      if (sdm_idx < app_count) {
+        if (hw_layer.composition != kCompositionSDE &&
+            hw_layer.composition != kCompositionGPU &&
+            hw_layer.composition != kCompositionCursor) {
+          return false;
+        }
+        layer_stack->layers.at(sdm_idx)->composition = hw_layer.composition;
+      }
     }
   }
 

@@ -20,29 +20,18 @@
 #ifndef __TONEMAPPER_EGLIMAGEWRAPPER_H__
 #define __TONEMAPPER_EGLIMAGEWRAPPER_H__
 
-#include <utils/LruCache.h>
-#include <string>
-#include <map>
+#include <cstdint>
 #include <gr_utils.h>
 #include "EGLImageBuffer.h"
 
-using std::string;
-using std::map;
-
 class EGLImageWrapper {
  private:
-  class DeleteEGLImageCallback : public android::OnEntryRemoved<int, EGLImageBuffer*> {
-   public:
-     explicit DeleteEGLImageCallback(map<string, int>* mapPtr) { buffStrbuffIntMapPtr = mapPtr; }
-     void operator()(int& buffInt, EGLImageBuffer*& eglImage);
-     map<string, int>* buffStrbuffIntMapPtr = nullptr;
-     bool mapClearPending = false;
-  };
+  static constexpr uint32_t kCacheCap = 32;
 
-  android::LruCache<int, EGLImageBuffer *>* eglImageBufferCache;
-  map<string, int> buffStrbuffIntMap = {};
-  DeleteEGLImageCallback* callback = 0;
-  uint64_t buffInt = 0;
+  alignas(16) uint64_t keys_[kCacheCap] = {};
+  EGLImageBuffer* imgs_[kCacheCap] = {};
+  uint32_t epochs_[kCacheCap] = {};
+  uint32_t clock_ = 0;
 
  public:
   EGLImageWrapper();

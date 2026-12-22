@@ -1072,7 +1072,8 @@ void DRMCrtc::SetROI(drmModeAtomicReq *req, uint32_t obj_id, uint32_t num_roi, D
 void DRMCrtc::SetSolidfillStages(drmModeAtomicReq *req, uint32_t obj_id,
                                  const std::vector<DRMSolidfillStage> *solid_fills) {
 #if defined SDE_MAX_DIM_LAYERS
-  const uint32_t count = solid_fills->size();
+  const uint32_t count =
+      std::min<uint32_t>(static_cast<uint32_t>(solid_fills->size()), SDE_MAX_DIM_LAYERS);
 #ifndef SDM_VIRTUAL_DRIVER
   if (count == 0 && (blob_staging_valid_ & kCrtcBlobDimStages) &&
       !(blob_staging_enabled_ & kCrtcBlobDimStages)) {

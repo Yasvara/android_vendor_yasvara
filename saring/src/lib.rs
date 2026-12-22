@@ -187,6 +187,15 @@ impl<'a> Names<'a> {
         name_verdict(self.mask(name))
     }
 
+    /// What the browser proxy asks for a CONNECT host: enforces `DENY`, `BLOCK`, and `POPUP`
+    /// while respecting `ALLOW` exceptions.
+    #[inline]
+    pub fn browser_host_blocked(&self, name: &[u8]) -> bool {
+        let mask = self.mask(name);
+        mask & (1 << DENY) != 0
+            || (mask & (1 << ALLOW) == 0 && mask & ((1 << BLOCK) | (1 << POPUP)) != 0)
+    }
+
     /// Evaluates pre-computed suffix keys from a single-pass DNS question parse.
     #[inline]
     pub fn blocked_keys(&self, keys: &[u64], whole: bool) -> bool {

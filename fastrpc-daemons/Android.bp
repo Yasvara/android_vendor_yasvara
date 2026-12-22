@@ -76,3 +76,19 @@ cc_binary {
         "-DRPCD_ENABLE_WAKELOCK=1",
     ],
 }
+
+rust_binary {
+    name: "dspservice_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "dspservice",
+    vendor: true,
+    overrides: ["dspservice"],
+    srcs: ["rust/src/dspservice_main.rs"],
+    rustlibs: [
+        "liblibc",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+    ],
+}

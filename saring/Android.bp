@@ -28,6 +28,17 @@ rust_ffi_static {
     features: ["netd"],
 }
 
+// Pure-Rust rlib variant with `netd` feature enabled for Pure Rust `netd` binary.
+rust_library_rlib {
+    name: "libsaring_netd",
+    defaults: ["saring_defaults"],
+    features: ["netd"],
+    shared_libs: [
+        "libssl",
+        "libcrypto",
+    ],
+}
+
 rust_test_host {
     name: "saring_test",
     defaults: ["saring_defaults"],
@@ -42,6 +53,24 @@ rust_binary {
     prefer_rlib: true,
     rustlibs: ["libsaring"],
     host_supported: true,
+}
+
+// Native browser HTTPS filtering & anti-popunder scriptlet proxy daemon.
+rust_binary {
+    name: "saring_proxy",
+    defaults: ["yasvara_hw_rust_defaults"],
+    srcs: ["src/bin/proxy.rs"],
+    prefer_rlib: true,
+    rustlibs: ["libsaring"],
+    shared_libs: [
+        "libssl",
+        "libcrypto",
+        "libz",
+    ],
+    static_libs: [
+        "libbrotli",
+    ],
+    init_rc: ["saring_proxy.rc"],
 }
 
 // The list compiler, for Laras.

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: The Yasvara Project
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <string-array name="xposed_scope">
+        <item>com.android.chrome</item>
+        <item>com.brave.browser</item>
+        <item>com.microsoft.emmx</item>
+    </string-array>
+</resources>

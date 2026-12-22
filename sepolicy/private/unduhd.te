@@ -1,0 +1,52 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Unduh lazy native `#![no_std]` parallel HTTP/HTTPS + BitTorrent daemon (`unduhd`).
+
+type unduhd, domain, coredomain;
+type unduhd_exec, system_file_type, exec_type, file_type;
+type unduhd_socket, file_type, mlstrustedobject;
+
+init_daemon_domain(unduhd)
+net_domain(unduhd)
+
+# Allow writing downloaded files across multi-user shared storage.
+typeattribute unduhd mlstrustedsubject;
+
+allow unduhd unduhd_socket:sock_file { getattr read write };
+allow unduhd self:process { getsched setsched };
+allow unduhd self:tcp_socket create_stream_socket_perms;
+allow unduhd self:udp_socket create_socket_perms;
+
+# Shared storage (/sdcard/Download, /data/media, /mnt/user).
+allow unduhd mnt_user_file:dir r_dir_perms;
+allow unduhd storage_file:dir r_dir_perms;
+allow unduhd media_userdir_file:dir r_dir_perms;
+allow unduhd media_rw_data_file:dir create_dir_perms;
+allow unduhd media_rw_data_file:file create_file_perms;
+allow unduhd sdcard_type:dir create_dir_perms;
+allow unduhd sdcard_type:file create_file_perms;
+
+# CA certificates for BoringSSL TLS 1.3 verification.
+allow unduhd system_security_cacerts_file:dir r_dir_perms;
+allow unduhd system_security_cacerts_file:file r_file_perms;
+
+# Clients (DownloadProvider / media_rw / priv_app / platform_app / untrusted_app / shell) connect to /dev/socket/unduhd.
+unix_socket_connect(mediaprovider_app, unduhd, unduhd)
+unix_socket_connect(priv_app, unduhd, unduhd)
+unix_socket_connect(platform_app, unduhd, unduhd)
+unix_socket_connect(untrusted_app_all, unduhd, unduhd)
+unix_socket_connect(shell, unduhd, unduhd)
+
+# Live Unduh configuration properties (`persist.yasvara.unduh.*`).
+system_internal_prop(yasvara_unduh_prop)
+set_prop(platform_app_all, yasvara_unduh_prop)
+set_prop(system_app, yasvara_unduh_prop)
+set_prop(shell, yasvara_unduh_prop)
+get_prop(platform_app_all, yasvara_unduh_prop)
+get_prop(priv_app, yasvara_unduh_prop)
+get_prop(mediaprovider_app, yasvara_unduh_prop)
+get_prop(untrusted_app_all, yasvara_unduh_prop)
+get_prop(system_app, yasvara_unduh_prop)
+get_prop(shell, yasvara_unduh_prop)
+get_prop(unduhd, yasvara_unduh_prop)

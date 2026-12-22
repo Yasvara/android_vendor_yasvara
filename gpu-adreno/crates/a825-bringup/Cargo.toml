@@ -1,0 +1,11 @@
+[package]
+name = "a825-bringup"
+version = "0.1.0"
+edition = "2021"
+description = "Live Adreno 825 (/dev/kgsl-3d0) CP_MEM_WRITE and CP_EXEC_CS compute bring-up runner"
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }
+a825-kgsl = { path = "../a825-kgsl" }
+a825-pm4 = { path = "../a825-pm4" }
+a825-ir3 = { path = "../a825-ir3" }

@@ -606,7 +606,8 @@ private:
         char backend_prop[PROP_VALUE_MAX] = {};
         __system_property_get(kThpBackendProp, backend_prop);
         const bool want_oss =
-            (strcmp(backend_prop, "oss") == 0 || strcmp(backend_prop, "shadow") == 0);
+            (backend_prop[0] == '\0' || strcmp(backend_prop, "oss") == 0 ||
+             strcmp(backend_prop, "shadow") == 0);
 
         void* handle = nullptr;
         const char* loaded_path = nullptr;

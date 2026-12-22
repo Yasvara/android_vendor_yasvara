@@ -28,7 +28,8 @@ const HOOKER_CLASS: &str = "org.yasvara.kait.impl.hooks.KaitNativeHooker";
 const XRESOURCES_CLASS: &str = "android.content.res.XResources";
 
 const KAIT_OPS_MAGIC: jint = 0x594B_4149; // 'YKAI'
-const KAIT_OPS_ABI_VERSION: u32 = 2;
+const KAIT_OPS_ABI_VERSION_MIN: u32 = 2;
+const KAIT_OPS_ABI_VERSION_MAX: u32 = 3;
 const KAIT_XML_OPS_ABI_VERSION: u32 = 1;
 
 #[allow(dead_code)]
@@ -78,6 +79,13 @@ struct KaitArtOps {
         jobjectArray,
         jbooleanArray,
     ) -> jint,
+    // ABI 3: @FastNative zero-reflection direct backup invokers
+    invoke_backup0: unsafe extern "C" fn(*mut JNIEnv, jclass, jlong, jobject) -> jobject,
+    invoke_backup1: unsafe extern "C" fn(*mut JNIEnv, jclass, jlong, jobject, jobject) -> jobject,
+    invoke_backup2:
+        unsafe extern "C" fn(*mut JNIEnv, jclass, jlong, jobject, jobject, jobject) -> jobject,
+    invoke_backup:
+        unsafe extern "C" fn(*mut JNIEnv, jclass, jlong, jobject, jobjectArray) -> jobject,
 }
 
 /// Private ResXML helper vtable handed from Zygote (`libandroid_runtime`), avoiding any
@@ -156,6 +164,7 @@ struct CachedJni {
     hooker_ctor: SendPtr<_jmethodID>,
     fid_hooker_snapshot: SendPtr<_jfieldID>,
     fid_backup: SendPtr<_jfieldID>,
+    fid_backup_art_method: SendPtr<_jfieldID>,
     wrappers: [PrimitiveWrapper; 8],
 }
 
@@ -529,6 +538,9 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
             b"Ljava/lang/reflect/Method;\0",
         )
     }?;
+    let fid_backup_art_method = unsafe {
+        get_fid(env, cls_hooker, b"backupArtMethod\0", b"J\0")
+    }?;
 
     // Primitive wrapper table ordered by frequency.
     const SPECS: [(char, &[u8], &[u8], &[u8], &[u8]); 8] = [
@@ -592,6 +604,7 @@ unsafe fn init_cached_jni(env: *mut JNIEnv, framework_cl_global: jobject) -> Opt
         hooker_ctor: SendPtr(hooker_ctor),
         fid_hooker_snapshot: SendPtr(fid_hooker_snapshot),
         fid_backup: SendPtr(fid_backup),
+        fid_backup_art_method: SendPtr(fid_backup_art_method),
         wrappers,
     });
     Some(())
@@ -1114,13 +1127,31 @@ unsafe fn install_art_hook(
         return None;
     }
 
-    // Store backup Method directly onto KaitNativeHooker.backup (avoids JNI round-trip on hot path).
+    // Store backup Method and raw backup ArtMethod* onto KaitNativeHooker.
+    let backup_ptr = if ops.version >= 3 {
+        unsafe { (ops.get_art_method_ptr)(env, reflected_backup) as jlong }
+    } else {
+        0
+    };
     if is_default_hooker {
-        unsafe { (f.SetObjectField)(env, hooker_obj, cache.fid_backup.0, reflected_backup) };
-    } else if let Some(fid_backup) =
-        unsafe { get_fid(env, hooker_class, b"backup\0", b"Ljava/lang/reflect/Method;\0") }
-    {
-        unsafe { (f.SetObjectField)(env, hooker_obj, fid_backup, reflected_backup) };
+        unsafe {
+            (f.SetObjectField)(env, hooker_obj, cache.fid_backup.0, reflected_backup);
+            if backup_ptr != 0 {
+                (f.SetLongField)(env, hooker_obj, cache.fid_backup_art_method.0, backup_ptr);
+            }
+        }
+    } else {
+        if let Some(fid_backup) =
+            unsafe { get_fid(env, hooker_class, b"backup\0", b"Ljava/lang/reflect/Method;\0") }
+        {
+            unsafe { (f.SetObjectField)(env, hooker_obj, fid_backup, reflected_backup) };
+        }
+        if backup_ptr != 0 {
+            if let Some(fid_ptr) = unsafe { get_fid(env, hooker_class, b"backupArtMethod\0", b"J\0") }
+            {
+                unsafe { (f.SetLongField)(env, hooker_obj, fid_ptr, backup_ptr) };
+            }
+        }
     }
 
     let global_backup = unsafe { (f.NewGlobalRef)(env, reflected_backup) };
@@ -2117,7 +2148,159 @@ macro_rules! jni_method {
     };
 }
 
+unsafe fn read_art_shorty(env: *mut JNIEnv, ops: &KaitArtOps, exec: jobject) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let len = unsafe { (ops.get_method_shorty)(env, exec, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    std::str::from_utf8(&buf[..len]).ok().map(|s| s.to_owned())
+}
+
+/// Typed direct hook for Yasvara-internal modules: bypasses `libkait_dex`, `KaitNativeHooker`,
+/// `ThreadLocal`, `Chain`, and boxing. Returns the raw backup `ArtMethod*` (>0) on success or 0.
+unsafe extern "C" fn jni_hook_direct(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    target: jobject,
+    hook: jobject,
+    backup: jobject,
+) -> jlong {
+    let Some(ops) = art_ops() else { return 0 };
+    if target.is_null() || hook.is_null() || backup.is_null() {
+        return 0;
+    }
+    let f = unsafe { jni_fn(env) };
+    let cache = jni_cache();
+    let target_mods = unsafe { (f.CallIntMethodA)(env, target, cache.mid_exec_get_modifiers.0, ptr::null()) };
+    if unsafe { clear_exception(env) } {
+        return 0;
+    }
+    let hook_mods = unsafe { (f.CallIntMethodA)(env, hook, cache.mid_exec_get_modifiers.0, ptr::null()) };
+    if unsafe { clear_exception(env) } {
+        return 0;
+    }
+    let backup_mods = unsafe { (f.CallIntMethodA)(env, backup, cache.mid_exec_get_modifiers.0, ptr::null()) };
+    if unsafe { clear_exception(env) } {
+        return 0;
+    }
+    const ACC_STATIC: jint = 0x0008;
+    if (hook_mods & ACC_STATIC) == 0 || (backup_mods & ACC_STATIC) == 0 {
+        log_e!("hookDirect: hook and backup methods must be static");
+        return 0;
+    }
+    let Some(target_shorty) = (unsafe { read_art_shorty(env, ops, target) }) else {
+        log_e!("hookDirect: failed to read target shorty");
+        return 0;
+    };
+    let Some(hook_shorty) = (unsafe { read_art_shorty(env, ops, hook) }) else {
+        log_e!("hookDirect: failed to read hook shorty");
+        return 0;
+    };
+    let Some(backup_shorty) = (unsafe { read_art_shorty(env, ops, backup) }) else {
+        log_e!("hookDirect: failed to read backup shorty");
+        return 0;
+    };
+    let expected_shorty = if (target_mods & ACC_STATIC) != 0 {
+        target_shorty
+    } else {
+        let mut s = String::with_capacity(target_shorty.len() + 1);
+        let mut chars = target_shorty.chars();
+        if let Some(ret) = chars.next() {
+            s.push(ret);
+            s.push('L');
+            s.push_str(chars.as_str());
+        }
+        s
+    };
+    if hook_shorty != expected_shorty || backup_shorty != expected_shorty {
+        log_e!(
+            "hookDirect: shorty mismatch (expected={expected_shorty}, hook={hook_shorty}, backup={backup_shorty})"
+        );
+        return 0;
+    }
+    let acc_arg = jvalue { z: JNI_TRUE };
+    unsafe {
+        (f.CallVoidMethodA)(env, backup, cache.mid_exec_set_accessible.0, &acc_arg);
+        clear_exception(env);
+    }
+    let ok = unsafe { (ops.hook_method)(env, target, hook, backup) };
+    if ok == JNI_FALSE {
+        return 0;
+    }
+    let ptr = unsafe { (ops.get_art_method_ptr)(env, backup) } as jlong;
+    if ptr != 0 { ptr } else { 1 }
+}
+
+unsafe extern "C" fn jni_unhook_direct(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    target: jobject,
+    backup: jobject,
+) -> jboolean {
+    let Some(ops) = art_ops() else { return JNI_FALSE };
+    if target.is_null() || backup.is_null() {
+        return JNI_FALSE;
+    }
+    unsafe { (ops.unhook_method)(env, target, backup) }
+}
+
+unsafe extern "C" fn jni_invoke_backup0_stub(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    _backup_ptr: jlong,
+    _receiver: jobject,
+) -> jobject {
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn jni_invoke_backup1_stub(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    _backup_ptr: jlong,
+    _receiver: jobject,
+    _a0: jobject,
+) -> jobject {
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn jni_invoke_backup2_stub(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    _backup_ptr: jlong,
+    _receiver: jobject,
+    _a0: jobject,
+    _a1: jobject,
+) -> jobject {
+    ptr::null_mut()
+}
+
+unsafe extern "C" fn jni_invoke_backup_stub(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    _backup_ptr: jlong,
+    _receiver: jobject,
+    _args: jobjectArray,
+) -> jobject {
+    ptr::null_mut()
+}
+
 unsafe fn register_all_bridges(env: *mut JNIEnv, loader: jobject) -> bool {
+    let (fn_b0, fn_b1, fn_b2, fn_bd) = match art_ops() {
+        Some(ops) if ops.version >= 3 => (
+            ops.invoke_backup0 as *mut c_void,
+            ops.invoke_backup1 as *mut c_void,
+            ops.invoke_backup2 as *mut c_void,
+            ops.invoke_backup as *mut c_void,
+        ),
+        _ => (
+            jni_invoke_backup0_stub as *mut c_void,
+            jni_invoke_backup1_stub as *mut c_void,
+            jni_invoke_backup2_stub as *mut c_void,
+            jni_invoke_backup_stub as *mut c_void,
+        ),
+    };
+
     let hook_methods = [
         jni_method!(
             "hookMethod",
@@ -2182,6 +2365,39 @@ unsafe fn register_all_bridges(env: *mut JNIEnv, loader: jobject) -> bool {
         ),
         jni_method!("beginHookBatch", "()V", jni_begin_hook_batch),
         jni_method!("endHookBatch", "()V", jni_end_hook_batch),
+        jni_method!(
+            "hookDirect",
+            "(Ljava/lang/reflect/Executable;Ljava/lang/reflect/Method;Ljava/lang/reflect/Method;)J",
+            jni_hook_direct
+        ),
+        jni_method!(
+            "unhookDirect",
+            "(Ljava/lang/reflect/Executable;Ljava/lang/reflect/Method;)Z",
+            jni_unhook_direct
+        ),
+        JNINativeMethod {
+            name: b"invokeBackup0\0".as_ptr() as *mut c_char,
+            signature: b"(JLjava/lang/Object;)Ljava/lang/Object;\0".as_ptr() as *mut c_char,
+            fnPtr: fn_b0,
+        },
+        JNINativeMethod {
+            name: b"invokeBackup1\0".as_ptr() as *mut c_char,
+            signature: b"(JLjava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\0".as_ptr()
+                as *mut c_char,
+            fnPtr: fn_b1,
+        },
+        JNINativeMethod {
+            name: b"invokeBackup2\0".as_ptr() as *mut c_char,
+            signature: b"(JLjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;\0"
+                .as_ptr() as *mut c_char,
+            fnPtr: fn_b2,
+        },
+        JNINativeMethod {
+            name: b"invokeBackupDirect\0".as_ptr() as *mut c_char,
+            signature: b"(JLjava/lang/Object;[Ljava/lang/Object;)Ljava/lang/Object;\0".as_ptr()
+                as *mut c_char,
+            fnPtr: fn_bd,
+        },
     ];
 
     let res_methods = [
@@ -2247,7 +2463,7 @@ pub unsafe extern "C" fn yasvara_kait_attach(
         return JNI_FALSE;
     }
     let ops = unsafe { &*(raw_ops as *const KaitArtOps) };
-    if ops.version != KAIT_OPS_ABI_VERSION {
+    if ops.version < KAIT_OPS_ABI_VERSION_MIN || ops.version > KAIT_OPS_ABI_VERSION_MAX {
         log_e!("KaitOps ABI mismatch: got {}", ops.version);
         return JNI_FALSE;
     }

@@ -87,7 +87,10 @@ pub struct WidgetPos {
 /// Complete persisted HUD configuration (`Settings.Secure pentas_hud`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct HudProfile {
-    pub enabled_mask: u8, // bit i = WidgetId i (0..=4)
+    pub enabled_mask: u8,   // bit i = WidgetId i (0..=4)
+    pub collapsed_mask: u8, // bit i = WidgetId i minimized
+    pub proc_scroll: u8,    // scroll row offset for WidgetId::Processes
+    pub proc_sort: u8,      // bits 0..1: 0=CPU,1=RAM/CORE,2=NAME; bit 2: 0=DESC,1=ASC
     pub fields: [u16; WIDGET_COUNT],
     pub pos: [WidgetPos; WIDGET_COUNT],
     pub opacity_u8: u8, // 77..=255 (30%..100%)
@@ -102,6 +105,9 @@ impl Default for HudProfile {
     fn default() -> Self {
         Self {
             enabled_mask: 0,
+            collapsed_mask: 0,
+            proc_scroll: 0,
+            proc_sort: 0,
             fields: [
                 // Classic
                 field::FPS | field::CPU | field::GPU | field::RAM | field::TEMP | field::NET,
@@ -143,6 +149,11 @@ impl HudProfile {
         (self.enabled_mask & (1u8 << (w as u8))) != 0
     }
 
+    #[inline]
+    pub fn widget_collapsed(&self, w: WidgetId) -> bool {
+        (self.collapsed_mask & (1u8 << (w as u8))) != 0
+    }
+
     /// Computes the minimal [`mask`] bitset required to render all currently enabled HUD widgets.
     pub fn required_consumers(&self) -> u64 {
         let mut m = mask::NONE;
@@ -152,9 +163,9 @@ impl HudProfile {
             if f & field::CPU != 0 { m |= mask::CPU; }
             if f & field::GPU != 0 { m |= mask::GPU; }
             if f & field::RAM != 0 { m |= mask::MEM; }
-            if f & field::TEMP != 0 { m |= mask::THERMAL; }
+            if f & field::TEMP != 0 { m |= mask::THERMAL | mask::POWER; }
             if f & field::NET != 0 { m |= mask::NET; }
-            if f & field::POWER != 0 { m |= mask::POWER; }
+            if f & (field::POWER | field::BATTERY) != 0 { m |= mask::POWER; }
         }
         if self.widget_enabled(WidgetId::Mini) {
             let f = self.fields[WidgetId::Mini as usize];
@@ -207,6 +218,21 @@ impl HudProfile {
                 b"en" => {
                     if let Some(n) = parse_u32_ascii(v) {
                         out.enabled_mask = (n & 0x1f) as u8;
+                    }
+                }
+                b"cm" => {
+                    if let Some(n) = parse_u32_ascii(v) {
+                        out.collapsed_mask = (n & 0x1f) as u8;
+                    }
+                }
+                b"ps" => {
+                    if let Some(n) = parse_u32_ascii(v) {
+                        out.proc_scroll = n.min(32) as u8;
+                    }
+                }
+                b"po" => {
+                    if let Some(n) = parse_u32_ascii(v) {
+                        out.proc_sort = (n & 0x07) as u8;
                     }
                 }
                 b"op" => {
@@ -272,6 +298,18 @@ impl HudProfile {
         let mut w = BufWriter::new(dst);
         w.bytes(b"v=1;en=");
         w.u32(self.enabled_mask as u32);
+        if self.collapsed_mask != 0 {
+            w.bytes(b";cm=");
+            w.u32(self.collapsed_mask as u32);
+        }
+        if self.proc_scroll != 0 {
+            w.bytes(b";ps=");
+            w.u32(self.proc_scroll as u32);
+        }
+        if self.proc_sort != 0 {
+            w.bytes(b";po=");
+            w.u32(self.proc_sort as u32);
+        }
         w.bytes(b";op=");
         w.u32(self.opacity_u8 as u32);
         w.bytes(b";ma=");

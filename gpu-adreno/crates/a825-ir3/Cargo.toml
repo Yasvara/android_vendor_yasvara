@@ -1,0 +1,7 @@
+[package]
+name = "a825-ir3"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Adreno Gen8 ir3 64-bit shader ISA encoder for bring-up and meta-shaders"
+
+[dependencies]

@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "yasvara-rtp"
 version = "0.1.0"
+dependencies = [
+ "yasvara_hw",
+]
+
+[[package]]
+name = "yasvara_hw"
+version = "0.1.0"

@@ -224,6 +224,22 @@ typedef struct YasVkBlurPlan {
 void yasvara_vk_blur_plan_stock(const YasVkBlurStockQuery* query, YasVkBlurPlan* out);
 void yasvara_vk_blur_plan_kaca(const YasVkBlurKacaQuery* query, YasVkBlurPlan* out);
 
+// ── 6. Wave 1 RenderEngine NEON128 Hot-Path Kernels ──────────────────────────
+
+typedef struct YasBorderMeshCounts {
+    uint32_t vertex_count;
+    uint32_t index_count;
+} YasBorderMeshCounts;
+
+void yasvara_lut_pack_1d_f32_to_rgba_f16(const float* src, size_t len, uint16_t* dst);
+void yasvara_lut_pack_3d_f32_to_rgba_f16(const float* src_r, const float* src_g,
+                                         const float* src_b, size_t len, uint16_t* dst);
+YasBorderMeshCounts yasvara_renderengine_build_border_mesh(
+        float left, float top, float right, float bottom, float corner_radius, float border_width,
+        uint32_t color_opaque, uint32_t color_transparent, float* out_pos_xy, uint32_t* out_colors,
+        uint16_t* out_indices);
+uint32_t yasvara_fnv1a_mix_f32_batch(uint32_t seed, const float* vals, size_t count);
+
 // ABI layout verification helper: fills out[0..7] with Rust sizeof() of key PODs.
 void yasvara_compositor_abi_sizes(size_t out_sizes[8]);
 

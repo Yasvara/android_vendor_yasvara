@@ -52,10 +52,11 @@ void ComposerHandleImporter::initialize() {
     return;
   }
 
-  const std::string snapalloc_lib_name = "vendor.qti.hardware.display.snapalloc-impl.so";
-  void *snap_impl_lib_ = ::dlopen(snapalloc_lib_name.c_str(), RTLD_NOW);
+  static const char *kSnapAllocLibName = "vendor.qti.hardware.display.snapalloc-impl.so";
+  static void *snap_impl_lib_ = ::dlopen(kSnapAllocLibName, RTLD_NOW);
   if (!snap_impl_lib_) {
     ALOGE("Dlopen error for snapalloc impl: %s", dlerror());
+    return;
   }
 
   std::shared_ptr<ISnapMapper> (*LINK_FETCH_ISnapMapper)(DebugCallbackIntf *) = nullptr;

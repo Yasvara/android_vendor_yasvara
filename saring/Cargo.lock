@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "saring"
 version = "0.2.0"
+dependencies = [
+ "yasvara_hw",
+]
+
+[[package]]
+name = "yasvara_hw"
+version = "0.1.0"

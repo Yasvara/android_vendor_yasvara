@@ -122,6 +122,7 @@ int DRMManager::Init(int drm_fd) {
   conn_mgr_ = new DRMConnectorManager(fd_);
   if (!conn_mgr_) {
     DRM_LOGE("Failed to get Connector Mgr");
+    drmModeFreeResources(resource);
     return DRM_ERR_INVALID;
   }
   conn_mgr_->Init(resource);
@@ -129,6 +130,7 @@ int DRMManager::Init(int drm_fd) {
   encoder_mgr_ = new DRMEncoderManager(fd_);
   if (!encoder_mgr_) {
     DRM_LOGE("Failed to get Encoder Mgr");
+    drmModeFreeResources(resource);
     return DRM_ERR_INVALID;
   }
   encoder_mgr_->Init(resource);
@@ -136,6 +138,7 @@ int DRMManager::Init(int drm_fd) {
   crtc_mgr_ = new DRMCrtcManager(fd_);
   if (!crtc_mgr_) {
     DRM_LOGE("Failed to get Crtc Mgr");
+    drmModeFreeResources(resource);
     return DRM_ERR_INVALID;
   }
   crtc_mgr_->Init(resource);
@@ -143,6 +146,7 @@ int DRMManager::Init(int drm_fd) {
   plane_mgr_ = new DRMPlaneManager(fd_);
   if (!plane_mgr_) {
     DRM_LOGE("Failed to get Plane Mgr");
+    drmModeFreeResources(resource);
     return DRM_ERR_INVALID;
   }
   plane_mgr_->Init();
@@ -154,6 +158,7 @@ int DRMManager::Init(int drm_fd) {
   panel_feature_mgr_intf_ = GetPanelFeatureManagerIntf();
   if (!panel_feature_mgr_intf_) {
     DRM_LOGE("Failed to get Panel feature Mgr");
+    drmModeFreeResources(resource);
     return DRM_ERR_INVALID;
   }
   panel_feature_mgr_intf_->Init(fd_, resource);

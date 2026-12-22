@@ -117,20 +117,25 @@ SDMLayer::SDMLayer(Display display_id, BufferAllocator *buf_allocator)
   geometry_changes_ |= kAdded;
   yas_snap_meta_cache_init(&snap_meta_cache_);
 
-  // Initialize pointer to snapalloc
-  const std::string snapalloc_lib_name =
-      "vendor.qti.hardware.display.snapalloc-impl.so";
-  void *snap_impl_lib_ = ::dlopen(snapalloc_lib_name.c_str(), RTLD_NOW);
-  if (!snap_impl_lib_) {
-    DLOGE("Dlopen error for snapalloc impl: %s", dlerror());
-    return;
-  }
+  // Initialize pointer to snapalloc (cache dlopen/dlsym once per process)
+  using FetchSnapMapperFn = std::shared_ptr<ISnapMapper> (*)(DebugCallbackIntf *);
+  static FetchSnapMapperFn s_fetch_snap_mapper = []() -> FetchSnapMapperFn {
+    static const char *kSnapAllocLibName = "vendor.qti.hardware.display.snapalloc-impl.so";
+    void *lib = ::dlopen(kSnapAllocLibName, RTLD_NOW);
+    if (!lib) {
+      DLOGE("Dlopen error for snapalloc impl: %s", dlerror());
+      return nullptr;
+    }
+    FetchSnapMapperFn fn = nullptr;
+    *reinterpret_cast<void **>(&fn) = ::dlsym(lib, "FETCH_ISnapMapper");
+    if (!fn) {
+      DLOGE("Failed to resolve FETCH_ISnapMapper: %s", dlerror());
+    }
+    return fn;
+  }();
 
-  std::shared_ptr<ISnapMapper> (*LINK_FETCH_ISnapMapper)(DebugCallbackIntf *) = nullptr;
-  *reinterpret_cast<void **>(&LINK_FETCH_ISnapMapper) =
-      ::dlsym(snap_impl_lib_, "FETCH_ISnapMapper");
-  if (LINK_FETCH_ISnapMapper) {
-    snapmapper_ = LINK_FETCH_ISnapMapper(nullptr);
+  if (s_fetch_snap_mapper) {
+    snapmapper_ = s_fetch_snap_mapper(nullptr);
   } else {
     DLOGE("Failed to get snapalloc instance");
   }
@@ -493,11 +498,7 @@ DisplayError SDMLayer::SetLayerBuffer(const SnapHandle *handle,
   buffer_flipped_ = has_bid ? (layer_buffer->handle_id != prev_handle_id)
                             : (reinterpret_cast<uint64_t>(handle) != layer_buffer->buffer_id);
   layer_buffer->buffer_id = reinterpret_cast<uint64_t>(handle);
-  err = GetMetadata(handle, MetadataType::USAGE, &layer_buffer->usage,
-                    snapmapper_);
-  if (err != Error::NONE) {
-    DLOGW("Failed to retrieve handle usage");
-  }
+  layer_buffer->usage = static_cast<uint64_t>(handle_flags);
 
   YasSnapMetaSlot slot = {};
   slot.handle_ptr = handle_ptr;

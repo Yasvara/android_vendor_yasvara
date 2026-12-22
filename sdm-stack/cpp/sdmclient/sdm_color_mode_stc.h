@@ -70,6 +70,7 @@ private:
   android::sp<DisplayFeatureIntf> display_feature_intf_;
   int hdr_type_ = 0;
   bool hdr_type_changed_ = false;
+  int32_t last_df_synced_intent_ = -1;
   YasDppsGate df_hdr_gate_ = {};
   YasColorModeDebounce mode_debounce_ = {};
   snapdragoncolor::ColorModeList stc_mode_list_;
@@ -79,6 +80,7 @@ private:
   std::map<SDMColorMode, RenderIntentMap> color_mode_map_ = {};
 
   void PopulateColorModes();
+  void SyncDisplayFeatureColorMode(bool hdr_present);
   int32_t GetStcColorModeFromMap(const SDMColorMode &mode,
                                  const SDMRenderIntent &intent,
                                  const DynamicRangeType &dynamic_range,

@@ -1,0 +1,53 @@
+# Declarative binary & crate verification profile for Yasvara Adreno 825 Vulkan 1.3 ICD/HAL
+name = "Yasvara Adreno 825 Vulkan 1.3 ICD/HAL"
+binary = "target/aarch64-linux-android/release/libvulkan_yasvara.so"
+workspace_dir = "."
+zero_external_crates = true
+e_machine = 183
+
+required_exports = [
+  "HMI",
+  "vk_icdNegotiateLoaderICDInterfaceVersion",
+  "vk_icdGetInstanceProcAddr",
+  "vkGetInstanceProcAddr",
+  "vkGetDeviceProcAddr",
+  "vkGetPhysicalDeviceProperties2",
+  "vkCreateSemaphore",
+  "vkDestroySemaphore",
+  "vkGetSwapchainGrallocUsageANDROID",
+  "vkGetSwapchainGrallocUsage2ANDROID",
+  "vkGetSwapchainGrallocUsage3ANDROID",
+  "vkGetSwapchainGrallocUsage4ANDROID",
+  "vkAcquireImageANDROID",
+  "vkQueueSignalReleaseImageANDROID",
+]
+
+allowed_needed = [
+  "libc.so",
+  "libm.so",
+  "libdl.so",
+]
+
+# Strictly forbid SVE/SVE2 registers & instructions on Snapdragon 8s Gen 4 (Cortex-X4/A720)
+forbidden_mnemonics = [
+  "whilelt",
+  "whilele",
+  "whilelo",
+  "whilels",
+  "ptrue",
+  "pfalse",
+  "rdvl",
+  "addvl",
+  "cntb",
+  "cnth",
+  "cntw",
+  "cntd",
+  "ld1w",
+  "st1w",
+  "ld1b",
+  "st1b",
+  "z0",
+  "z1",
+  "p0",
+  "p1",
+]

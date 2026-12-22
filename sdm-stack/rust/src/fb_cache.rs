@@ -1,29 +1,136 @@
 // SPDX-FileCopyrightText: The Yasvara Project
 // SPDX-License-Identifier: Apache-2.0
 
-//! `#![no_std]` open-addressed FB-ID cache, EMV packer, and QoS helper for `libsdmdal`.
+//! `#![no_std]` open-addressed SoA FB-ID cache, EMV packer, and QoS helper for `libsdmdal`.
 
 pub const YAS_FB_CACHE_CAP: usize = 64;
 const MASK: usize = YAS_FB_CACHE_CAP - 1;
-
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub struct YasFbCacheEntry {
-    pub key: u64,
-    pub fb_id: u32,
-    pub epoch: u32,
-}
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+const GROUP_COUNT: usize = YAS_FB_CACHE_CAP / 4;
 
 #[repr(C)]
 pub struct YasFbIdCache {
-    pub slots: [YasFbCacheEntry; YAS_FB_CACHE_CAP],
+    pub keys: [u64; YAS_FB_CACHE_CAP],
+    pub fb_ids: [u32; YAS_FB_CACHE_CAP],
+    pub epochs: [u32; YAS_FB_CACHE_CAP],
     pub clock: u32,
     pub count: u32,
 }
 
+#[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+#[inline(always)]
+fn hash_u64_scalar(k: u64) -> usize {
+    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+#[inline(always)]
+fn hash_u64_crc(k: u64) -> usize {
+    // SAFETY: guarded by target_arch = "aarch64" and target_feature = "crc".
+    let h = unsafe { core::arch::aarch64::__crc32cd(0x5252_6F6F, k) };
+    (h as usize) & MASK
+}
+
 #[inline(always)]
 fn hash_u64(k: u64) -> usize {
-    (k.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+    #[cfg(all(target_arch = "aarch64", target_feature = "crc"))]
+    {
+        return hash_u64_crc(k);
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "crc")))]
+    {
+        hash_u64_scalar(k)
+    }
+}
+
+#[cfg(any(test, not(all(target_arch = "aarch64", target_feature = "neon"))))]
+#[inline]
+fn find_active_scalar(c: &YasFbIdCache, key: u64, start: usize) -> Option<usize> {
+    for probe in 0..YAS_FB_CACHE_CAP {
+        let idx = (start + probe) & MASK;
+        let k = c.keys[idx];
+        if k == key && c.fb_ids[idx] != 0 {
+            return Some(idx);
+        }
+        if k == 0 && c.epochs[idx] == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+unsafe fn eq_pair_mask4(
+    lo: core::arch::aarch64::uint64x2_t,
+    hi: core::arch::aarch64::uint64x2_t,
+) -> u32 {
+    use core::arch::aarch64::vgetq_lane_u64;
+    let b0 = (vgetq_lane_u64(lo, 0) != 0) as u32;
+    let b1 = ((vgetq_lane_u64(lo, 1) != 0) as u32) << 1;
+    let b2 = ((vgetq_lane_u64(hi, 0) != 0) as u32) << 2;
+    let b3 = ((vgetq_lane_u64(hi, 1) != 0) as u32) << 3;
+    b0 | b1 | b2 | b3
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
+unsafe fn find_active_neon(c: &YasFbIdCache, key: u64, start: usize) -> Option<usize> {
+    use core::arch::aarch64::{vceqq_u64, vdupq_n_u64, vld1q_u64};
+
+    let target = vdupq_n_u64(key);
+    let zero = vdupq_n_u64(0);
+    let base0 = start & !3;
+    let lane0 = (start & 3) as u32;
+    let head_mask = (0xFu32 << lane0) & 0xFu32;
+    let tail_mask = (1u32 << lane0) - 1;
+
+    for step in 0..=GROUP_COUNT {
+        let group_base = (base0 + (step & (GROUP_COUNT - 1)) * 4) & MASK;
+        let lane_mask = if step == 0 {
+            head_mask
+        } else if step == GROUP_COUNT {
+            tail_mask
+        } else {
+            0xFu32
+        };
+        if lane_mask == 0 {
+            continue;
+        }
+        let ptr = c.keys.as_ptr().add(group_base);
+        let k_lo = vld1q_u64(ptr);
+        let k_hi = vld1q_u64(ptr.add(2));
+
+        let eq_key = eq_pair_mask4(vceqq_u64(k_lo, target), vceqq_u64(k_hi, target)) & lane_mask;
+        let eq_zero = eq_pair_mask4(vceqq_u64(k_lo, zero), vceqq_u64(k_hi, zero)) & lane_mask;
+
+        let mut bits = eq_key | eq_zero;
+        while bits != 0 {
+            let lane = bits.trailing_zeros() as usize;
+            let idx = group_base + lane;
+            if (eq_key & (1u32 << lane)) != 0 {
+                if c.fb_ids[idx] != 0 {
+                    return Some(idx);
+                }
+            } else if c.epochs[idx] == 0 {
+                return None;
+            }
+            bits &= bits - 1;
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn find_active(c: &YasFbIdCache, key: u64, start: usize) -> Option<usize> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        return unsafe { find_active_neon(c, key, start) };
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        find_active_scalar(c, key, start)
+    }
 }
 
 #[no_mangle]
@@ -40,9 +147,9 @@ pub unsafe extern "C" fn yas_fb_cache_clear(c: *mut YasFbIdCache) {
         return;
     }
     let c = &mut *c;
-    for s in c.slots.iter_mut() {
-        *s = YasFbCacheEntry::default();
-    }
+    c.keys = [0; YAS_FB_CACHE_CAP];
+    c.fb_ids = [0; YAS_FB_CACHE_CAP];
+    c.epochs = [0; YAS_FB_CACHE_CAP];
     c.clock = 0;
     c.count = 0;
 }
@@ -54,17 +161,10 @@ pub unsafe extern "C" fn yas_fb_cache_get(c: *mut YasFbIdCache, key: u64) -> u32
     }
     let c = &mut *c;
     let start = hash_u64(key);
-    for probe in 0..YAS_FB_CACHE_CAP {
-        let idx = (start + probe) & MASK;
-        let slot = &mut c.slots[idx];
-        if slot.key == key && slot.fb_id != 0 {
-            c.clock = c.clock.wrapping_add(1);
-            slot.epoch = c.clock;
-            return slot.fb_id;
-        }
-        if slot.key == 0 && slot.epoch == 0 {
-            return 0;
-        }
+    if let Some(idx) = find_active(c, key, start) {
+        c.clock = c.clock.wrapping_add(1);
+        c.epochs[idx] = c.clock;
+        return c.fb_ids[idx];
     }
     0
 }
@@ -78,27 +178,28 @@ pub unsafe extern "C" fn yas_fb_cache_put(c: *mut YasFbIdCache, key: u64, fb_id:
     c.clock = c.clock.wrapping_add(1);
     let now = c.clock;
     let start = hash_u64(key);
+
+    if let Some(idx) = find_active(c, key, start) {
+        c.fb_ids[idx] = fb_id;
+        c.epochs[idx] = now;
+        return;
+    }
+
     let mut oldest_idx = start;
     let mut oldest_epoch = u32::MAX;
     let mut empty_idx: Option<usize> = None;
 
     for probe in 0..YAS_FB_CACHE_CAP {
         let idx = (start + probe) & MASK;
-        let slot = &mut c.slots[idx];
-        if slot.key == key {
-            slot.fb_id = fb_id;
-            slot.epoch = now;
-            return;
-        }
-        if slot.fb_id == 0 {
+        if c.fb_ids[idx] == 0 {
             if empty_idx.is_none() {
                 empty_idx = Some(idx);
             }
-            if slot.key == 0 && slot.epoch == 0 {
+            if c.keys[idx] == 0 && c.epochs[idx] == 0 {
                 break;
             }
-        } else if slot.epoch < oldest_epoch {
-            oldest_epoch = slot.epoch;
+        } else if c.epochs[idx] < oldest_epoch {
+            oldest_epoch = c.epochs[idx];
             oldest_idx = idx;
         }
     }
@@ -110,11 +211,9 @@ pub unsafe extern "C" fn yas_fb_cache_put(c: *mut YasFbIdCache, key: u64, fb_id:
         }
         None => oldest_idx,
     };
-    c.slots[target] = YasFbCacheEntry {
-        key,
-        fb_id,
-        epoch: now,
-    };
+    c.keys[target] = key;
+    c.fb_ids[target] = fb_id;
+    c.epochs[target] = now;
 }
 
 #[no_mangle]
@@ -124,19 +223,11 @@ pub unsafe extern "C" fn yas_fb_cache_evict(c: *mut YasFbIdCache, key: u64) {
     }
     let c = &mut *c;
     let start = hash_u64(key);
-    for probe in 0..YAS_FB_CACHE_CAP {
-        let idx = (start + probe) & MASK;
-        let slot = &mut c.slots[idx];
-        if slot.key == key && slot.fb_id != 0 {
-            slot.fb_id = 0;
-            slot.key = 0;
-            slot.epoch = 1; // tombstone so probe chain stays intact
-            c.count = c.count.saturating_sub(1);
-            return;
-        }
-        if slot.key == 0 && slot.epoch == 0 {
-            return;
-        }
+    if let Some(idx) = find_active(c, key, start) {
+        c.fb_ids[idx] = 0;
+        c.keys[idx] = 0;
+        c.epochs[idx] = 1; // tombstone so probe chain stays intact
+        c.count = c.count.saturating_sub(1);
     }
 }
 
@@ -165,13 +256,25 @@ pub extern "C" fn yas_qos_should_update(cached_core_ab: u64, candidate_core_ab: 
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_fb_cache_lru_and_evict() {
-        let mut c = YasFbIdCache {
-            slots: [YasFbCacheEntry::default(); YAS_FB_CACHE_CAP],
+    fn empty_cache() -> YasFbIdCache {
+        YasFbIdCache {
+            keys: [0; YAS_FB_CACHE_CAP],
+            fb_ids: [0; YAS_FB_CACHE_CAP],
+            epochs: [0; YAS_FB_CACHE_CAP],
             clock: 0,
             count: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn test_layout_size_and_align() {
+        assert_eq!(core::mem::size_of::<YasFbIdCache>(), 1032);
+        assert_eq!(core::mem::align_of::<YasFbIdCache>(), 8);
+    }
+
+    #[test]
+    fn test_fb_cache_lru_and_evict() {
+        let mut c = empty_cache();
         unsafe {
             yas_fb_cache_init(&mut c);
             yas_fb_cache_put(&mut c, 0x1001, 42);

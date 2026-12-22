@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/a825-hw",
+    "crates/a825-kgsl",
+    "crates/a825-pm4",
+    "crates/a825-ir3",
+    "crates/a825-spirv",
+    "crates/a825-vk",
+    "crates/a825-bringup",
+    "crates/a825-vk-test",
+    "crates/a825-wsi-test",
+    "crates/yv-kgsl-cap",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

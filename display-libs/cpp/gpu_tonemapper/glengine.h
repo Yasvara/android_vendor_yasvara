@@ -28,15 +28,15 @@
 #include <GLES3/gl3ext.h>
 
 #if defined(CHECK_GL_ERRORS)
-#define GL(func) func;
-#define EGL(func) func;
-#else
 #define GL(func) \
   func;          \
   checkGlError(__FILE__, __LINE__);
 #define EGL(func) \
   func;           \
   checkEglError(__FILE__, __LINE__);
+#else
+#define GL(func) func;
+#define EGL(func) func;
 #endif
 
 #define EGL_PROTECTED_CONTENT_EXT 0x32C0

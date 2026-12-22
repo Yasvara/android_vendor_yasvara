@@ -48,7 +48,7 @@
 #define THP_EXPORT __attribute__((visibility("default")))
 
 #ifndef THP_OSS_DEFAULT_SHADOW
-#define THP_OSS_DEFAULT_SHADOW 1
+#define THP_OSS_DEFAULT_SHADOW 0
 #endif
 
 namespace {
@@ -1626,6 +1626,12 @@ THP_EXPORT int thp_daemon_cmd_process(common_data_t* data, int* forward_to_kerne
         g_shadow_alg_ops->receive_common_data != nullptr) {
         int shadow_fwd = 0;
         g_shadow_alg_ops->receive_common_data(data, &shadow_fwd);
+    }
+
+    if (ret == 0 && forward_to_kernel != nullptr && *forward_to_kernel == 0 &&
+        data->cmd >= THP_CMD_GET_CUR_VALUE && data->cmd <= THP_CMD_GET_MAX_VALUE &&
+        data->data_len >= 1) {
+        return data->data_buf[0];
     }
 
     return ret;

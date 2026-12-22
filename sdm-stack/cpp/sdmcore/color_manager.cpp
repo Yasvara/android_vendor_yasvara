@@ -611,7 +611,7 @@ DisplayError ColorManagerProxy::Validate(DispLayerStack *disp_layer_stack) {
     }
   }
 
-  if (needs_update_ || apply_mode_ || update_meta_data) {
+  if (needs_update_ || apply_mode_ || update_meta_data || lut_guard_retry_pending_) {
     UpdateModeHwassets(cur_mode_id_, curr_mode_, update_meta_data, meta_data_);
     DumpColorMetaData(meta_data_);
     apply_mode_ = false;
@@ -645,7 +645,7 @@ bool ColorManagerProxy::IsValidateNeeded() {
   }
 
   needs_update_ = NeedAssetsUpdate();
-  return (dirty || needs_update_ || apply_mode_);
+  return (dirty || needs_update_ || apply_mode_ || lut_guard_retry_pending_);
 }
 
 DisplayError ColorManagerProxy::ApplySwAssets() {
@@ -798,6 +798,7 @@ DisplayError ColorManagerProxy::UpdateModeHwassets(int32_t mode_id,
   uint8_t guard_action = yas_stc_guard_eval(&stc_lut_guard_, &obs);
   bool hold_gamut = (guard_action == YAS_STC_ACTION_HOLD_LAST_GOOD_LUT ||
                      guard_action == YAS_STC_ACTION_HOLD_BOTH);
+  lut_guard_retry_pending_ = hold_gamut;
   if (hold_gamut) {
     DLOGW("YasStcLutGuard: held last-good 3D-LUT (transient MiStcImpl 0x388==0 race, count=%u)",
           stc_lut_guard_.held_lut_count);

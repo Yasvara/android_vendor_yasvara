@@ -1,0 +1,9 @@
+[package]
+name = "a825-wsi-test"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }
+a825-spirv = { path = "../a825-spirv" }
+a825-vk = { path = "../a825-vk" }

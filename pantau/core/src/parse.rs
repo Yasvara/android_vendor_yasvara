@@ -277,6 +277,40 @@ pub fn parse_meminfo(b: &[u8], out: &mut MemInfoRaw) -> bool {
     (found & 0x03) == 0x03
 }
 
+/// Fast prefix-matching `/proc/vmstat` parser for block I/O throughput (`pgpgin` / `pgpgout`, KiB).
+/// Early-exits as soon as both counters are found (zero heap allocations).
+pub fn parse_vmstat_io(b: &[u8]) -> Option<(u64, u64)> {
+    let mut pgpgin = 0u64;
+    let mut pgpgout = 0u64;
+    let mut found = 0u8;
+    let mut i = 0;
+    let n = b.len();
+
+    while i < n && found != 0x03 {
+        let rem = &b[i..];
+        if rem.starts_with(b"pgpgin ") {
+            i += 7;
+            if let Some(v) = scan_u64(b, &mut i) {
+                pgpgin = v;
+                found |= 1 << 0;
+            }
+        } else if rem.starts_with(b"pgpgout ") {
+            i += 8;
+            if let Some(v) = scan_u64(b, &mut i) {
+                pgpgout = v;
+                found |= 1 << 1;
+            }
+        }
+        skip_line(b, &mut i);
+    }
+
+    if found == 0x03 {
+        Some((pgpgin, pgpgout))
+    } else {
+        None
+    }
+}
+
 /// Parses kgsl `devfreq/trans_stat` (monotonic cumulative time_ms per frequency).
 ///
 /// Handles the optional leading `* ` active-frequency marker emitted by Adreno devfreq.

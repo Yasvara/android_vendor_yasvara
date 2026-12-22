@@ -427,6 +427,24 @@ mod tests {
         );
         // Hardware max sanity
         assert_eq!(HW_MAX_KHZ[1], 3_014_400);
+        assert_eq!(HW_MAX_KHZ[3], 3_206_400);
+
+        // Regression test: sysfs thermal cap (scaling_max_freq) must NEVER be latched into
+        // msm_performance/cpu_max_freq, otherwise its freq_qos max vote creates a permanent
+        // one-way downward ratchet that prevents mi_thermal_engine from ever uncapping CPU.
+        let mut thermal_only = CeilingState::uncapped();
+        thermal_only.sysfs_max_khz = [1_075_200, 787_200, 787_200, 787_200];
+        let max_req = [crate::ceiling::MSM_PERF_UNCAPPED_KHZ; 8];
+        assert_eq!(
+            thermal_only.clamp_cpu_max_request(&max_req),
+            [crate::ceiling::MSM_PERF_UNCAPPED_KHZ; 8]
+        );
+        // Pentas user cap IS still respected on cpu_max_freq when explicitly configured.
+        thermal_only.pentas_cap_khz = [0, 2_208_000, 0, 0];
+        let clamped = thermal_only.clamp_cpu_max_request(&max_req);
+        assert_eq!(clamped[0], crate::ceiling::MSM_PERF_UNCAPPED_KHZ);
+        assert_eq!(clamped[2], 2_208_000);
+        assert_eq!(clamped[7], crate::ceiling::MSM_PERF_UNCAPPED_KHZ);
     }
 
     #[test]

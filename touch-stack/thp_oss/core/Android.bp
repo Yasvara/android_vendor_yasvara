@@ -37,6 +37,6 @@ cc_library_shared {
     cflags: [
         "-std=c++20",
         "-fvisibility=hidden",
-        "-DTHP_OSS_DEFAULT_SHADOW=1",
+        "-DTHP_OSS_DEFAULT_SHADOW=0",
     ],
 }

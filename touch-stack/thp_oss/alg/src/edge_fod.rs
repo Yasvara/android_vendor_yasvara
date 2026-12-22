@@ -185,11 +185,16 @@ impl EdgeFilterState {
             let fv = cfg.cornerfilter_area_step[lvl] * s;
 
             if orient == 0 || orient == 2 {
-                // Game Portrait
+                // Game Portrait — register broad EDGE / GESTURE_STRIP first so
+                // higher-priority CORNER zones win in reverse-order lookup.
                 let cw = cfg.game_corner_short_size_for_vertical * s;
                 let ch = cfg.game_corner_long_size_for_vertical * s;
                 let ew = cfg.game_long_side_for_vertical * s;
 
+                self.add_zone_range(ZONE_EDGE, 0, 0, ew, h, orient);
+                self.add_zone_range(ZONE_EDGE, w - ew, 0, w, h, orient);
+                // Bottom gesture strip
+                self.add_zone_range(ZONE_GESTURE_STRIP, 0, h - 100 * s, w, h - 44 * s, orient);
                 if orient == 0 {
                     self.add_zone_range(ZONE_CORNER, 0, h - ch, cw, h, orient);
                     self.add_zone_range(ZONE_CORNER, w - cw, h - ch, w, h, orient);
@@ -197,16 +202,20 @@ impl EdgeFilterState {
                     self.add_zone_range(ZONE_CORNER, 0, 0, cw, ch, orient);
                     self.add_zone_range(ZONE_CORNER, w - cw, 0, w, ch, orient);
                 }
-                self.add_zone_range(ZONE_EDGE, 0, 0, ew, h, orient);
-                self.add_zone_range(ZONE_EDGE, w - ew, 0, w, h, orient);
-                // Bottom gesture strip
-                self.add_zone_range(ZONE_GESTURE_STRIP, 0, h - 100 * s, w, h - 44 * s, orient);
             } else {
                 // Game Landscape (orient 1 = 90° CCW, orient 3 = 270° CW)
+                // Register EDGE / GESTURE_STRIP first so CORNER / GAME_NEW_CORNER win.
                 let ew_x = cfg.game_long_side_for_horizon * s;
                 let ew_y = cfg.game_short_size_for_horizon * s;
                 let inner = cfg.game_new_corner_size * s;
 
+                self.add_zone_range(ZONE_EDGE, 0, 0, ew_x, h, orient);
+                self.add_zone_range(ZONE_EDGE, w - ew_x, 0, w, h, orient);
+                self.add_zone_range(ZONE_EDGE, 0, 0, w, ew_y, orient);
+                self.add_zone_range(ZONE_EDGE, 0, h - ew_y, w, h, orient);
+                // Landscape gesture strips
+                self.add_zone_range(ZONE_GESTURE_STRIP, 0, 55 * s, w, 100 * s, orient);
+                self.add_zone_range(ZONE_GESTURE_STRIP, 0, h - 100 * s, w, h - 55 * s, orient);
                 if fv > 0 {
                     if orient == 1 {
                         self.add_zone_range(ZONE_CORNER, 0, 0, fv, fv, orient);
@@ -232,16 +241,9 @@ impl EdgeFilterState {
                         );
                     }
                 }
-                self.add_zone_range(ZONE_EDGE, 0, 0, ew_x, h, orient);
-                self.add_zone_range(ZONE_EDGE, w - ew_x, 0, w, h, orient);
-                self.add_zone_range(ZONE_EDGE, 0, 0, w, ew_y, orient);
-                self.add_zone_range(ZONE_EDGE, 0, h - ew_y, w, h, orient);
-                // Landscape gesture strips
-                self.add_zone_range(ZONE_GESTURE_STRIP, 0, 55 * s, w, 100 * s, orient);
-                self.add_zone_range(ZONE_GESTURE_STRIP, 0, h - 100 * s, w, h - 55 * s, orient);
             }
         } else if cfg.edge_filter_level > 0 {
-            // Normal Mode Portrait (orient 0 or 2)
+            // Normal Mode Portrait (orient 0 or 2) — register EDGE before CORNER so CORNER wins.
             let cw = (cfg.game_corner_short_size_for_vertical * 18 / 25) * s; // 180 px
             let ch = cfg.game_corner_long_size_for_vertical * s; // 400 px
             let ew = cfg.game_long_side_for_vertical * s; // 60 px
@@ -253,6 +255,10 @@ impl EdgeFilterState {
                 20 * s
             };
 
+            self.add_zone_range(ZONE_EDGE, 0, 0, ew, h, orient);
+            self.add_zone_range(ZONE_EDGE, w - ew, 0, w, h, orient);
+            self.add_zone_range(ZONE_EDGE, 0, 0, w, tb, orient);
+            self.add_zone_range(ZONE_EDGE, 0, h - tb, w, h, orient);
             if orient == 2 {
                 self.add_zone_range(ZONE_CORNER, 0, 0, cw, ch, orient);
                 self.add_zone_range(ZONE_CORNER, w - cw, 0, w, ch, orient);
@@ -260,10 +266,6 @@ impl EdgeFilterState {
                 self.add_zone_range(ZONE_CORNER, 0, h - ch, cw, h, orient);
                 self.add_zone_range(ZONE_CORNER, w - cw, h - ch, w, h, orient);
             }
-            self.add_zone_range(ZONE_EDGE, 0, 0, ew, h, orient);
-            self.add_zone_range(ZONE_EDGE, w - ew, 0, w, h, orient);
-            self.add_zone_range(ZONE_EDGE, 0, 0, w, tb, orient);
-            self.add_zone_range(ZONE_EDGE, 0, h - tb, w, h, orient);
         }
     }
 

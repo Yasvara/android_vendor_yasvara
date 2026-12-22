@@ -288,6 +288,71 @@ pub fn render_rounded_bg(dst: &mut [u8], w: usize, h: usize, radius_px: f32, bg:
     render_rounded_bg_stroked(dst, w, h, radius_px, bg, [255, 255, 255, 0]);
 }
 
+/// Anti-aliased circular arc gauge (0 allocations, tight bbox loop ~5 µs per ring).
+/// Draws a `track` ring and a clockwise `fg` arc starting at 12 o'clock for `permille` in `0..=1000`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_ring_gauge(
+    dst: &mut [u8],
+    stride_px: usize,
+    dst_w: usize,
+    dst_h: usize,
+    cx: i32,
+    cy: i32,
+    r_outer: i32,
+    thickness: i32,
+    permille: u16,
+    fg: Rgba,
+    track: Rgba,
+) {
+    if r_outer <= 2 || thickness <= 0 {
+        return;
+    }
+    let ro = r_outer as f32;
+    let ri = (r_outer - thickness).max(1) as f32;
+    let pad = r_outer + 1;
+    let x0 = (cx - pad).max(0) as usize;
+    let y0 = (cy - pad).max(0) as usize;
+    let x1 = ((cx + pad + 1).min(dst_w as i32)).max(0) as usize;
+    let y1 = ((cy + pad + 1).min(dst_h as i32)).max(0) as usize;
+    let pm = (permille as f32).clamp(0.0, 1000.0);
+    let tau = core::f32::consts::TAU;
+    let sweep_rad = (pm / 1000.0) * tau;
+
+    for y in y0..y1 {
+        let dy = (y as f32 + 0.5) - cy as f32;
+        let row_off = y * stride_px * 4;
+        for x in x0..x1 {
+            let dx = (x as f32 + 0.5) - cx as f32;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist < ri - 1.0 || dist > ro + 1.0 {
+                continue;
+            }
+            let cov_out = (ro + 0.5 - dist).clamp(0.0, 1.0);
+            let cov_in = (dist - (ri - 0.5)).clamp(0.0, 1.0);
+            let ring_cov = cov_out.min(cov_in);
+            if ring_cov <= 0.0 {
+                continue;
+            }
+            // Clockwise angle from 12 o'clock (0..TAU).
+            let mut ang = dx.atan2(-dy);
+            if ang < 0.0 {
+                ang += tau;
+            }
+            let active = pm >= 999.0 || (pm > 0.0 && ang <= sweep_rad);
+            let col = if active { fg } else { track };
+            let a = (ring_cov * col[3] as f32 + 0.5) as u8;
+            if a == 0 {
+                continue;
+            }
+            let px = row_off + x * 4;
+            dst[px] = blend_chan(col[0], dst[px], a);
+            dst[px + 1] = blend_chan(col[1], dst[px + 1], a);
+            dst[px + 2] = blend_chan(col[2], dst[px + 2], a);
+            dst[px + 3] = blend_chan(255, dst[px + 3], a);
+        }
+    }
+}
+
 /// Pre-renders a rounded rectangle background + optional inner tonal stroke (`stroke[3] > 0`).
 pub fn render_rounded_bg_stroked(
     dst: &mut [u8],
@@ -412,6 +477,57 @@ unsafe fn blend_8_ch_neon(
 
 /// Alpha-blends a straight-alpha RGBA8888 sprite (e.g. cached 28×28 app icon) onto `dst`.
 /// Uses 8-pixel AArch64 NEON (`vld4_u8`/`vst4_u8`) for clipped spans with bit-exact parity.
+pub fn blit_rgba_sprite_scaled(
+    dst: &mut [u8],
+    dst_stride_px: usize,
+    dst_w: usize,
+    dst_h: usize,
+    x0: i32,
+    y0: i32,
+    dw: usize,
+    dh: usize,
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+) {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() < sw * sh * 4 {
+        return;
+    }
+    for dy_i in 0..dh {
+        let dy = y0 + dy_i as i32;
+        if dy < 0 || dy as usize >= dst_h {
+            continue;
+        }
+        let sy = ((dy_i * sh) / dh).min(sh - 1);
+        for dx_i in 0..dw {
+            let dx = x0 + dx_i as i32;
+            if dx < 0 || dx as usize >= dst_w {
+                continue;
+            }
+            let sx = ((dx_i * sw) / dw).min(sw - 1);
+            let s = (sy * sw + sx) * 4;
+            let a = src[s + 3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let d = (dy as usize * dst_stride_px + dx as usize) * 4;
+            if d + 4 > dst.len() {
+                continue;
+            }
+            if a == 255 {
+                dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
+            } else {
+                let inv = 255 - a;
+                dst[d] = ((src[s] as u32 * a + dst[d] as u32 * inv + 127) / 255) as u8;
+                dst[d + 1] = ((src[s + 1] as u32 * a + dst[d + 1] as u32 * inv + 127) / 255) as u8;
+                dst[d + 2] = ((src[s + 2] as u32 * a + dst[d + 2] as u32 * inv + 127) / 255) as u8;
+                let da = dst[d + 3] as u32;
+                dst[d + 3] = (a + ((da * inv + 127) / 255)).min(255) as u8;
+            }
+        }
+    }
+}
+
 pub fn blit_rgba_sprite(
     dst: &mut [u8],
     dst_stride_px: usize,
@@ -589,6 +705,213 @@ pub fn draw_line_blend(
             y0 += sy;
         }
         step += 1;
+    }
+}
+
+/// Dynamic stacked vector micro-icon types for the icon-only Mini HUD.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MiniIconKind {
+    #[default]
+    Fps = 0,
+    Cpu = 1,
+    Gpu = 2,
+    Temp = 3,
+    Power = 4,
+    Ram = 5,
+    Net = 6,
+    Battery = 7,
+}
+
+/// Draws a crisp 16×16 (18×16 for Battery) dynamic stacked micro-icon directly into RGBA8888.
+///
+/// - `level_permille`: live 0..=1000 utilization / fill level driving internal dynamic bars/mercury.
+/// - `flags`: icon-specific state (Battery: bit 0 = charging; Net: bit 0 = rx active, bit 1 = tx active;
+///   Power: bit 0 = charging).
+/// - `phase`: 0..3 subtle animation phase driven by telemetry sequence ticks (0 idle redraws).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_mini_icon(
+    dst: &mut [u8],
+    dst_stride_px: usize,
+    dst_w: usize,
+    dst_h: usize,
+    x: i32,
+    y: i32,
+    kind: MiniIconKind,
+    level_permille: u16,
+    flags: u8,
+    phase: u8,
+    fg: Rgba,
+    fg2: Rgba,
+) {
+    let mut r = |rx: i32, ry: i32, rw: i32, rh: i32, col: Rgba| {
+        fill_rect_blend(dst, dst_stride_px, dst_w, dst_h, x + rx, y + ry, rw, rh, col);
+    };
+    let lvl = level_permille.min(1000) as i32;
+    let frame_col: Rgba = [235, 240, 250, 155];
+    let dim_col: Rgba = [235, 240, 250, 58];
+    let pulse_a: u8 = match phase & 3 {
+        0 => 255,
+        1 => 225,
+        2 => 195,
+        _ => 225,
+    };
+
+    match kind {
+        MiniIconKind::Fps => {
+            // 3 dynamic frame-pacing equalizer bars that animate with telemetry phase.
+            let base_h = (3 + (lvl * 8) / 1000).clamp(3, 11);
+            let offs: [i32; 3] = match phase & 3 {
+                0 => [-2, 1, -1],
+                1 => [0, 2, -2],
+                2 => [1, -1, 2],
+                _ => [-1, 2, 0],
+            };
+            let xs = [2, 6, 10];
+            for i in 0..3 {
+                let bh = (base_h + offs[i]).clamp(3, 12);
+                let by = 14 - bh;
+                r(xs[i], 2, 3, 12, [fg[0], fg[1], fg[2], 36]);
+                r(xs[i], by, 3, bh, [fg[0], fg[1], fg[2], if i == 1 { pulse_a } else { 230 }]);
+                // Crisp bright cap on top of each bar
+                r(xs[i], by, 3, 1, [255, 255, 255, 210]);
+            }
+        }
+        MiniIconKind::Cpu => {
+            // Silicon die outline + 8 pins + live bottom-up stacked load fill inside core.
+            r(3, 3, 10, 1, frame_col);
+            r(3, 12, 10, 1, frame_col);
+            r(3, 4, 1, 8, frame_col);
+            r(12, 4, 1, 8, frame_col);
+            // Pins (top, bottom, left, right)
+            r(5, 1, 2, 2, frame_col);
+            r(9, 1, 2, 2, frame_col);
+            r(5, 13, 2, 2, frame_col);
+            r(9, 13, 2, 2, frame_col);
+            r(1, 5, 2, 2, frame_col);
+            r(1, 9, 2, 2, frame_col);
+            r(13, 5, 2, 2, frame_col);
+            r(13, 9, 2, 2, frame_col);
+            // Inner core background + dynamic load fill
+            r(5, 5, 6, 6, dim_col);
+            let fill_h = ((lvl * 6 + 500) / 1000).clamp(if lvl > 0 { 1 } else { 0 }, 6);
+            if fill_h > 0 {
+                r(5, 11 - fill_h, 6, fill_h, [fg[0], fg[1], fg[2], 240]);
+            }
+        }
+        MiniIconKind::Gpu => {
+            // 2×2 shader-core cluster inside bezel; cores light up progressively with GPU load.
+            r(1, 2, 14, 1, frame_col);
+            r(1, 13, 14, 1, frame_col);
+            r(1, 3, 1, 10, frame_col);
+            r(14, 3, 1, 10, frame_col);
+            let lit = ((lvl * 4 + 125) / 1000).clamp(if lvl > 50 { 1 } else { 0 }, 4);
+            let tiles = [(3, 4), (9, 4), (3, 9), (9, 9)];
+            for (idx, &(tx, ty)) in tiles.iter().enumerate() {
+                let on = (idx as i32) < lit;
+                let is_top = (idx as i32) == lit - 1;
+                let col = if on {
+                    [fg[0], fg[1], fg[2], if is_top { pulse_a } else { 235 }]
+                } else {
+                    dim_col
+                };
+                r(tx, ty, 4, 3, col);
+            }
+        }
+        MiniIconKind::Temp => {
+            // Thermometer stem + bulb with live rising mercury column.
+            r(6, 1, 4, 1, frame_col);
+            r(5, 2, 1, 7, frame_col);
+            r(10, 2, 1, 7, frame_col);
+            // Bulb ring
+            r(4, 9, 8, 5, frame_col);
+            r(5, 14, 6, 1, frame_col);
+            // Inner dark tube
+            r(6, 2, 4, 7, [20, 24, 30, 140]);
+            // Mercury bulb + rising column
+            r(5, 10, 6, 3, [fg[0], fg[1], fg[2], 250]);
+            r(6, 13, 4, 1, [fg[0], fg[1], fg[2], 250]);
+            let merc_h = ((lvl * 7 + 500) / 1000).clamp(1, 7);
+            r(7, 10 - merc_h, 2, merc_h, [fg[0], fg[1], fg[2], 250]);
+        }
+        MiniIconKind::Power => {
+            // Crisp geometric lightning bolt; pulses subtly when drawing/charging.
+            let c = [fg[0], fg[1], fg[2], if flags & 1 != 0 { pulse_a } else { 240 }];
+            r(8, 1, 3, 2, c);
+            r(6, 3, 4, 2, c);
+            r(4, 5, 5, 2, c);
+            r(3, 7, 10, 2, c);
+            r(7, 9, 5, 2, c);
+            r(6, 11, 4, 2, c);
+            r(5, 13, 3, 2, c);
+        }
+        MiniIconKind::Ram => {
+            // 3 stacked horizontal memory bars with live proportional fill.
+            let ys = [2, 6, 10];
+            let filled_px = ((lvl * 36 + 500) / 1000).clamp(1, 36);
+            for (i, &by) in ys.iter().enumerate() {
+                r(2, by, 12, 3, dim_col);
+                let row_fill = (filled_px - (i as i32) * 12).clamp(0, 12);
+                if row_fill > 0 {
+                    r(2, by, row_fill, 3, [fg[0], fg[1], fg[2], 235]);
+                }
+            }
+        }
+        MiniIconKind::Net => {
+            // Stacked dual-arrow (↓ RX left + ↑ TX right); active side illuminates & pulses.
+            let rx_on = (flags & 1) != 0;
+            let tx_on = (flags & 2) != 0;
+            let rx_col = if rx_on {
+                [fg[0], fg[1], fg[2], pulse_a]
+            } else {
+                [235, 240, 250, 75]
+            };
+            let tx_col = if tx_on {
+                [fg2[0], fg2[1], fg2[2], pulse_a]
+            } else {
+                [235, 240, 250, 75]
+            };
+            // Left: ↓ arrow
+            r(4, 2, 2, 8, rx_col);
+            r(2, 9, 6, 2, rx_col);
+            r(3, 11, 4, 1, rx_col);
+            r(4, 12, 2, 2, rx_col);
+            // Right: ↑ arrow
+            r(11, 2, 2, 2, tx_col);
+            r(10, 4, 4, 1, tx_col);
+            r(9, 5, 6, 2, tx_col);
+            r(11, 7, 2, 7, tx_col);
+        }
+        MiniIconKind::Battery => {
+            // Stacked horizontal battery (16×12) + terminal nub (2×6) + live fill + stacked charging bolt!
+            let charging = (flags & 1) != 0;
+            // Outer shell
+            r(0, 2, 16, 1, frame_col);
+            r(0, 13, 16, 1, frame_col);
+            r(0, 3, 1, 10, frame_col);
+            r(15, 3, 1, 10, frame_col);
+            // Positive nub
+            r(16, 5, 2, 6, frame_col);
+            // Inner live fill
+            let fill_w = ((lvl * 12 + 500) / 1000).clamp(if lvl > 0 { 1 } else { 0 }, 12);
+            if fill_w > 0 {
+                let fill_a = if charging { 205 } else { 235 };
+                r(2, 4, fill_w, 8, [fg[0], fg[1], fg[2], fill_a]);
+            }
+            // Stacked charging lightning bolt centered right over the battery fill!
+            if charging {
+                let halo: Rgba = [10, 12, 18, 210];
+                let bolt: Rgba = [255, 255, 255, pulse_a];
+                r(7, 3, 4, 3, halo);
+                r(5, 6, 7, 3, halo);
+                r(6, 9, 4, 3, halo);
+                r(8, 3, 2, 2, bolt);
+                r(7, 5, 2, 2, bolt);
+                r(6, 7, 5, 2, bolt);
+                r(8, 9, 2, 2, bolt);
+                r(7, 11, 2, 1, bolt);
+            }
+        }
     }
 }
 

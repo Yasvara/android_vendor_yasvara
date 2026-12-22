@@ -28,6 +28,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 const DEFAULT_TABLE_PATH: &str = "/data/misc/net/saring_names.bin";
 const DEFAULT_UPLOAD_PATH: &str = "/data/misc/net/saring_names.tmp";
 const DEFAULT_STATE_PATH: &str = "/data/misc/net/saring_state";
+const PRIVACY_POLICY_PATH: &str = "/system_ext/etc/yasvara/privacy_policy.json";
+const PRIVACY_OVERRIDE_HOSTS_PATH: &str = "/data/misc/net/saring_privacy_hosts";
 
 const MAX_TABLE_BYTES: usize = 64 * 1024 * 1024;
 const LOG_CAP: usize = 256;
@@ -198,6 +200,7 @@ struct Config {
     enabled: bool,
     exempt: Vec<u32>,
     blocked_apps: Vec<u32>,
+    privacy_hosts: Vec<Vec<u8>>,
 }
 
 struct Upload {
@@ -212,6 +215,7 @@ pub struct Controller {
 
     active: AtomicBool,
     has_blocked_apps: AtomicBool,
+    has_privacy_hosts: AtomicBool,
     dns_mode: AtomicU8,
     safesearch: AtomicU8,
     boost: AtomicBool,
@@ -237,6 +241,7 @@ impl Controller {
             state_path: state_path.to_owned(),
             active: AtomicBool::new(false),
             has_blocked_apps: AtomicBool::new(false),
+            has_privacy_hosts: AtomicBool::new(false),
             dns_mode: AtomicU8::new(DNS_MODE_SYSTEM),
             safesearch: AtomicU8::new(0),
             boost: AtomicBool::new(false),
@@ -250,6 +255,7 @@ impl Controller {
                 enabled: false,
                 exempt: Vec::new(),
                 blocked_apps: Vec::new(),
+                privacy_hosts: Vec::new(),
             }),
             log: Mutex::new(RingLog::default()),
             upload: Mutex::new(Upload { file: None, written: 0 }),
@@ -269,6 +275,82 @@ impl Controller {
         let on = cfg.enabled && cfg.table.as_ref().is_some_and(|t| t.entries > 0);
         self.active.store(on, Ordering::Release);
         self.has_blocked_apps.store(!cfg.blocked_apps.is_empty(), Ordering::Release);
+        self.has_privacy_hosts.store(!cfg.privacy_hosts.is_empty(), Ordering::Release);
+    }
+
+    fn load_privacy_hosts() -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        if let Ok(text) = fs::read_to_string(PRIVACY_POLICY_PATH) {
+            // Respect top-level `"enabled": false` if present.
+            let disabled = text
+                .find("\"enabled\"")
+                .and_then(|i| text[i..].find(':').map(|c| &text[i + c + 1..]))
+                .map(|rest| rest.trim_start().starts_with("false"))
+                .unwrap_or(false);
+            if !disabled {
+                if let Some(pos) = text.find("\"dns_block_hosts\"") {
+                    if let Some(open) = text[pos..].find('[') {
+                        let body = &text[pos + open + 1..];
+                        if let Some(close) = body.find(']') {
+                            let mut bytes = body[..close].as_bytes();
+                            while let Some(q1) = bytes.iter().position(|&b| b == b'"') {
+                                bytes = &bytes[q1 + 1..];
+                                let Some(q2) = bytes.iter().position(|&b| b == b'"') else {
+                                    break;
+                                };
+                                let host = &bytes[..q2];
+                                if !host.is_empty() && host.len() <= 253 {
+                                    let mut norm: Vec<u8> =
+                                        host.iter().map(|b| b.to_ascii_lowercase()).collect();
+                                    while norm.last() == Some(&b'.') {
+                                        norm.pop();
+                                    }
+                                    if !norm.is_empty() {
+                                        out.push(norm);
+                                    }
+                                }
+                                bytes = &bytes[q2 + 1..];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(text) = fs::read_to_string(PRIVACY_OVERRIDE_HOSTS_PATH) {
+            for line in text.lines() {
+                let s = line.trim();
+                if s.is_empty() || s.starts_with('#') || s.len() > 253 {
+                    continue;
+                }
+                let mut norm: Vec<u8> = s.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                while norm.last() == Some(&b'.') {
+                    norm.pop();
+                }
+                if !norm.is_empty() {
+                    out.push(norm);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    #[inline]
+    fn is_privacy_host(hosts: &[Vec<u8>], name: &[u8]) -> bool {
+        let mut trimmed = name;
+        while trimmed.last() == Some(&b'.') {
+            trimmed = &trimmed[..trimmed.len() - 1];
+        }
+        if trimmed.is_empty() || trimmed.len() > 253 {
+            return false;
+        }
+        let mut buf = [0u8; 255];
+        for (dst, &src) in buf.iter_mut().zip(trimmed.iter()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        let key = &buf[..trimmed.len()];
+        hosts.binary_search_by(|h| h.as_slice().cmp(key)).is_ok()
     }
 
     fn save_state(&self, cfg: &Config) {
@@ -303,6 +385,7 @@ impl Controller {
             return;
         };
         cfg.table = MmapTable::map_file(Path::new(&self.table_path));
+        cfg.privacy_hosts = Self::load_privacy_hosts();
         if let Ok(text) = fs::read_to_string(&self.state_path) {
             let mut lines = text.lines();
             if let Some(first) = lines.next() {
@@ -384,6 +467,21 @@ impl Controller {
             }
         }
 
+        // Fast check for dynamic Yasvara privacy telemetry hosts (active even if adblock table is off).
+        if self.has_privacy_hosts.load(Ordering::Acquire) {
+            if let Ok(cfg) = self.cfg.read() {
+                if cfg.exempt.binary_search(&app_id).is_err()
+                        && Self::is_privacy_host(&cfg.privacy_hosts, name)
+                {
+                    self.refused.fetch_add(1, Ordering::Relaxed);
+                    if let (Ok(mut log), Ok(s)) = (self.log.lock(), core::str::from_utf8(name)) {
+                        log.note(uid, s);
+                    }
+                    return true;
+                }
+            }
+        }
+
         if !self.active.load(Ordering::Acquire) {
             return false;
         }
@@ -430,17 +528,22 @@ impl Controller {
         let q = parse_question(query)?;
         let app_id = uid % AID_USER_OFFSET;
 
-        // 1. Check radio/IMEI telemetry guard & Saring name table under a single read lock.
+        // 1. Check radio/IMEI telemetry guard, dynamic privacy hosts & Saring name table under a single read lock.
         let check_blocked_apps = self.has_blocked_apps.load(Ordering::Acquire);
+        let check_privacy = self.has_privacy_hosts.load(Ordering::Acquire);
         let check_table = self.active.load(Ordering::Acquire) && {
             let pause = self.pause_until.load(Ordering::Relaxed);
             pause == 0 || boottime_secs() >= pause
         };
         let mut blocked = false;
-        if check_blocked_apps || check_table {
+        if check_blocked_apps || check_privacy || check_table {
             if let Ok(cfg) = self.cfg.read() {
                 if check_blocked_apps {
                     blocked = cfg.blocked_apps.binary_search(&app_id).is_ok();
+                }
+                if !blocked && check_privacy && cfg.exempt.binary_search(&app_id).is_err() {
+                    self.checked.fetch_add(1, Ordering::Relaxed);
+                    blocked = Self::is_privacy_host(&cfg.privacy_hosts, q.name());
                 }
                 if !blocked && check_table {
                     if let Some(ref table) = cfg.table {
@@ -527,7 +630,9 @@ impl Controller {
         }
 
         // 4. Encrypted coalesced DoT upstream when enabled (and not a local/mDNS name).
-        if mode == DNS_MODE_SYSTEM || local {
+        // Exempt NetworkMonitor (UID 1073) so connectivity probes validate the physical
+        // Wi-Fi/Cellular path directly without risking a 3.5s DoT stall.
+        if mode == DNS_MODE_SYSTEM || local || app_id == 1073 {
             return None;
         }
         let n = self.upstream.query(

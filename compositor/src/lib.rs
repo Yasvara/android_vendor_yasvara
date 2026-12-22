@@ -14,6 +14,7 @@ pub mod fastflip;
 pub mod ffi;
 pub mod layer_dirty;
 pub mod pace;
+pub mod renderengine_kernels;
 pub mod vk_blur;
 
 #[cfg(all(feature = "standalone", not(test)))]

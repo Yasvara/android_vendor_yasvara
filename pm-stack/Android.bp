@@ -1,0 +1,82 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara OSS Rust Peripheral Manager (`pm-service` + `pm-proxy`),
+// optimized for SM8735 ARMv9.2-A with handwritten NEON SIMD & HW CRC32C.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_pm_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_pm_rs",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/lib.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qrtr",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+}
+
+cc_binary {
+    name: "pm-service_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "pm-service",
+    overrides: ["pm-service"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["cpp/pm_service_main.cpp"],
+    local_include_dirs: ["include"],
+    static_libs: ["libyasvara_pm_rs"],
+    shared_libs: [
+        "libbinder",
+        "libcutils",
+        "liblog",
+        "libperipheral_client_yasvara",
+        "libutils",
+    ],
+    cflags: [
+        "-std=c++20",
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-DDO_NOT_CHECK_MANUAL_BINDER_INTERFACES",
+    ],
+}
+
+rust_binary {
+    name: "pm-proxy_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "pm-proxy",
+    overrides: ["pm-proxy"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    crate_name: "yasvara_pm_proxy",
+    srcs: ["rust/src/proxy_main.rs"],
+    rustlibs: [
+        "liblibc",
+    ],
+    shared_libs: [
+        "liblog",
+        "libmdmdetect_yasvara",
+        "libperipheral_client_yasvara",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_pm_rs_test",
+    crate_name: "yasvara_pm_rs_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "liblibc",
+    ],
+    test_suites: ["general-tests"],
+}

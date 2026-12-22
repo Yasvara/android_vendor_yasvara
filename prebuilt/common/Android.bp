@@ -10,6 +10,14 @@ prebuilt_etc_xml {
     sub_dir: "sysconfig",
 }
 
+prebuilt_etc {
+    name: "yasvara-privacy-policy.json",
+    system_ext_specific: true,
+    src: "etc/privacy_policy.json",
+    sub_dir: "yasvara",
+    filename: "privacy_policy.json",
+}
+
 prebuilt_addon_d {
     name: "50-yasvara.sh",
     src: "bin/50-yasvara.sh",

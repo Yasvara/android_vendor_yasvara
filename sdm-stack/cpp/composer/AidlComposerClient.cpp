@@ -969,20 +969,36 @@ ScopedAStatus AidlComposerClient::setReadbackBuffer(
 
   fence = Fence::Create(fd, "read_back");
 
+  auto destroy_snap_handle = [](const SnapHandle *h) {
+    if (!h) {
+      return;
+    }
+    for (uint32_t i = 0; i < h->num_fds; ++i) {
+      if (h->buffer_data[i] >= 0) {
+        ::close(h->buffer_data[i]);
+      }
+    }
+    ::vendor::qti::hardware::display::snapalloc::snap_handle_delete(const_cast<SnapHandle *>(h));
+  };
+
   {
     std::lock_guard<std::mutex> lock(m_display_data_mutex_);
     if (mDisplayData.find(in_display) == mDisplayData.end()) {
+      destroy_snap_handle(buffer);
       return TO_BINDER_STATUS(INT32(Error::BadDisplay));
     }
   }
 
   auto error = getDisplayReadbackBuffer(in_display, buffer);
   if (error != Error::None) {
+    destroy_snap_handle(buffer);
     return TO_BINDER_STATUS(INT32(error));
   }
 
   auto err = settings_->SetReadbackBuffer(in_display, (void *)buffer, fence);
   if (err != sdm::kErrorNone) {
+    mHandleImporter.freeBuffer(buffer);
+    destroy_snap_handle(buffer);
     return TO_BINDER_STATUS(INT32(Error::BadParameter));
   }
 
@@ -1291,7 +1307,7 @@ void AidlComposerClient::CommandEngine::executeSetClientTarget(int64_t display,
   }
 
   uint32_t size = command.damage.size();
-  const Rect *rect = reinterpret_cast<const Rect *>(command.damage.data());
+  const Rect *rect = command.damage.data();
 
   sdm::SDMRegion region = {size, std::vector<sdm::SDMRect>()};
   GetSDMRectFromRect(rect, &region);
@@ -1515,11 +1531,8 @@ void AidlComposerClient::CommandEngine::executeSetLayerBuffer(int64_t display, i
 
 void AidlComposerClient::CommandEngine::executeSetLayerSurfaceDamage(
     int64_t display, int64_t layer, const std::vector<std::optional<Rect>> &damage) {
-  // N rectangles
-  const Rect *rect = reinterpret_cast<const Rect *>(damage.data());
-
-  sdm::SDMRegion region = {damage.size(), std::vector<sdm::SDMRect>()};
-  GetSDMRectFromRect(rect, &region);
+  sdm::SDMRegion region = {0, std::vector<sdm::SDMRect>()};
+  GetSDMRectFromOptionalRects(damage, &region);
 
   auto err = mClient.layer_builder_->SetLayerSurfaceDamage(display, layer, region);
   if (err != sdm::kErrorNone) {
@@ -1638,11 +1651,8 @@ void AidlComposerClient::CommandEngine::executeSetLayerTransform(
 
 void AidlComposerClient::CommandEngine::executeSetLayerVisibleRegion(
     int64_t display, int64_t layer, const std::vector<std::optional<Rect>> &visibleRegion) {
-  uint32_t size = visibleRegion.size();
-  const Rect *rect = reinterpret_cast<const Rect *>(visibleRegion.data());
-
-  sdm::SDMRegion region = {size, std::vector<sdm::SDMRect>()};
-  GetSDMRectFromRect(rect, &region);
+  sdm::SDMRegion region = {0, std::vector<sdm::SDMRect>()};
+  GetSDMRectFromOptionalRects(visibleRegion, &region);
 
   auto err = mClient.layer_builder_->SetLayerVisibleRegion(display, layer, region);
   if (err != sdm::kErrorNone) {

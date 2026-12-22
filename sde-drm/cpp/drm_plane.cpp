@@ -540,7 +540,6 @@ void DRMPlaneManager::Perform(DRMOps code, uint32_t obj_id, drmModeAtomicReq *re
 }
 
 void DRMPlaneManager::Perform(DRMOps code, drmModeAtomicReq *req, uint32_t obj_id, ...) {
-  lock_guard<mutex> lock(lock_);
   va_list args;
   va_start(args, obj_id);
   Perform(code, obj_id, req, args);
@@ -549,8 +548,10 @@ void DRMPlaneManager::Perform(DRMOps code, drmModeAtomicReq *req, uint32_t obj_i
 
 void DRMPlaneManager::DumpAll() {
   lock_guard<mutex> lock(lock_);
-  for (uint32_t i = 0; i < plane_pool_.size(); i++) {
-    plane_pool_[i]->Dump();
+  for (auto &plane : plane_pool_) {
+    if (plane.second) {
+      plane.second->Dump();
+    }
   }
 }
 
@@ -612,14 +613,26 @@ void DRMPlaneManager::PostCommit(uint32_t crtc_id, bool success) {
 void DRMPlaneManager::SetScalerLUT(const DRMScalerLUTInfo &lut_info) {
   lock_guard<mutex> lock(lock_);
   if (lut_info.dir_lut_size) {
+    if (dir_lut_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, dir_lut_blob_id_);
+      dir_lut_blob_id_ = 0;
+    }
     drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(lut_info.dir_lut),
                               lut_info.dir_lut_size, &dir_lut_blob_id_);
   }
   if (lut_info.cir_lut_size) {
+    if (cir_lut_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, cir_lut_blob_id_);
+      cir_lut_blob_id_ = 0;
+    }
     drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(lut_info.cir_lut),
                               lut_info.cir_lut_size, &cir_lut_blob_id_);
   }
   if (lut_info.sep_lut_size) {
+    if (sep_lut_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, sep_lut_blob_id_);
+      sep_lut_blob_id_ = 0;
+    }
     drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(lut_info.sep_lut),
                               lut_info.sep_lut_size, &sep_lut_blob_id_);
   }
@@ -752,6 +765,7 @@ void DRMPlane::GetTypeInfo(const PropertyMap &prop_map) {
   }
 
   if (!blob->data) {
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
@@ -1300,7 +1314,7 @@ bool DRMPlane::SetFp16IgcConfig(drmModeAtomicReq *req, uint32_t igc_en) {
     return false;
   }
 
-  AddCachedProperty(req, drm_plane_->plane_id, prop_id, igc_en, false /* cache */, prop_cache_);
+  AddCachedProperty(req, drm_plane_->plane_id, prop_id, igc_en, true /* cache */, prop_cache_);
 
   return true;
 }
@@ -1311,7 +1325,7 @@ bool DRMPlane::SetFp16UnmultConfig(drmModeAtomicReq *req, uint32_t unmult_en) {
     return false;
   }
 
-  AddCachedProperty(req, drm_plane_->plane_id, prop_id, unmult_en, false /* cache */, prop_cache_);
+  AddCachedProperty(req, drm_plane_->plane_id, prop_id, unmult_en, true /* cache */, prop_cache_);
 
   return true;
 }
@@ -1973,7 +1987,7 @@ void DRMPlane::SetCacType(drmModeAtomicReq *req, DRMCacMode drm_cac_mode) {
       cac_mode = CAC_LOOPBACK_FETCH;
       break;
     default:
-      DRM_LOGE("Invalid cac mode %s to set on plane %d", drm_cac_mode, obj_id);
+      DRM_LOGE("Invalid cac mode %d to set on plane %d", static_cast<int>(drm_cac_mode), obj_id);
   }
   auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::CAC_TYPE);
   AddCachedProperty(req, obj_id, prop_id, cac_mode, true /* cache */, prop_cache_);
@@ -1994,6 +2008,11 @@ void DRMPlane::Unset(bool is_commit, drmModeAtomicReq *req) {
   if (plane_type_info_.inverse_pma) {
     PerformWrapper(DRMOps::PLANE_SET_INVERSE_PMA, req, 0);
   }
+  PerformWrapper(DRMOps::PLANE_SET_ROTATION, req, 0u);
+  PerformWrapper(DRMOps::PLANE_SET_ALPHA, req, static_cast<uint32_t>(UINT16_MAX));
+  PerformWrapper(DRMOps::PLANE_SET_BLEND_TYPE, req, DRMBlendType::PREMULTIPLIED);
+  PerformWrapper(DRMOps::PLANE_SET_MULTIRECT_MODE, req, DRMMultiRectMode::NONE);
+  PerformWrapper(DRMOps::PLANE_SET_CAC_TYPE, req, DRMCacMode::CAC_MODE_DISABLED);
 
   // Reset the sspp tonemap properties if they were set and update the in-use only if
   // its a Commit as Unset is called in Validate as well.

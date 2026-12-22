@@ -249,12 +249,25 @@ impl ThpOssAlgContext {
     /// 4. `tracker` (12-slot Kuhn-Munkres Hungarian + down/up debounce + `curve_smooth`)
     /// 5. `edge_fod` (`report_point_edge_filter` + `fod_check_report`)
     /// 6. `interpolator` (`AdaptiveInterpolator::push_frame`) + `HalReportPoint` output + `last_timing_ns`.
+    #[inline]
     pub fn process_frame(
         &mut self,
         mc_raw: &[i16],
         sc_raw: &[i16],
         now_us: u64,
         is_resume_aod: bool,
+        out_points: &mut [HalReportPoint; MAX_FINGERS],
+    ) -> (usize, i32, bool) {
+        self.process_frame_with_status(mc_raw, sc_raw, now_us, is_resume_aod, 0, out_points)
+    }
+
+    pub fn process_frame_with_status(
+        &mut self,
+        mc_raw: &[i16],
+        sc_raw: &[i16],
+        now_us: u64,
+        is_resume_aod: bool,
+        ic_noise_status: u16,
         out_points: &mut [HalReportPoint; MAX_FINGERS],
     ) -> (usize, i32, bool) {
         #[cfg(not(feature = "standalone"))]
@@ -319,7 +332,7 @@ impl ThpOssAlgContext {
         row_noise_diff_filter(
             &mut self.preprocess.mc_diff,
             &self.preprocess.sc_diff_0,
-            0,
+            ic_noise_status,
             sc_n >= SELF_LEN,
             self.water_palm.water_mode,
         );
@@ -383,7 +396,7 @@ impl ThpOssAlgContext {
             &mut water_peaks[..pre_peak_cnt],
             mc_frame_max,
             mc_frame_min,
-            0,
+            ic_noise_status,
             false,
         );
         if water_res.water_mode {
@@ -532,7 +545,7 @@ impl ThpOssAlgContext {
             mc_pos_area_cnt,
             mc_neg_area_cnt,
             self.tracker.active_mask,
-            0,
+            ic_noise_status,
             false,
         );
 
@@ -776,8 +789,10 @@ const THP_CMD_SET_LONG_VALUE: u8 = 7;
 const DECODED_FRAME_TS_SEC_OFF: usize = 0x24;
 const DECODED_FRAME_TS_NSEC_OFF: usize = 0x2C;
 const DECODED_FRAME_TYPE_OFF: usize = 0x74;
+const DECODED_FRAME_STATUS_LEN_OFF: usize = 0x77;
 const DECODED_FRAME_MUTUAL_PTR_OFF: usize = 0x7C;
 const DECODED_FRAME_SELF_PTR_OFF: usize = 0x84;
+const DECODED_FRAME_STATUS_PTR_OFF: usize = 0x94;
 
 /// Normal capacitive touch frame type in `spi_hdr[0x38]` (populates both mutual-cap and self-cap).
 const DECODED_FRAME_TYPE_NORMAL_TOUCH: u8 = 0x01;
@@ -1054,6 +1069,7 @@ struct ModeAtomicMirror {
     edge_filter_level: AtomicI32,
     panel_orientation: AtomicI32,
     fod_mode: AtomicI32,
+    move_jitter_mode: AtomicI32,
     ic_report_rate_hz: AtomicI32,
     vsync_report_enable: AtomicI32,
     hok_mode: AtomicI32,
@@ -1071,6 +1087,7 @@ impl ModeAtomicMirror {
             edge_filter_level: AtomicI32::new(0),
             panel_orientation: AtomicI32::new(0),
             fod_mode: AtomicI32::new(1),
+            move_jitter_mode: AtomicI32::new(0),
             ic_report_rate_hz: AtomicI32::new(120),
             vsync_report_enable: AtomicI32::new(1),
             hok_mode: AtomicI32::new(0),
@@ -1087,14 +1104,18 @@ impl ModeAtomicMirror {
             modes::alg_get_common_data(cfg, modes::MODE_UP_THRESHOLD),
             Ordering::Release,
         );
-        self.expert_mode
-            .store(i32::from(cfg.expert_mode), Ordering::Release);
+        self.expert_mode.store(
+            modes::alg_get_common_data(cfg, modes::MODE_EXPERT_MODE),
+            Ordering::Release,
+        );
         self.edge_filter_level
             .store(cfg.edge_filter_level as i32, Ordering::Release);
         self.panel_orientation
             .store(cfg.panel_orientation as i32, Ordering::Release);
         self.fod_mode
             .store(cfg.fod_mode as i32, Ordering::Release);
+        self.move_jitter_mode
+            .store(cfg.move_jitter_mode as i32, Ordering::Release);
         self.ic_report_rate_hz
             .store(cfg.ic_report_rate_hz, Ordering::Release);
         self.vsync_report_enable
@@ -1116,16 +1137,23 @@ impl ModeAtomicMirror {
                 self.game_mode.store(i32::from(on), Ordering::Release);
                 if !on {
                     self.expert_mode.store(0, Ordering::Release);
+                    self.move_jitter_mode.store(0, Ordering::Release);
                     self.interp_target_hz.store(240, Ordering::Release);
                 }
                 self.ic_report_rate_hz
                     .store(if on { 240 } else { 120 }, Ordering::Release);
             }
+            modes::MODE_UP_THRESHOLD | modes::MODE_FINE_UP_THRESHOLD => {
+                self.up_threshold_step
+                    .store(value.clamp(0, 4), Ordering::Release);
+            }
             modes::MODE_EXPERT_MODE => {
                 self.expert_mode
-                    .store(i32::from(value != 0), Ordering::Release);
+                    .store(value.clamp(0, 3), Ordering::Release);
             }
-            modes::MODE_EDGE_FILTER | modes::MODE_EDGE_FILTER_ALIAS => {
+            modes::MODE_EDGE_FILTER
+            | modes::MODE_EDGE_FILTER_ALIAS
+            | modes::MODE_FINE_EDGE_FILTER => {
                 self.edge_filter_level
                     .store(value.clamp(0, 3), Ordering::Release);
             }
@@ -1134,6 +1162,10 @@ impl ModeAtomicMirror {
             }
             modes::MODE_FOD_ENABLE => {
                 self.fod_mode.store(value.clamp(0, 3), Ordering::Release);
+            }
+            modes::MODE_MOVE_JITTER => {
+                self.move_jitter_mode
+                    .store(i32::from(value != 0), Ordering::Release);
             }
             modes::MODE_SUPER_REPORT => {
                 let on = value != 0;
@@ -1176,13 +1208,16 @@ impl ModeAtomicMirror {
     fn get(&self, mode: i32) -> i32 {
         match mode {
             modes::MODE_GAME_MODE => self.game_mode.load(Ordering::Acquire),
-            modes::MODE_UP_THRESHOLD => self.up_threshold_step.load(Ordering::Acquire),
-            modes::MODE_EXPERT_MODE => self.expert_mode.load(Ordering::Acquire),
-            modes::MODE_EDGE_FILTER | modes::MODE_EDGE_FILTER_ALIAS => {
-                self.edge_filter_level.load(Ordering::Acquire)
+            modes::MODE_UP_THRESHOLD | modes::MODE_FINE_UP_THRESHOLD => {
+                self.up_threshold_step.load(Ordering::Acquire)
             }
+            modes::MODE_EXPERT_MODE => self.expert_mode.load(Ordering::Acquire),
+            modes::MODE_EDGE_FILTER
+            | modes::MODE_EDGE_FILTER_ALIAS
+            | modes::MODE_FINE_EDGE_FILTER => self.edge_filter_level.load(Ordering::Acquire),
             modes::MODE_PANEL_ORIENTATION => self.panel_orientation.load(Ordering::Acquire),
             modes::MODE_FOD_ENABLE => self.fod_mode.load(Ordering::Acquire),
+            modes::MODE_MOVE_JITTER => self.move_jitter_mode.load(Ordering::Acquire),
             modes::MODE_REPORT_RATE_HZ => self.ic_report_rate_hz.load(Ordering::Acquire),
             modes::MODE_VSYNC_REPORT => self.vsync_report_enable.load(Ordering::Acquire),
             modes::MODE_HONOR_OF_KINGS => self.hok_mode.load(Ordering::Acquire),
@@ -1403,6 +1438,76 @@ unsafe extern "C" fn alg_mod_parse_config(
     }
     let rc = thp_oss_alg_configure(ctx, vendor_id);
     if rc == 0 {
+        if !cfg_tree.is_null() && !ini_ops.is_null() {
+            let ops = &*(ini_ops as *const ThpConfigOps);
+            if let Some(get_int) = ops.get_int {
+                let tree = cfg_tree as *const c_void;
+                let cfg = &mut (*ctx).cfg;
+                let rd = |k: &[u8], def: i32| -> i32 { get_int(tree, k.as_ptr(), def) };
+                cfg.use_diff_frame = rd(b"project_infor.use_diff_frame\0", i32::from(cfg.use_diff_frame)) != 0;
+                cfg.base_mode = rd(b"project_infor.dif_base_mode\0", cfg.base_mode);
+                cfg.first_jitter_lock_dis = rd(b"jitter.first_jitter_lock_dis\0", cfg.first_jitter_lock_dis);
+                cfg.first_jitter_lock_dis_game = rd(b"jitter.first_jitter_lock_dis_game_mode\0", cfg.first_jitter_lock_dis_game);
+                cfg.first_jitter_max = rd(b"jitter.first_jitter_lock_dis_max\0", cfg.first_jitter_max);
+                cfg.first_jitter_min = rd(b"jitter.first_jitter_lock_dis_min\0", cfg.first_jitter_min);
+                cfg.stable_jitter_lock_dis = rd(b"jitter.stable_jitter_lock_dis\0", cfg.stable_jitter_lock_dis);
+                cfg.stable_jitter_lock_dis_game = rd(b"jitter.stable_jitter_lock_dis_game_mode\0", cfg.stable_jitter_lock_dis_game);
+                cfg.move_jitter_lock_dis = rd(b"jitter.move_jitter_lock_dis\0", cfg.move_jitter_lock_dis);
+                cfg.move_jitter_max = rd(b"jitter.move_jitter_lock_dis_max\0", cfg.move_jitter_max);
+                cfg.move_jitter_min = rd(b"jitter.move_jitter_lock_dis_min\0", cfg.move_jitter_min);
+                cfg.up_jitter_lock_dis = rd(b"jitter.up_jitter_lock_dis\0", cfg.up_jitter_lock_dis);
+                cfg.big_thumb_lock_dis = rd(b"jitter.big_thumb_lock_dis\0", cfg.big_thumb_lock_dis);
+                cfg.filter_noise = rd(b"threshold1.filter_noise\0", cfg.filter_noise as i32) as i16;
+                cfg.domain_noise = rd(b"threshold1.domain_noise\0", cfg.domain_noise as i32) as i16;
+                cfg.mc_peak_thd = rd(b"threshold1.mc_peak_thd\0", cfg.mc_peak_thd as i32) as i16;
+                cfg.mc_neg_peak_thd = rd(b"threshold1.mc_neg_peak_thd\0", cfg.mc_neg_peak_thd as i32) as i16;
+                cfg.sc_touch_thd = rd(b"threshold1.sc_touch_thd\0", cfg.sc_touch_thd as i32) as i16;
+                cfg.coor_cal_reduce_level = rd(b"threshold1.coor_cal_reduce_level\0", cfg.coor_cal_reduce_level);
+                cfg.skip_first_frame_num = rd(b"threshold1.skip_first_frame_num\0", cfg.skip_first_frame_num as i32).clamp(0, 255) as u8;
+                cfg.game_mode_step_num = rd(b"threshold3.game_mode_step_num\0", cfg.game_mode_step_num).max(2);
+                cfg.touch_down_threshold = rd(b"threshold3.touch_down_threshold\0", cfg.touch_down_threshold);
+                cfg.touch_up_threshold = rd(b"threshold3.touch_up_threshold\0", cfg.touch_up_threshold);
+                cfg.touch_up_threshold_max = rd(b"threshold3.touch_up_threshold_max\0", cfg.touch_up_threshold_max);
+                cfg.touch_up_threshold_min = rd(b"threshold3.touch_up_threshold_min\0", cfg.touch_up_threshold_min);
+                cfg.island_th = rd(b"threshold3.island_th\0", cfg.island_th as i32) as i16;
+                cfg.point_filter_small_thd = rd(b"point_filter.point_filter.point_filter_small_thd\0", cfg.point_filter_small_thd);
+                cfg.point_filter_thd = rd(b"point_filter.point_filter.point_filter_thd\0", cfg.point_filter_thd);
+                cfg.point_filter_big_thd = rd(b"point_filter.point_filter.point_filter_big_thd\0", cfg.point_filter_big_thd);
+                cfg.point_filter_area_max = rd(b"point_filter.point_filter.point_filter_area_max\0", cfg.point_filter_area_max);
+                cfg.alpha_angle_const = rd(b"point_filter.alpha_filter.alpha_angle_const\0", cfg.alpha_angle_const);
+                cfg.alpha_angle_max = rd(b"point_filter.alpha_filter.alpha_angle_const_max\0", cfg.alpha_angle_max);
+                cfg.alpha_angle_min = rd(b"point_filter.alpha_filter.alpha_angle_const_min\0", cfg.alpha_angle_min);
+                cfg.nf_filter_thd = rd(b"point_filter.misc_point_filter.nf_filter_thd\0", cfg.nf_filter_thd as i32) as i16;
+                cfg.water_check_thd = rd(b"water_check.water_check_thd\0", cfg.water_check_thd as i32) as i16;
+                cfg.water_peak_sum_thd = rd(b"water_check.water_peak_sum_thd\0", cfg.water_peak_sum_thd);
+                cfg.water_dynamic_high_thd = rd(b"water_check.water_dynamic_high_thd\0", cfg.water_dynamic_high_thd as i32) as i16;
+                cfg.gaussian_kernel_core = rd(b"water_check.gaussian_kernel_core\0", cfg.gaussian_kernel_core as i32) as i16;
+                cfg.palm_mode = rd(b"big_area_param.palm_mode\0", cfg.palm_mode);
+                cfg.mc_area_thd = rd(b"big_area_param.mc_area_thd\0", cfg.mc_area_thd as i32) as i16;
+                cfg.palm_info_cnt_filter = rd(b"big_area_param.palm_info_cnt_filter\0", cfg.palm_info_cnt_filter);
+                cfg.palm_info_coe_filter = rd(b"big_area_param.palm_info_coe_filter\0", cfg.palm_info_coe_filter);
+                cfg.palm_big_area_thd_min = rd(b"big_area_param.palm_big_area_thd_min\0", cfg.palm_big_area_thd_min as i32) as i16;
+                cfg.palm_peak_thd_min = rd(b"big_area_param.palm_peak_thd_min\0", cfg.palm_peak_thd_min as i32) as i16;
+                cfg.base_refresh_cnt = rd(b"base_trace.base_refresh_cnt\0", cfg.base_refresh_cnt);
+                cfg.mc_base_trace_rate = rd(b"base_trace.mc_base_trace_rate\0", cfg.mc_base_trace_rate);
+                cfg.fod_lx = rd(b"fod_param.fod_lx\0", cfg.fod_lx);
+                cfg.fod_ly = rd(b"fod_param.fod_ly\0", cfg.fod_ly);
+                cfg.fod_x_size = rd(b"fod_param.fod_x_size\0", cfg.fod_x_size);
+                cfg.fod_y_size = rd(b"fod_param.fod_y_size\0", cfg.fod_y_size);
+                cfg.fod_rx_start = rd(b"fod_param.fod_rx_start\0", cfg.fod_rx_start as i32).max(0) as usize;
+                cfg.fod_rx_end = rd(b"fod_param.fod_rx_end\0", cfg.fod_rx_end as i32).max(0) as usize;
+                cfg.fod_tx_start = rd(b"fod_param.fod_tx_start\0", cfg.fod_tx_start as i32).max(0) as usize;
+                cfg.fod_tx_end = rd(b"fod_param.fod_tx_end\0", cfg.fod_tx_end as i32).max(0) as usize;
+                cfg.fod_area_overlap = rd(b"fod_param.fod_area_overlap\0", cfg.fod_area_overlap);
+                cfg.fod_peak_thd = rd(b"fod_param.fod_peak_thd\0", cfg.fod_peak_thd as i32) as i16;
+                cfg.edge_area_peak_thd = rd(b"edge.edge_area_peak_thd\0", cfg.edge_area_peak_thd as i32) as i16;
+                cfg.edge_area_peak_num_thd = rd(b"edge.edge_area_peak_num_thd\0", cfg.edge_area_peak_num_thd);
+                cfg.edge_filting_move_distance = rd(b"edge.edge_filting_move_distance\0", cfg.edge_filting_move_distance);
+                cfg.big_area_edge_filting_move_distance = rd(b"edge.big_area_edge_filting_move_distance\0", cfg.big_area_edge_filting_move_distance);
+                cfg.edge_trend_pixel = rd(b"edge.edge_trend_pixel\0", cfg.edge_trend_pixel);
+                (*ctx).edge.rebuild_zones(&(*ctx).cfg);
+            }
+        }
         MODE_MIRROR.sync_from_cfg(&(*ctx).cfg);
         (*addr_of_mut!(ALG_MODULE_OPS)).initialized = 1;
     }
@@ -1424,21 +1529,33 @@ unsafe extern "C" fn alg_mod_receive_common_data(
                 Ok(fwd) => fwd,
                 Err(rc) => return rc,
             };
-            if forward && !fwd_kernel.is_null() {
-                *fwd_kernel = 1;
+            if !fwd_kernel.is_null() {
+                if forward {
+                    *fwd_kernel = 1;
+                } else if modes::is_alg_handled_mode(mode) {
+                    *fwd_kernel = 0;
+                }
             }
             MODE_MIRROR.apply_optimistic(mode, value);
             let _ = MODE_CMD_QUEUE.push(mode, value);
             0
         }
         THP_CMD_GET_CUR_VALUE => {
-            pkt.data_buf[0] = MODE_MIRROR.get(pkt.mode as i32);
+            let mode = pkt.mode as i32;
+            pkt.data_buf[0] = MODE_MIRROR.get(mode);
             pkt.data_len = 1;
+            if modes::is_alg_get_only_mode(mode) && !fwd_kernel.is_null() {
+                *fwd_kernel = 0;
+            }
             0
         }
         THP_CMD_GET_MAX_VALUE => {
-            pkt.data_buf[0] = modes::alg_get_max_value(pkt.mode as i32);
+            let mode = pkt.mode as i32;
+            pkt.data_buf[0] = modes::alg_get_max_value(mode);
             pkt.data_len = 1;
+            if modes::is_alg_get_only_mode(mode) && !fwd_kernel.is_null() {
+                *fwd_kernel = 0;
+            }
             0
         }
         THP_CMD_RESET_MODE => {
@@ -1530,26 +1647,32 @@ unsafe extern "C" fn alg_mod_update_diff_data(
         0
     };
 
-    let mut out_points = [HalReportPoint::empty(); MAX_FINGERS];
-    let mut fod_status = 0i32;
-    let mut bypass_interp = 0i32;
+    let status_len = ptr::read_unaligned(base.add(DECODED_FRAME_STATUS_LEN_OFF));
+    let status_ptr = ptr::read_unaligned(base.add(DECODED_FRAME_STATUS_PTR_OFF) as *const *const u8);
+    let ic_noise_status: u16 = if status_len >= 1 && !status_ptr.is_null() {
+        ptr::read_unaligned(status_ptr) as u16
+    } else {
+        0
+    };
 
-    let count = thp_oss_alg_process_frame(
-        ctx,
-        mutual_ptr,
-        ROWS * COLS,
-        self_ptr,
-        sc_len,
+    let mc_slice = slice::from_raw_parts(mutual_ptr, ROWS * COLS);
+    let sc_slice = if self_ptr.is_null() || sc_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(self_ptr, sc_len)
+    };
+
+    let mut out_points = [HalReportPoint::empty(); MAX_FINGERS];
+    let (count_usize, fod_status, bypass_bool) = (*ctx).process_frame_with_status(
+        mc_slice,
+        sc_slice,
         now_us,
-        u32::from(st.is_resume_aod),
-        out_points.as_mut_ptr(),
-        MAX_FINGERS,
-        &mut fod_status,
-        &mut bypass_interp,
+        st.is_resume_aod,
+        ic_noise_status,
+        &mut out_points,
     );
-    if count < 0 {
-        return count;
-    }
+    let count = count_usize as i32;
+    let bypass_interp = i32::from(bypass_bool);
 
     // Latch AOD Slot 9 isolation until that finger lifts (ACTION_UP).
     let mut saw_aod_slot9_down_move = false;
@@ -1621,45 +1744,66 @@ unsafe extern "C" fn alg_mod_update_diff_data(
 
     if count > 0 {
         if let Some(report_fn) = st.cb.report_point {
+            (*ctx)
+                .interp
+                .set_ic_rate_hz((*ctx).cfg.ic_report_rate_hz.max(60) as u32);
             let mult = (*ctx).interp.effective_multiplier();
-            if mult > 1 && bypass_interp == 0 {
-                // Emit step 0 (t = 1/mult) immediately on the RT thread.
-                let mut step0 = [HalReportPoint::empty(); MAX_FINGERS];
-                let step0_cnt = thp_oss_alg_interpolate_step(
-                    ctx,
-                    1,
-                    step0.as_mut_ptr(),
-                    MAX_FINGERS,
-                );
-                if step0_cnt > 0 {
-                    PACER.emit_locked(report_fn, step0.as_ptr(), step0_cnt);
-                } else {
-                    PACER.emit_locked(report_fn, out_points.as_ptr(), count);
-                }
+            // Always emit the real hardware frame (`out_points`) IMMEDIATELY on the RT thread
+            // with zero 1-frame interpolation delay, so `ThpShmSink::PushPoints` pairs the
+            // real position with `capture_ts_ns` 1:1.
+            PACER.cancel();
+            PACER.emit_locked(report_fn, out_points.as_ptr(), count);
 
-                // Write sub-steps 1..mult-1 (ending at exact `out_points`) IN-PLACE into
-                // the triple-buffer slot (zero stack allocation of 63-step snapshot).
-                let delayed_cnt = ((mult - 1) as usize).min(MAX_PACER_SUB_STEPS);
-                let sub_tick_ns = (*ctx).interp.effective_sub_tick_ns();
-                PACER.publish(sub_tick_ns, report_fn, delayed_cnt as u8, |k, step| {
-                    let sub_step = (k as u32) + 2;
-                    if sub_step < mult {
-                        let sub_cnt = thp_oss_alg_interpolate_step(
-                            ctx,
-                            sub_step,
-                            step.points.as_mut_ptr(),
-                            MAX_FINGERS,
-                        );
-                        step.count = sub_cnt.max(0);
-                    } else {
-                        step.points = out_points;
-                        step.count = count;
+            if mult > 1 && bypass_interp == 0 {
+                // Check if every active finger is stationary (`pred1 == out_points`):
+                // skip publishing `mult - 1` duplicate sub-steps so holding a finger still
+                // emits 0 duplicate ACTION_MOVE floods.
+                let same_points = |a: &[HalReportPoint; MAX_FINGERS],
+                                   a_cnt: i32,
+                                   b: &[HalReportPoint; MAX_FINGERS],
+                                   b_cnt: i32|
+                 -> bool {
+                    if a_cnt != b_cnt || a_cnt <= 0 {
+                        return false;
                     }
-                });
-            } else {
-                // Zero-latency bypass (DOWN/UP/FOD) or 1x mode: cancel pacer and emit immediately.
-                PACER.cancel();
-                PACER.emit_locked(report_fn, out_points.as_ptr(), count);
+                    let n = (a_cnt as usize).min(MAX_FINGERS);
+                    for i in 0..n {
+                        if a[i].x != b[i].x
+                            || a[i].y != b[i].y
+                            || a[i].point_action != b[i].point_action
+                        {
+                            return false;
+                        }
+                    }
+                    true
+                };
+
+                let mut probe1 = [HalReportPoint::empty(); MAX_FINGERS];
+                let probe1_cnt = (*ctx).interp.eval_predict(1, &mut probe1) as i32;
+                let stationary = probe1_cnt <= 0 || same_points(&probe1, probe1_cnt, &out_points, count);
+                if !stationary
+                    && PENDING_SUSPEND.load(Ordering::Acquire) != PENDING_SUSPEND_SUSPEND
+                {
+                    let mut prev_emitted = out_points;
+                    let mut prev_cnt = count;
+                    let delayed_cnt = ((mult - 1) as usize).min(MAX_PACER_SUB_STEPS);
+                    let sub_tick_ns = (*ctx).interp.effective_sub_tick_ns();
+                    PACER.publish(sub_tick_ns, report_fn, delayed_cnt as u8, |k, step| {
+                        let sub_step = (k as u32) + 1;
+                        let sub_cnt = (*ctx).interp.eval_predict(sub_step, &mut step.points) as i32;
+                        if sub_cnt > 0
+                            && same_points(&step.points, sub_cnt, &prev_emitted, prev_cnt)
+                        {
+                            step.count = 0;
+                        } else {
+                            step.count = sub_cnt.max(0);
+                            if step.count > 0 {
+                                prev_emitted = step.points;
+                                prev_cnt = step.count;
+                            }
+                        }
+                    });
+                }
             }
         }
     }

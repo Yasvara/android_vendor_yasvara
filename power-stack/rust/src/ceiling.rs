@@ -18,8 +18,8 @@ use crate::fmt::parse_u32;
 /// - Cluster 0 (`policy0`, CPUs 0-1, Silver A720): 2016000 kHz
 /// - Cluster 1 (`policy2`, CPUs 2-4, Gold A720):   3014400 kHz
 /// - Cluster 2 (`policy5`, CPUs 5-6, Gold+ A720):  2803200 kHz
-/// - Cluster 3 (`policy7`, CPU  7,   Prime X4):    2956800 kHz (hardware OPP table)
-pub const HW_MAX_KHZ: [u32; 4] = [2_016_000, 3_014_400, 2_803_200, 2_956_800];
+/// - Cluster 3 (`policy7`, CPU  7,   Prime X4):    3206400 kHz (with boost OPPs)
+pub const HW_MAX_KHZ: [u32; 4] = [2_016_000, 3_014_400, 2_803_200, 3_206_400];
 
 /// Uncapped sentinel accepted by `/sys/kernel/msm_performance/parameters/cpu_max_freq`.
 pub const MSM_PERF_UNCAPPED_KHZ: u32 = 9_999_999;
@@ -109,20 +109,23 @@ impl CeilingState {
         false
     }
 
-    /// Clamps an 8-core `msm_performance` `cpu_max_freq` request against the active
-    /// Pentas + `mi_thermal_engine` ceilings.
+    /// Clamps an 8-core `msm_performance` `cpu_max_freq` request against explicit
+    /// Pentas user ceilings only (`pentas_cap_khz`).
     ///
-    /// If a requested core is uncapped (`MSM_PERF_UNCAPPED_KHZ`) and an active ceiling
-    /// exists below `HW_MAX_KHZ`, we clamp it to `cap` instead of writing `9999999`
-    /// so we never race `mi_thermal_engine`.
+    /// IMPORTANT: NEVER clamp `cpu_max_freq` against `sysfs_max_khz` (`scaling_max_freq`).
+    /// `mi_thermal_engine` and `msm_performance` hold independent kernel `freq_qos` max
+    /// voters (the kernel takes `min()` across voters). Writing `scaling_max_freq` back
+    /// into `msm_performance/cpu_max_freq` creates a one-way downward ratchet deadlock
+    /// where `mi_thermal_engine` can never raise `scaling_max_freq` after a brief thermal
+    /// step because `msm_performance` keeps pinning `policy->max` to the stale low cap.
     pub fn clamp_cpu_max_request(&self, req: &[u32; 8]) -> [u32; 8] {
         let mut out = *req;
         let mut cpu = 0usize;
         while cpu < 8 {
             let cluster = cpu_to_cluster(cpu);
-            let cap = self.effective_cluster_cap_khz(cluster);
-            if cap > 0 && cap < HW_MAX_KHZ[cluster] && out[cpu] > cap {
-                out[cpu] = cap;
+            let pentas_cap = self.pentas_cap_khz[cluster];
+            if pentas_cap > 0 && pentas_cap < HW_MAX_KHZ[cluster] && out[cpu] > pentas_cap {
+                out[cpu] = pentas_cap;
             }
             cpu += 1;
         }

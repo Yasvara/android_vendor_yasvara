@@ -7,6 +7,7 @@ import io.github.libxposed.api.XposedInterface.Chain
 import io.github.libxposed.api.XposedInterface.ExceptionMode
 import io.github.libxposed.api.XposedInterface.Hooker
 import java.lang.reflect.Executable
+import java.util.Arrays
 import java.util.Collections
 import org.yasvara.kait.util.Utils
 
@@ -31,34 +32,164 @@ class KaitHookRecord(
  * or a second recursive [KaitChain] node, while preserving 100% identical [ExceptionMode] semantics.
  */
 internal class SingleModernChain(
-    private val executable: Executable,
-    private val thisObj: Any?,
-    private val args: Array<Any?>,
-    private val owner: KaitNativeHooker<*>,
+    private var executable: Executable,
+    private var thisObj: Any?,
+    private var args: Array<Any?>,
+    private var owner: KaitNativeHooker<*>,
 ) : Chain {
 
+    // -1 = array mode (`args`), 0 = zero args, 1 = inline `arg0`, 2 = inline `arg0, arg1`
+    private var argc: Int = -1
+    private var arg0: Any? = null
+    private var arg1: Any? = null
+
+    internal var inUse: Boolean = true
     internal var proceedCalled: Boolean = false
         private set
 
     internal var downstreamResult: Any? = null
     internal var downstreamThrowable: Throwable? = null
 
+    internal fun reset(
+        executable: Executable,
+        thisObj: Any?,
+        args: Array<Any?>,
+        owner: KaitNativeHooker<*>,
+    ) {
+        this.executable = executable
+        this.thisObj = thisObj
+        this.args = args
+        this.argc = if (args.isEmpty()) 0 else -1
+        this.arg0 = null
+        this.arg1 = null
+        this.owner = owner
+        this.inUse = true
+        this.proceedCalled = false
+        this.downstreamResult = null
+        this.downstreamThrowable = null
+    }
+
+    internal fun reset0(executable: Executable, thisObj: Any?, owner: KaitNativeHooker<*>) {
+        this.executable = executable
+        this.thisObj = thisObj
+        this.args = KaitNativeHooker.EMPTY_ARGS
+        this.argc = 0
+        this.arg0 = null
+        this.arg1 = null
+        this.owner = owner
+        this.inUse = true
+        this.proceedCalled = false
+        this.downstreamResult = null
+        this.downstreamThrowable = null
+    }
+
+    internal fun reset1(
+        executable: Executable,
+        thisObj: Any?,
+        arg0: Any?,
+        owner: KaitNativeHooker<*>,
+    ) {
+        this.executable = executable
+        this.thisObj = thisObj
+        this.args = KaitNativeHooker.EMPTY_ARGS
+        this.argc = 1
+        this.arg0 = arg0
+        this.arg1 = null
+        this.owner = owner
+        this.inUse = true
+        this.proceedCalled = false
+        this.downstreamResult = null
+        this.downstreamThrowable = null
+    }
+
+    internal fun reset2(
+        executable: Executable,
+        thisObj: Any?,
+        arg0: Any?,
+        arg1: Any?,
+        owner: KaitNativeHooker<*>,
+    ) {
+        this.executable = executable
+        this.thisObj = thisObj
+        this.args = KaitNativeHooker.EMPTY_ARGS
+        this.argc = 2
+        this.arg0 = arg0
+        this.arg1 = arg1
+        this.owner = owner
+        this.inUse = true
+        this.proceedCalled = false
+        this.downstreamResult = null
+        this.downstreamThrowable = null
+    }
+
+    internal fun release() {
+        this.thisObj = null
+        this.args = KaitNativeHooker.EMPTY_ARGS
+        this.argc = 0
+        this.arg0 = null
+        this.arg1 = null
+        this.downstreamResult = null
+        this.downstreamThrowable = null
+        this.inUse = false
+    }
+
     override fun getExecutable(): Executable = executable
 
     override fun getThisObject(): Any? = thisObj
 
-    override fun getArgs(): List<Any?> = Collections.unmodifiableList(args.asList())
+    override fun getArgs(): List<Any?> =
+        when (argc) {
+            0 -> Collections.emptyList()
+            1 -> Collections.singletonList(arg0)
+            2 -> Collections.unmodifiableList(Arrays.asList(arg0, arg1))
+            else ->
+                if (args.isEmpty()) Collections.emptyList()
+                else Collections.unmodifiableList(args.asList())
+        }
 
-    override fun getArg(index: Int): Any? = args[index]
+    override fun getArg(index: Int): Any? =
+        when (argc) {
+            0 -> throw IndexOutOfBoundsException("Index $index out of bounds for length 0")
+            1 ->
+                if (index == 0) arg0
+                else throw IndexOutOfBoundsException("Index $index out of bounds for length 1")
+            2 ->
+                when (index) {
+                    0 -> arg0
+                    1 -> arg1
+                    else -> throw IndexOutOfBoundsException("Index $index out of bounds for length 2")
+                }
+            else -> args[index]
+        }
 
-    override fun proceed(): Any? = invokeOriginal(thisObj, args)
+    override fun proceed(): Any? = invokeOriginalSameArgs(thisObj)
 
     override fun proceed(currentArgs: Array<Any?>): Any? = invokeOriginal(thisObj, currentArgs)
 
-    override fun proceedWith(thisObject: Any): Any? = invokeOriginal(thisObject, args)
+    override fun proceedWith(thisObject: Any): Any? = invokeOriginalSameArgs(thisObject)
 
     override fun proceedWith(thisObject: Any, currentArgs: Array<Any?>): Any? =
         invokeOriginal(thisObject, currentArgs)
+
+    internal fun invokeOriginalSameArgs(thisObject: Any?): Any? {
+        proceedCalled = true
+        return try {
+            val result =
+                when (argc) {
+                    0 -> owner.invokeOriginal0Safely(thisObject)
+                    1 -> owner.invokeOriginal1Safely(thisObject, arg0)
+                    2 -> owner.invokeOriginal2Safely(thisObject, arg0, arg1)
+                    else -> owner.invokeOriginalSafely(thisObject, args)
+                }
+            downstreamResult = result
+            downstreamThrowable = null
+            result
+        } catch (t: Throwable) {
+            downstreamResult = null
+            downstreamThrowable = t
+            throw t
+        }
+    }
 
     internal fun invokeOriginal(thisObject: Any?, currentArgs: Array<Any?>): Any? {
         proceedCalled = true
@@ -100,7 +231,9 @@ class KaitChain(
 
     override fun getThisObject(): Any? = thisObj
 
-    override fun getArgs(): List<Any?> = Collections.unmodifiableList(args.asList())
+    override fun getArgs(): List<Any?> =
+        if (args.isEmpty()) Collections.emptyList()
+        else Collections.unmodifiableList(args.asList())
 
     override fun getArg(index: Int): Any? = args[index]
 

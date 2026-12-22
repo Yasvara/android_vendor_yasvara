@@ -1,0 +1,266 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unified Soong blueprint for Yasvara OS 17 Display/Color/QDCM/ABA/Demura vendor stack
+// Target: Poco F7 (onyx / SM8735, Cortex-A720 + X4, ARMv9.2-A, STRICTLY NO SVE/SVE2, 64-bit only)
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/sm8750",
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/xiaomi/onyx",
+        "vendor/yasvara/display-libs",
+        "vendor/yasvara/sdm-stack",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_display_color_cc_defaults",
+    compile_multilib: "64",
+    vendor: true,
+    local_include_dirs: ["include"],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fno-exceptions",
+        "-fno-operator-names",
+        "-fstack-protector-strong",
+        "-D_FORTIFY_SOURCE=2",
+        "-mbranch-protection=standard",
+    ],
+    arch: {
+        arm64: {
+            cflags: [
+                "-march=armv9.2-a+crypto+sha3+dotprod+fp16+i8mm+bf16+nosve+nosve2",
+                "-mtune=cortex-a720",
+            ],
+        },
+    },
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-z,relro",
+    ],
+}
+
+// ---------------------------------------------------------------------------
+// 0. Zero-allocation #![no_std] Rust hot-path library
+// ---------------------------------------------------------------------------
+rust_ffi_static {
+    name: "libyasvara_display_color_rs",
+    crate_name: "yasvara_display_color_rs",
+    srcs: ["rust/src/lib.rs"],
+    export_include_dirs: ["rust/include"],
+    vendor_available: true,
+    compile_multilib: "64",
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+        "-C", "opt-level=3",
+    ],
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-feature=+neon,+fp16,+dotprod,+i8mm,+bf16,-sve,-sve2",
+            ],
+        },
+    },
+}
+
+// ---------------------------------------------------------------------------
+// 1. libqdcm-mode-parser.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libqdcm-mode-parser_yasvara",
+    stem: "libqdcm-mode-parser",
+    overrides: ["libqdcm-mode-parser"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libqdcm_mode_parser"],
+    header_libs: ["display_headers"],
+    srcs: ["libqdcm_mode_parser/qdcm_mode_parser.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdm-color",
+        "libbinder",
+        "libtinyxml2_1",
+    ],
+    cflags: ["-DLOG_TAG=\"QdcmModeParser\""],
+}
+
+// ---------------------------------------------------------------------------
+// 2. libqdcm-json-mode-parser.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libqdcm-json-mode-parser_yasvara",
+    stem: "libqdcm-json-mode-parser",
+    overrides: ["libqdcm-json-mode-parser"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libqdcm_json_mode_parser"],
+    header_libs: ["display_headers"],
+    srcs: ["libqdcm_json_mode_parser/qdcm_json_mode_parser.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdm-color",
+        "libbinder",
+        "libjsoncpp",
+    ],
+    cflags: ["-DLOG_TAG=\"QdcmJsonModeParser\""],
+}
+
+// ---------------------------------------------------------------------------
+// 3. libqdcm-algo.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libqdcm-algo_yasvara",
+    stem: "libqdcm-algo",
+    overrides: ["libqdcm-algo"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libqdcm_algo"],
+    header_libs: ["display_headers"],
+    srcs: ["libqdcm_algo/qdcm_algo.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdm-color",
+        "libbinder",
+    ],
+    cflags: ["-DLOG_TAG=\"QdcmAlgo\""],
+}
+
+// ---------------------------------------------------------------------------
+// 4. libsdm-color.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsdm-color_yasvara",
+    stem: "libsdm-color",
+    overrides: ["libsdm-color"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libsdm_color"],
+    export_include_dirs: ["libsdm_color"],
+    header_libs: ["display_headers"],
+    srcs: ["libsdm_color/sdm_color_mgr.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libbinder",
+        "libutils",
+        "libdisplaydebug",
+        "libtinyxml2_1",
+        "libsdmutils",
+    ],
+    cflags: ["-DLOG_TAG=\"SDM-Color\""],
+}
+
+// ---------------------------------------------------------------------------
+// 5. libdisp-aba.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdisp-aba_yasvara",
+    stem: "libdisp-aba",
+    overrides: ["libdisp-aba"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libdisp_aba"],
+    export_include_dirs: ["libdisp_aba"],
+    srcs: ["libdisp_aba/disp_aba.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: ["-DLOG_TAG=\"DispABA\""],
+}
+
+// ---------------------------------------------------------------------------
+// 6. libdemura_oem_plugin.so (vendor/lib64)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdemura_oem_plugin_yasvara",
+    stem: "libdemura_oem_plugin",
+    overrides: ["libdemura_oem_plugin"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["libdemura_oem_plugin"],
+    header_libs: ["display_headers"],
+    srcs: ["libdemura_oem_plugin/demura_oem_plugin.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "libdisplaydebug",
+    ],
+    cflags: ["-DLOG_TAG=\"DemuraOemPlugin\""],
+}
+
+// ---------------------------------------------------------------------------
+// 7. qdcmss (vendor/bin/qdcmss)
+// ---------------------------------------------------------------------------
+cc_binary {
+    name: "qdcmss_yasvara",
+    stem: "qdcmss",
+    overrides: ["qdcmss"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    local_include_dirs: ["qdcmss"],
+    header_libs: ["display_headers"],
+    srcs: ["qdcmss/qdcmss_main.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "libcutils",
+        "libutils",
+        "libqservice",
+        "libsdmutils",
+        "libbinder",
+        "liblog",
+    ],
+    cflags: ["-DLOG_TAG=\"QDCMSocketService\""],
+}
+
+// ---------------------------------------------------------------------------
+// 8. vendor.qti.hardware.display.color-service (vendor/bin/hw)
+// ---------------------------------------------------------------------------
+cc_binary {
+    name: "vendor.qti.hardware.display.color-service_yasvara",
+    stem: "vendor.qti.hardware.display.color-service",
+    overrides: ["vendor.qti.hardware.display.color-service"],
+    defaults: ["yasvara_display_color_cc_defaults"],
+    relative_install_path: "hw",
+    local_include_dirs: ["color_service"],
+    header_libs: ["display_headers"],
+    srcs: ["color_service/color_service_main.cpp"],
+    static_libs: ["libyasvara_display_color_rs"],
+    shared_libs: [
+        "vendor.qti.hardware.display.color-V1-ndk",
+        "vendor.qti.hardware.display.postproc-V1-ndk",
+        "liblog",
+        "libutils",
+        "libcutils",
+        "libbase",
+        "libbinder",
+        "libbinder_ndk",
+        "libsdm-disp-vndapis",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"DisplayColor\"",
+        "-DYASVARA_HAS_BINDER_NDK",
+        "-DYASVARA_HAS_AIDL_COLOR_NDK",
+    ],
+}

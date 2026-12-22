@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library {
+    name: "libyasvara_qtee_neon",
+    crate_name: "yasvara_qtee_neon",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    srcs: ["rust/src/neon.rs"],
+}
+
+rust_binary {
+    name: "minkipcbinder_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "vendor.qti.hardware.minkipcbinder@1.0-service",
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: ["vendor.qti.hardware.minkipcbinder@1.0-service"],
+    srcs: ["rust/src/minkipcbinder_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    shared_libs: [
+        "libminkipcbinder_vendor",
+        "libminksocket_vendor",
+        "liblog",
+    ],
+}
+
+rust_binary {
+    name: "qseecom_service_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "vendor.qti.hardware.qseecom@1.0-service",
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: ["vendor.qti.hardware.qseecom@1.0-service"],
+    srcs: ["rust/src/qseecom_service_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libQSEEComAPI",
+        "liblog",
+    ],
+}
+
+rust_binary {
+    name: "gatekeeper_service_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "android.hardware.gatekeeper-service-qti",
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: ["android.hardware.gatekeeper-service-qti"],
+    srcs: ["rust/src/gatekeeper_service_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libkeymasterdeviceutils",
+        "liblog",
+    ],
+}
+
+cc_library_static {
+    name: "libfec_vndbinder_shim",
+    vendor: true,
+    srcs: ["cpp/fec_vndbinder.cpp"],
+    shared_libs: [
+        "libbinder",
+        "libutils",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+    ],
+}
+
+rust_binary {
+    name: "feature_enabler_client_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "feature_enabler_client",
+    vendor: true,
+    overrides: ["feature_enabler_client"],
+    srcs: ["rust/src/feature_enabler_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    static_libs: [
+        "libfec_vndbinder_shim",
+    ],
+    shared_libs: [
+        "libbinder",
+        "libutils",
+        "libc++",
+        "libdrm",
+        "libminkdescriptor",
+        "libQSEEComAPI",
+        "liblog",
+    ],
+}
+
+cc_library_static {
+    name: "libkeymint_shim",
+    vendor: true,
+    srcs: ["cpp/keymint_shim.cpp"],
+    shared_libs: [
+        "libbinder_ndk",
+        "libqtikeymint",
+        "liblog",
+    ],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+    ],
+}
+
+rust_binary {
+    name: "keymint_service_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "android.hardware.security.keymint-service-qti",
+    vendor: true,
+    relative_install_path: "hw",
+    overrides: ["android.hardware.security.keymint-service-qti"],
+    srcs: ["rust/src/keymint_service_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    static_libs: [
+        "libkeymint_shim",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "libqtikeymint",
+        "libc++",
+        "liblog",
+    ],
+}
+
+rust_binary {
+    name: "qseecomd_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "qseecomd",
+    vendor: true,
+    overrides: ["qseecomd"],
+    srcs: ["rust/src/qseecomd_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    shared_libs: [
+        "libminkdescriptor",
+        "libcutils",
+        "liblog",
+    ],
+}
+
+rust_binary {
+    name: "ssgtzd_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "ssgtzd",
+    vendor: true,
+    overrides: ["ssgtzd"],
+    srcs: ["rust/src/ssgtzd_main.rs"],
+    rustlibs: [
+        "liblibc",
+        "libyasvara_qtee_neon",
+    ],
+    shared_libs: [
+        "libminkdescriptor",
+        "libminksocket_vendor",
+        "libqrtr",
+        "libqmi_csi",
+        "libqmi_cci",
+        "libqmi_common_so",
+        "libcutils",
+        "liblog",
+    ],
+}

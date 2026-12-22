@@ -1,0 +1,100 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+rust_ffi_static {
+    name: "libyasvara_avc_rs",
+    crate_name: "yasvara_avc_rs",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    vendor: true,
+    arch: {
+        arm64: {
+            // Baseline ARMv8-A NEON only — strictly 0 SVE/SVE2 on SM8735.
+            flags: ["-C", "target-feature=-sve,-sve2"],
+        },
+    },
+}
+
+rust_test_host {
+    name: "libcodec2_yasvara_avc_rs_test",
+    crate_name: "yasvara_avc_rs",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+}
+
+cc_library_shared {
+    name: "libcodec2_yasvara_v4l2_avc",
+    vendor: true,
+    srcs: [
+        "C2YasvaraV4l2AvcDecoder.cpp",
+        "C2YasvaraAvcComponentStore.cpp",
+    ],
+    local_include_dirs: [
+        "include",
+    ],
+    static_libs: [
+        "libyasvara_avc_rs",
+    ],
+    shared_libs: [
+        "libbase",
+        "libcodec2",
+        "libcodec2_soft_common",
+        "libcodec2_vndk",
+        "libcutils",
+        "liblog",
+        "libstagefright_foundation",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+        "-Wno-unused-parameter",
+    ],
+    lto: {
+        never: true,
+    },
+    arch: {
+        arm64: {
+            cflags: [
+                "-mcpu=cortex-a720+nosve+nosve2",
+            ],
+        },
+    },
+}
+
+cc_binary {
+    name: "vendor.yasvara.media.c2video-service",
+    vendor: true,
+    relative_install_path: "hw",
+    init_rc: ["vendor.yasvara.media.c2video-service.rc"],
+    vintf_fragments: ["vendor.yasvara.media.c2video-service.xml"],
+    defaults: [
+        "libcodec2-aidl-defaults",
+    ],
+    srcs: [
+        "service.cpp",
+    ],
+    shared_libs: [
+        "libbase",
+        "libbinder_ndk",
+        "libcodec2",
+        "libcodec2_vndk",
+        "libcodec2_yasvara_v4l2_avc",
+        "liblog",
+        "libutils",
+    ],
+    cflags: [
+        "-Wall",
+        "-Werror",
+    ],
+    lto: {
+        never: true,
+    },
+    arch: {
+        arm64: {
+            cflags: [
+                "-mcpu=cortex-a720+nosve+nosve2",
+            ],
+        },
+    },
+}

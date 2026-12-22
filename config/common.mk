@@ -112,9 +112,10 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     frameworks/base/data/keyboards/Vendor_045e_Product_028e.kl:$(TARGET_COPY_OUT_PRODUCT)/usr/keylayout/Vendor_045e_Product_0719.kl
 
-# Component overrides (disable GMS OTA nag UI)
+# Component overrides (disable GMS OTA nag UI) & dynamic privacy policy
 PRODUCT_PACKAGES += \
-    yasvara-component-overrides.xml
+    yasvara-component-overrides.xml \
+    yasvara-privacy-policy.json
 
 # Enforce privapp-permissions whitelist
 PRODUCT_PRODUCT_PROPERTIES += \
@@ -264,11 +265,13 @@ $(call inherit-product, vendor/yasvara/pantau/yasvara_pantau.mk)
 $(call inherit-product, vendor/yasvara/padat/yasvara_padat.mk)
 $(call inherit-product, vendor/yasvara/pasang/yasvara_pasang.mk)
 $(call inherit-product, vendor/yasvara/resik/yasvara_resik.mk)
+$(call inherit-product, vendor/yasvara/unduh/yasvara_unduh.mk)
 $(call inherit-product, vendor/yasvara/root/yasvara_root.mk)
 
-# Root-side KeyMint TA exchange used by Laras' RKP keybox renewal.
+# Root-side KeyMint TA exchange used by Laras' RKP keybox renewal, and Saring browser MITM proxy.
 PRODUCT_PACKAGES += \
-    rkp_ta
+    rkp_ta \
+    saring_proxy
 
 -include vendor/lineage-priv/keys/keys.mk
 -include vendor/yasvara-priv/keys/keys.mk

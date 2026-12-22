@@ -100,13 +100,16 @@ void engine_shutdown(void* context)
 //-----------------------------------------------------------------------------
 {
   EngineContext* engineContext = (EngineContext*)context;
+  if (!engineContext) {
+    return;
+  }
   EGL(eglMakeCurrent(engineContext->eglDisplay, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
   EGL(eglDestroySurface(engineContext->eglDisplay, engineContext->eglSurface));
   EGL(eglDestroyContext(engineContext->eglDisplay, engineContext->eglContext));
-  EGL(eglTerminate(engineContext->eglDisplay));
   engineContext->eglDisplay = EGL_NO_DISPLAY;
   engineContext->eglContext = EGL_NO_CONTEXT;
   engineContext->eglSurface = EGL_NO_SURFACE;
+  delete engineContext;
 }
 
 //-----------------------------------------------------------------------------
@@ -227,6 +230,7 @@ void WaitOnNativeFence(int fd)
 
     if (sync == EGL_NO_SYNC_KHR) {
       ALOGE("%s - Failed to Create sync from source fd", __FUNCTION__);
+      close(fd);
     } else {
       // the gpu will wait for this sync - not this cpu thread.
       EGL(eglWaitSyncKHR(eglGetCurrentDisplay(), sync, 0));
@@ -306,7 +310,6 @@ int engine_blit(int srcFenceFd)
   GL(glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, fullscreen_vertices));
   GL(glDrawArrays(GL_TRIANGLES, 0, 3));
   fd = CreateNativeFence();
-  GL(glFlush());
   return fd;
 }
 

@@ -20,6 +20,8 @@ import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
+import org.yasvara.kait.impl.hooks.KaitDirectHook;
+
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -75,6 +77,9 @@ public final class KetikHookEntry implements IXposedHookLoadPackage {
     // Auto-probed handler enum values (0 = not yet probed, -1 = probe failed).
     private static volatile int sServerHandlerId = 0;
     private static final ThreadLocal<Integer> sProbeOverride = new ThreadLocal<>();
+
+    // Active KaitDirectHook handle for instance FlagManager.createFlag (calls @FastNative backup).
+    private static volatile KaitDirectHook.DirectHookHandle sFlagCreateHandle;
 
     /**
      * Flags declared via {@code adfk.n(name, false)} (immutable {@code adfd}) that should always
@@ -148,12 +153,64 @@ public final class KetikHookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    public static Object hookFlagCreate(
+            Object self, Class<?> cls, String name, Object defaultVal, boolean mutable) {
+        boolean effectiveMutable = mutable;
+        if (!effectiveMutable
+                && name != null
+                && (sManagedKeys.contains(name) || ALWAYS_MUTABLE_FLAGS.contains(name))) {
+            effectiveMutable = true;
+            Log.i(TAG, "Promoted immutable flag to mutable: " + name);
+        }
+        return sFlagCreateHandle.invokeDirect(
+                self, new Object[] { cls, name, defaultVal, effectiveMutable });
+    }
+
+    public static Object backupFlagCreate(
+            Object self, Class<?> cls, String name, Object defaultVal, boolean mutable) {
+        return null;
+    }
+
+    public static int hookGenAiRoute() {
+        final Integer probe = sProbeOverride.get();
+        if (probe != null) {
+            return probe;
+        }
+        final int orig = backupGenAiRoute();
+        if (!sWritingToolsManaged) return orig;
+        if (hasActiveNonServerHandler()) return orig;
+
+        int serverId = sServerHandlerId;
+        if (serverId == 0) {
+            serverId = probeServerHandlerId(orig);
+        }
+        return (serverId > 0 && orig != serverId) ? serverId : orig;
+    }
+
+    public static int backupGenAiRoute() {
+        return 0;
+    }
+
     private static void installFlagManagerHook(
             ClassLoader cl, DexFingerprinter.Resolved r) {
         try {
             final Class<?> fmClass = cl.loadClass(r.flagManagerClass);
             final Method create = fmClass.getDeclaredMethod(
                     r.createFlagMethod, Class.class, String.class, Object.class, boolean.class);
+            try {
+                final Method hook = KetikHookEntry.class.getDeclaredMethod(
+                        "hookFlagCreate",
+                        Object.class, Class.class, String.class, Object.class, boolean.class);
+                final Method backup = KetikHookEntry.class.getDeclaredMethod(
+                        "backupFlagCreate",
+                        Object.class, Class.class, String.class, Object.class, boolean.class);
+                sFlagCreateHandle = KaitDirectHook.install(create, hook, backup);
+                Log.i(TAG, "Direct-hooked FlagManager: "
+                        + r.flagManagerClass + "." + r.createFlagMethod);
+                return;
+            } catch (Throwable directErr) {
+                Log.w(TAG, "KaitDirectHook unavailable for FlagManager, falling back", directErr);
+            }
             XposedBridge.hookMethod(create, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -203,6 +260,17 @@ public final class KetikHookEntry implements IXposedHookLoadPackage {
 
             if (r.serverGenAiClass != null) {
                 bindServerGenAi(cl, r.serverGenAiClass);
+            }
+
+            try {
+                final Method hook = KetikHookEntry.class.getDeclaredMethod("hookGenAiRoute");
+                final Method backup = KetikHookEntry.class.getDeclaredMethod("backupGenAiRoute");
+                KaitDirectHook.install(getter, hook, backup);
+                Log.i(TAG, "Direct-hooked GenAi handler getter: "
+                        + r.proofreadTagClass + "." + r.handlerGetterMethod);
+                return;
+            } catch (Throwable directErr) {
+                Log.w(TAG, "KaitDirectHook unavailable for GenAi route, falling back", directErr);
             }
 
             XposedBridge.hookMethod(getter, new XC_MethodHook() {

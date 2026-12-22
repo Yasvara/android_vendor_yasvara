@@ -1,0 +1,6 @@
+[target.aarch64-linux-android]
+linker = "/opt/android-sdk/ndk/30.0.14904198/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
+rustflags = [
+    "-C", "target-cpu=cortex-a720",
+    "-C", "target-feature=+neon,+crc,+lse,+dotprod,+fp16,+i8mm,+bf16,+aes,+sha2,+sha3,-sve,-sve2",
+]

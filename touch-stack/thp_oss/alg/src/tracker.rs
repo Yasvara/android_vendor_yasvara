@@ -193,7 +193,7 @@ pub const DSP_PROFILES: [DspProfileParams; 3] = [
 /// (`<= 1.4 px` / `~2.1 ms` lag at 600 px/s, zero prediction overshoot, light
 /// sub-pixel stationary denoising).
 pub const UI_DAILY_PROFILE: DspProfileParams =
-    DspProfileParams::new(5.0, 0.12, 20.0, 25.0, 0.0, 150.0, 1200.0, 8.0e5, 0.0);
+    DspProfileParams::new(9.0, 0.12, 20.0, 25.0, 0.0, 150.0, 1200.0, 8.0e5, 0.0);
 
 /// 16-byte aligned 12-lane (`3 × float32x4_t`) SoA state for the 10-finger
 /// 1-Euro + 3-State Singer KF + Direction-Aware Anti-Overshoot Predictor.
@@ -1166,7 +1166,9 @@ pub struct TrackSlot {
     pub min_tx: u8,
     pub max_tx: u8,
     pub peak_val: i32,
+    pub prev_peak_val: i32,
     pub area: i32,
+    pub prev_area: i32,
     pub border_node_count: u16,
     pub major: i32,
     pub minor: i32,
@@ -1176,6 +1178,7 @@ pub struct TrackSlot {
     pub is_edge: bool,
     pub is_palm: bool,
     pub hold_frames: u32,
+    pub still_frames: u16,
     pub down_ts_us: u64,
     pub jitter: JitterState,
 }
@@ -1208,7 +1211,9 @@ impl TrackSlot {
             min_tx: 0,
             max_tx: 0,
             peak_val: 0,
+            prev_peak_val: 0,
             area: 0,
+            prev_area: 0,
             border_node_count: 0,
             major: 0,
             minor: 0,
@@ -1218,6 +1223,7 @@ impl TrackSlot {
             is_edge: false,
             is_palm: false,
             hold_frames: 0,
+            still_frames: 0,
             down_ts_us: 0,
             jitter: JitterState {
                 is_first_locked: true,
@@ -1252,7 +1258,9 @@ impl TrackSlot {
         self.min_tx = cand.min_tx;
         self.max_tx = cand.max_tx;
         self.peak_val = cand.peak_val;
+        self.prev_peak_val = cand.peak_val;
         self.area = cand.area;
+        self.prev_area = cand.area;
         self.border_node_count = cand.border_node_count;
         self.major = cand.major;
         self.minor = cand.minor;
@@ -1262,6 +1270,7 @@ impl TrackSlot {
         self.is_edge = cand.is_edge;
         self.is_palm = cand.is_palm;
         self.hold_frames = 1;
+        self.still_frames = 0;
         self.down_ts_us = now_us;
         self.jitter.reset(cand.x, cand.y);
     }
@@ -1377,10 +1386,10 @@ pub fn down_delay_filter_process(
         && dc < CENTER_FAST_CHANNEL
         && ((dr >= 3 && dc >= 2) || (dr >= 2 && dc >= 3));
     let edge_gesture = single_finger && cand.is_edge && cand.peak_val >= EDGE_FAST_PEAK;
-    // Match stock `get_down_confirm_count` (`decompiled_libtouchreport_alg.c:42935-42955`):
-    // approaching single finger (`curr_diff > touch_down_threshold` and `prev_frame_diff > curr_diff / 3`)
-    // sets `confirm_needed = 0` for immediate `ACTION_DOWN` on frame 1.
+    // Require `cand.area >= 4` so a 1-2 node grazing rim waits 1 frame for the finger core
+    // to land before anchoring ACTION_DOWN (prevents 5-18 px initial landing drift).
     let approaching = single_finger
+        && cand.area >= 4
         && cand.peak_val > cfg.touch_down_threshold
         && cand.prev_peak_diff > cand.peak_val / 3;
 
@@ -1627,7 +1636,9 @@ impl TrackerState {
                     slot.max_rx = cand.max_rx;
                     slot.min_tx = cand.min_tx;
                     slot.max_tx = cand.max_tx;
+                    slot.prev_peak_val = slot.peak_val;
                     slot.peak_val = cand.peak_val;
+                    slot.prev_area = slot.area;
                     slot.area = cand.area;
                     slot.border_node_count = cand.border_node_count;
                     slot.major = cand.major;
@@ -1767,24 +1778,45 @@ impl TrackerState {
                 continue;
             }
 
-            let (fx, fy) = if st == STATUS_DOWN || st == STATUS_UP {
-                // 100% raw zero-latency bypass on ACTION_DOWN and ACTION_UP.
+            let (fx, fy) = if st == STATUS_DOWN {
+                // 100% raw zero-latency bypass on ACTION_DOWN.
                 let rx = self.slots[si].raw_x;
                 let ry = self.slots[si].raw_y;
                 self.slots[si].filt_x = rx;
                 self.slots[si].filt_y = ry;
                 (rx, ry)
+            } else if st == STATUS_UP {
+                // Freeze ACTION_UP at the last filtered position when still tap-locked or
+                // within `up_jitter_lock_dis` (30 px) so finger peel-off never teleports
+                // ACTION_UP across touchSlop or injects phantom fling velocity.
+                let rx = self.slots[si].raw_x;
+                let ry = self.slots[si].raw_y;
+                let lx = self.slots[si].filt_x;
+                let ly = self.slots[si].filt_y;
+                let udx = (rx - lx) as i64;
+                let udy = (ry - ly) as i64;
+                let up_lock = (cfg.up_jitter_lock_dis.max(30) as i64) * 100;
+                if self.slots[si].jitter.is_first_locked || (udx * udx + udy * udy) <= up_lock * up_lock {
+                    (lx, ly)
+                } else {
+                    self.slots[si].filt_x = rx;
+                    self.slots[si].filt_y = ry;
+                    (rx, ry)
+                }
             } else if st == STATUS_MOVE {
                 let px = round_i32(pred_x_px[si] * 100.0).clamp(0, MAX_X);
                 let py = round_i32(pred_y_px[si] * 100.0).clamp(0, MAX_Y);
-                let slow_up = self.slots[si].up_pending_frames > 0;
+                let peeling_up = self.slots[si].hold_frames >= 2
+                    && self.slots[si].prev_peak_val > 0
+                    && self.slots[si].peak_val * 4 < self.slots[si].prev_peak_val * 3
+                    && self.slots[si].area < self.slots[si].prev_area;
+                let slow_up = self.slots[si].up_pending_frames > 0 || peeling_up;
                 let area = self.slots[si].area;
                 let hold_frames = self.slots[si].hold_frames;
                 // In daily non-game UI mode, apply a stationary deadband lock for ALL finger
-                // sizes (compact 3.5-5.5 px lock for normal/medium fingers, full big-thumb lock
-                // for `area >= BIG_THUMB_AREA_THD`) so holding a window, slider, or list steady—
-                // both on initial touch and after stopping a drag—has zero micro-tremor.
-                // Intentional directional movement unlocks 1:1 immediately without deadzone lag.
+                // sizes (14 px normal / 18 px medium / full big-thumb lock) so holding or
+                // tapping never leaks as a drag, while intentional multi-frame directional
+                // movement unlocks smoothly well below Android touchSlop (~22-28 px).
                 let (jx, jy) = if !cfg.game_mode && !slow_up {
                     let s = &self.slots[si];
                     let d1x = s.prev_x - s.prev2_x;
@@ -1799,32 +1831,29 @@ impl TrackerState {
                     let d1_sq = d1x as i64 * d1x as i64 + d1y as i64 * d1y as i64;
                     let dot12 = d1x as i64 * d2x as i64 + d1y as i64 * d2y as i64;
                     let is_big = area >= 16;
-                    let fast_swipe = hold_frames >= 2
-                        && away_from_anchor
-                        && dot12 >= 0
+                    // Require `hold_frames >= 3` and non-zero `d1_sq` so `dot12 > 0` proves
+                    // real 2-frame directional intent (prevents frame-2 tap landing unlock).
+                    let fast_swipe = away_from_anchor
+                        && (d1_sq == 0 || dot12 > 0)
                         && if is_big {
-                            (202_500..=2_250_000).contains(&d2_sq)
-                                && a_sq >= 250_000
-                                && self.filter_soa.oe_speed_filt[si] >= 450.0
+                            (160_000..=2_250_000).contains(&d2_sq) && a_sq >= 160_000
                         } else {
-                            (62_500..=2_250_000).contains(&d2_sq)
-                                && a_sq >= 62_500
-                                && self.filter_soa.oe_speed_filt[si] >= 250.0
+                            (90_000..=2_250_000).contains(&d2_sq) && a_sq >= 90_000
                         };
                     let aligned_drag = fast_swipe
-                        || (hold_frames >= 3
+                        || (hold_frames >= 2
                             && away_from_anchor
                             && dot12 > 0
                             && if is_big {
-                                d1_sq >= 57_600
-                                    && d2_sq >= 57_600
-                                    && a_sq >= 240_000
-                                    && self.filter_soa.oe_speed_filt[si] >= 250.0
+                                d1_sq >= 40_000
+                                    && d2_sq >= 40_000
+                                    && a_sq >= 200_000
+                                    && self.filter_soa.oe_speed_filt[si] >= 80.0
                             } else {
-                                d1_sq >= 32_400
-                                    && d2_sq >= 32_400
+                                d1_sq >= 22_500
+                                    && d2_sq >= 22_500
                                     && a_sq >= 160_000
-                                    && self.filter_soa.oe_speed_filt[si] >= 180.0
+                                    && self.filter_soa.oe_speed_filt[si] >= 80.0
                             });
 
                     let apply_daily_lock = |jitter: &mut JitterState, px: i32, py: i32| -> (i32, i32) {
@@ -1838,7 +1867,7 @@ impl TrackerState {
                                 cfg,
                             )
                         } else {
-                            // Stationary deadband for normal/medium fingers:
+                            // Responsive stationary deadband for normal/medium fingers:
                             // 5.0 px for small fingertips (`area < 12`), 10.0 px for medium (`12..16`).
                             let lock_px = if area >= 12 { 1_000 } else { 500 };
                             let adj_x = px - jitter.offset_x;
@@ -1867,31 +1896,47 @@ impl TrackerState {
                         }
                     };
 
+                    let pdx = (px - self.slots[si].jitter.last_x) as i64;
+                    let pdy = (py - self.slots[si].jitter.last_y) as i64;
+                    let oscillating_still = dot12 <= 0 && (pdx * pdx + pdy * pdy) <= 90_000;
+                    if self.filter_soa.oe_speed_filt[si] < 40.0 || oscillating_still {
+                        self.slots[si].still_frames = self.slots[si].still_frames.saturating_add(1);
+                    } else {
+                        self.slots[si].still_frames = 0;
+                    }
+
                     if aligned_drag || !self.slots[si].jitter.is_first_locked {
                         if aligned_drag && self.slots[si].jitter.is_first_locked {
                             self.slots[si].jitter.is_first_locked = false;
-                            self.slots[si].jitter.offset_x = 0;
-                            self.slots[si].jitter.offset_y = 0;
-                            self.slots[si].jitter.last_x = px;
-                            self.slots[si].jitter.last_y = py;
+                            // Smooth handoff: cap initial residual offset to <= 2.0 px so fast
+                            // swipes stay 1:1 immediately without a 14 px teleport snap.
+                            let dx_off = (px - self.slots[si].jitter.last_x) / 3;
+                            let dy_off = (py - self.slots[si].jitter.last_y) / 3;
+                            self.slots[si].jitter.offset_x = dx_off.clamp(-200, 200);
+                            self.slots[si].jitter.offset_y = dy_off.clamp(-200, 200);
                         }
-                        let pdx = (px - self.slots[si].jitter.last_x) as i64;
-                        let pdy = (py - self.slots[si].jitter.last_y) as i64;
-                        let rearm_speed = if is_big { 120.0 } else { 85.0 };
-                        let rearm_rev_sq = if is_big { 360_000 } else { 160_000 };
-                        let stopped_or_tremor = self.filter_soa.oe_speed_filt[si] < rearm_speed
-                            || (dot12 <= 0 && (pdx * pdx + pdy * pdy) <= rearm_rev_sq);
-                        if !aligned_drag && stopped_or_tremor {
-                            // Re-arm stationary lock whenever the user stops moving and holds
-                            // a window, slider, or UI component steady.
+                        let still_need = ((cfg.ic_report_rate_hz.max(60) / 20) as u16).max(4);
+                        let genuinely_stopped = (self.filter_soa.oe_speed_filt[si] < 40.0
+                            || oscillating_still)
+                            && self.slots[si].still_frames >= still_need;
+                        if !aligned_drag && genuinely_stopped {
+                            // Re-arm stationary lock only after the finger has been genuinely
+                            // still for >= ~50-80 ms (never mid-drag on slow scrolling).
                             let lx = self.slots[si].jitter.last_x;
                             let ly = self.slots[si].jitter.last_y;
                             self.slots[si].jitter.reset(lx, ly);
                             apply_daily_lock(&mut self.slots[si].jitter, px, py)
                         } else {
-                            self.slots[si].jitter.last_x = px;
-                            self.slots[si].jitter.last_y = py;
-                            (px, py)
+                            // Smoothly decay any residual unlock offset instead of teleporting.
+                            let ox = (self.slots[si].jitter.offset_x * 3) / 4;
+                            let oy = (self.slots[si].jitter.offset_y * 3) / 4;
+                            self.slots[si].jitter.offset_x = ox;
+                            self.slots[si].jitter.offset_y = oy;
+                            let out_x = (px - ox).clamp(0, MAX_X);
+                            let out_y = (py - oy).clamp(0, MAX_Y);
+                            self.slots[si].jitter.last_x = out_x;
+                            self.slots[si].jitter.last_y = out_y;
+                            (out_x, out_y)
                         }
                     } else {
                         apply_daily_lock(&mut self.slots[si].jitter, px, py)

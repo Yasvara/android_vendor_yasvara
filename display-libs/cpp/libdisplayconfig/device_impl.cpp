@@ -179,6 +179,9 @@ ConfigInterface* DeviceImpl::DeviceClientContext::GetDeviceConfigIntf() {
 
 void DeviceImpl::DeviceClientContext::NotifyCWBBufferDone(int32_t error,
                                                           const native_handle_t *buffer) {
+  if (!callback_) {
+    return;
+  }
   ByteStream output_params;
   HandleStream output_handles;
   std::vector<hidl_handle> handles;
@@ -195,6 +198,9 @@ void DeviceImpl::DeviceClientContext::NotifyCWBBufferDone(int32_t error,
 
 void DeviceImpl::DeviceClientContext::NotifyQsyncChange(bool qsync_enabled, int32_t refresh_rate,
                                                         int32_t qsync_refresh_rate) {
+  if (!callback_) {
+    return;
+  }
   struct QsyncCallbackParams data = {qsync_enabled, refresh_rate, qsync_refresh_rate};
   ByteStream output_params;
 
@@ -207,6 +213,9 @@ void DeviceImpl::DeviceClientContext::NotifyQsyncChange(bool qsync_enabled, int3
 }
 
 void DeviceImpl::DeviceClientContext::NotifyIdleStatus(bool is_idle) {
+  if (!callback_) {
+    return;
+  }
   bool data = {is_idle};
   ByteStream output_params;
 
@@ -418,6 +427,7 @@ void DeviceImpl::DeviceClientContext::ParseGetHdrCapabilities(const ByteStream &
     output_params.setToExternal(reinterpret_cast<uint8_t*>(data_output), sizeof(int32_t) *
                                 hdr_caps.supported_hdr_types.size() + 3 * sizeof(float));
     _hidl_cb(error, output_params, {});
+    free(data_output);
   }
   else {
     _hidl_cb(-EINVAL, {}, {});
@@ -666,6 +676,7 @@ void DeviceImpl::DeviceClientContext::ParseGetSupportedDsiBitclks(const ByteStre
   output_params.setToExternal(reinterpret_cast<uint8_t*>(bit_clks_data),
                               sizeof(uint64_t) * bit_clks.size());
   _hidl_cb(error, output_params, {});
+  free(bit_clks_data);
 }
 
 void DeviceImpl::DeviceClientContext::ParseGetDsiClk(const ByteStream &input_params,
@@ -846,6 +857,7 @@ void DeviceImpl::DeviceClientContext::ParseGetSupportedDisplayRefreshRates(
     output_params.setToExternal(reinterpret_cast<uint8_t *>(refresh_rates_data),
                                 sizeof(uint32_t) * refresh_rates.size());
     _hidl_cb(error, output_params, {});
+    free(refresh_rates_data);
   } else {
     _hidl_cb(-EINVAL, {}, {});
   }
@@ -909,6 +921,9 @@ Return<void> DeviceImpl::perform(uint64_t client_handle, uint32_t op_code,
     std::lock_guard<std::recursive_mutex> lock(death_service_mutex_);
     for (auto& pending_client_handle : pending_display_config_) {
       auto itr = display_config_map_.find(pending_client_handle);
+      if (itr == display_config_map_.end()) {
+        continue;
+      }
       std::shared_ptr<DeviceClientContext> pending_client = itr->second;
       if (pending_client != NULL) {
         ConfigInterface *pending_intf = pending_client->GetDeviceConfigIntf();

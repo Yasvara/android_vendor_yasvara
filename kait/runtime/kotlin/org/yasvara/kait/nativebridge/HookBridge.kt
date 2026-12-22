@@ -116,6 +116,54 @@ object HookBridge {
     @JvmStatic @FastNative external fun setTrusted(cookie: Any?): Boolean
 
     /**
+     * Direct @FastNative backup ArtMethod invokers registered straight onto `libart.so`
+     * (`KaitArtOps` ABI v3), bypassing `Method.invoke`, reflection checks, and
+     * `InvocationTargetException` wrapping.
+     */
+    @JvmStatic
+    @FastNative
+    external fun invokeBackup0(backupArtMethod: Long, thisObject: Any?): Any?
+
+    @JvmStatic
+    @FastNative
+    external fun invokeBackup1(backupArtMethod: Long, thisObject: Any?, arg0: Any?): Any?
+
+    @JvmStatic
+    @FastNative
+    external fun invokeBackup2(
+        backupArtMethod: Long,
+        thisObject: Any?,
+        arg0: Any?,
+        arg1: Any?,
+    ): Any?
+
+    @JvmStatic
+    @FastNative
+    external fun invokeBackupDirect(
+        backupArtMethod: Long,
+        thisObject: Any?,
+        args: Array<Any?>?,
+    ): Any?
+
+    /**
+     * Typed direct hook for Yasvara-internal modules: redirects [target] straight to static [hook]
+     * via `art_quick_kait_trampoline` without `libkait_dex`, `Chain`, `ThreadLocal`, or boxing.
+     *
+     * [hook] and [backup] must be `@JvmStatic` with identical DEX shorty to [target] (prefixed
+     * with receiver `Object` for instance targets). For static targets, [hook] can call [backup]
+     * directly via `invoke-static`; for instance targets, call [invokeBackup0]/[invokeBackup1]/
+     * [invokeBackup2]/[invokeBackupDirect] using the returned `backupArtMethod` pointer.
+     *
+     * Returns the raw backup `ArtMethod*` (> 0) on success, or `0L` on failure/signature mismatch.
+     */
+    @JvmStatic
+    external fun hookDirect(target: Executable, hook: Method, backup: Method): Long
+
+    /** Restores a direct hook previously installed by [hookDirect]. */
+    @JvmStatic
+    external fun unhookDirect(target: Executable, backup: Method): Boolean
+
+    /**
      * Clears the final flag ART reads, so that reflection will write [field] again.
      *
      * Android 17 refuses every reflective write to a static final field however accessible the

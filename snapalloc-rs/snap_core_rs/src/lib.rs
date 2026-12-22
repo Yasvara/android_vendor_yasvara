@@ -624,7 +624,7 @@ pub fn validate_access_region(
     aligned_height: i32,
 ) -> bool {
     let any_neg = (left | top | right | bottom) < 0;
-    !any_neg && right <= aligned_width_px && bottom <= aligned_height
+    !any_neg && left <= right && top <= bottom && right <= aligned_width_px && bottom <= aligned_height
 }
 
 #[inline(always)]

@@ -165,6 +165,7 @@ class YasResourceProxy final : public sdm::ResourceInterface {
   YasHwCoreCaps cores_[kMaxCores] = {};
   YasPipeTable pipe_tables_[kMaxCores] = {};
   uint32_t ib_fudge_x100_[kMaxCores] = {};
+  uint32_t max_sde_clk_[kMaxCores] = {};
   bool ubwc_v4_[kMaxCores] = {};
   bool cac_supported_ = false;
   size_t core_count_ = 0;

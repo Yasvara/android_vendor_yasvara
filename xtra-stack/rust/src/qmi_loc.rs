@@ -17,13 +17,15 @@ static LOG: Logger = Logger::new("yasvara-xtra");
 
 const QMI_LOC_SERVICE_ID: u32 = 0x10;
 const QMI_LOC_REG_EVENTS_REQ_V02: u16 = 0x0021;
-const QMI_LOC_EVENT_INJECT_TIME_REQ_IND_V02: u16 = 0x0029;
-const QMI_LOC_EVENT_INJECT_PREDICTED_ORBITS_REQ_IND_V02: u16 = 0x002A;
-const QMI_LOC_INJECT_PREDICTED_ORBITS_DATA_V02: u16 = 0x0034;
+const QMI_LOC_EVENT_INJECT_TIME_REQ_IND_V02: u16 = 0x0028;
+const QMI_LOC_EVENT_INJECT_PREDICTED_ORBITS_REQ_IND_V02: u16 = 0x0029;
+// SM8735+ modems reject legacy QMI_LOC_INJECT_PREDICTED_ORBITS_DATA_REQ_V02 (0x0035)
+// with QMI_ERR_NOT_SUPPORTED_V01 (0x005E); use QMI_LOC_INJECT_XTRA_DATA_REQ/IND_V02 (0x00A7).
+const QMI_LOC_INJECT_PREDICTED_ORBITS_DATA_V02: u16 = 0x00A7;
 const QMI_LOC_INJECT_UTC_TIME_V02: u16 = 0x0038;
 
-const EVENT_MASK_INJECT_TIME_REQ: u64 = 1u64 << 5;
-const EVENT_MASK_INJECT_PREDICTED_ORBITS_REQ: u64 = 1u64 << 6;
+const EVENT_MASK_INJECT_TIME_REQ: u64 = 1u64 << 4;
+const EVENT_MASK_INJECT_PREDICTED_ORBITS_REQ: u64 = 1u64 << 5;
 
 const ORBITS_CHUNK_BYTES: usize = 1024;
 const ORBITS_FORMAT_XTRA: u32 = 0;
@@ -296,8 +298,12 @@ impl QmiLocClient {
                     LOG.info("QmiLoc: event registration succeeded");
                 }
             } else if hdr.msg_id == QMI_LOC_INJECT_PREDICTED_ORBITS_DATA_V02 {
-                if let Some((r, _)) = res {
+                if let Some((r, err)) = res {
                     if r != 0 && self.orbit_tx.active {
+                        LOG.warn(&format!(
+                            "QmiLoc: orbit chunk {}/{} RESP failed (result={} err=0x{:04x})",
+                            self.orbit_tx.current_part, self.orbit_tx.total_parts, r, err
+                        ));
                         self.orbit_tx.reset();
                         events.orbits_inject_done = true;
                         events.orbits_inject_ok = false;
@@ -321,6 +327,10 @@ impl QmiLocClient {
                         .map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
                         .unwrap_or(1);
                     if status != 0 {
+                        LOG.warn(&format!(
+                            "QmiLoc: orbit chunk {}/{} IND failed (status={})",
+                            self.orbit_tx.current_part, self.orbit_tx.total_parts, status
+                        ));
                         self.orbit_tx.reset();
                         events.orbits_inject_done = true;
                         events.orbits_inject_ok = false;

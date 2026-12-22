@@ -52,3 +52,11 @@
 # Resik lazy native storage intelligence & maintenance daemon.
 /(system_ext|system/system_ext)/bin/resikd        u:object_r:resikd_exec:s0
 /data/system/resik(/.*)?                          u:object_r:resik_data_file:s0
+
+# Unduh lazy native parallel HTTP/HTTPS + BitTorrent daemon.
+/(system_ext|system/system_ext)/bin/unduhd        u:object_r:unduhd_exec:s0
+/dev/socket/unduhd                                u:object_r:unduhd_socket:s0
+
+# Saring native HTTPS filtering & anti-popunder scriptlet proxy (runs in netd domain).
+/system/bin/saring_proxy                          u:object_r:netd_exec:s0
+/data/system/yasvara/saring(/.*)?                 u:object_r:yasvara_saring_data_file:s0

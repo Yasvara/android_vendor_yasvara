@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+on post-fs-data
+    mkdir /data/misc/unduh 0770 system media_rw
+
+# Native parallel HTTP/HTTPS + BitTorrent download daemon (`/system_ext/bin/unduhd`).
+# Resident in blocking accept() (0% idle CPU, <1 MiB RSS) so /dev/socket/unduhd is
+# immediately reachable by DownloadProvider, Chrome (YasvaraUnduhHook), and Laras.
+service unduhd /system_ext/bin/unduhd
+    class main
+    user system
+    group system inet media_rw ext_data_rw
+    socket unduhd stream 0666 system system

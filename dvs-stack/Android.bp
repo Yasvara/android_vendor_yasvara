@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (C) 2026 The Yasvara Project
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_binary {
+    name: "dvs-aidl-service_yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    stem: "dvs-aidl-service",
+    device_specific: true,
+    relative_install_path: "hw",
+    overrides: ["dvs-aidl-service"],
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "liblibc",
+    ],
+    shared_libs: [
+        "libbinder_ndk",
+        "liblog",
+    ],
+}

@@ -1,5 +1,6 @@
 service vendor.camera-provider /vendor/bin/hw/vendor.qti.camera.provider-service_64
     interface aidl android.hardware.camera.provider.ICameraProvider/vendor_qti/0
+    interface aidl vendor.xiaomi.hardware.aidlbgservice.IBGService/default
     interface aidl vendor.xiaomi.hardware.aon.IAlwaysOn/miaonservicehal
     interface aidl vendor.xiaomi.hardware.quickcamera.IQuickCameraService/default
     setenv DSP_LIBRARY_PATH /odm/lib/rfsa/adsp;/vendor/lib/rfsa/adsp/;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp
@@ -26,9 +27,3 @@ on boot
     chmod 0666 /data/vendor/camera/immunesystembigdata.day0.json
     chmod 0666 /data/vendor/camera/immunesystembigdata.day1.json
     chmod 0666 /data/vendor/camera/immunesystembigdata.day2.json
-
-on property:persist.sys.camera.provider_sleep=0
-    start vendor.camera-provider
-
-on property:sys.boot_completed=1 && property:persist.sys.camera.provider_sleep=0
-    start vendor.camera-provider

@@ -404,6 +404,7 @@ fn parse_iovec_tlv(raw: &[u8]) -> Option<Vec<RmtfsIovecEntry>> {
 fn validate_iovec_bounds(
     entry: RmtfsIovecEntry,
     partition_bytes: u64,
+    shm_phys_addr: u64,
     shm_size: usize,
 ) -> Option<(u64, usize, usize)> {
     let byte_len_u64 = (entry.num_sector as u64).checked_mul(SECTOR_SIZE)?;
@@ -413,7 +414,16 @@ fn validate_iovec_bounds(
     if partition_bytes > 0 && part_end > partition_bytes {
         return None;
     }
-    let shm_off = usize::try_from(entry.data_phy_addr_offset).ok()?;
+    // Qualcomm MPSS sends either a 0-based relative offset or an absolute
+    // physical address (shm_phys_addr + offset, e.g. SM8735 0xF1A00000 + off)
+    // in data_phy_addr_offset. Normalize absolute addresses against shm_phys_addr.
+    let raw_off = u64::from(entry.data_phy_addr_offset);
+    let rel_off_u64 = if shm_phys_addr != 0 && raw_off >= shm_phys_addr {
+        raw_off - shm_phys_addr
+    } else {
+        raw_off
+    };
+    let shm_off = usize::try_from(rel_off_u64).ok()?;
     let shm_end = shm_off.checked_add(byte_len)?;
     if shm_end > shm_size {
         return None;
@@ -697,14 +707,15 @@ impl RmtfsServer {
 
         let _wl = WakeLockGuard::acquire();
         let part_bytes = self.slots[slot_idx].partition_bytes;
+        let shm_phys = self.shm.phys_addr();
         let shm_size = self.shm.size();
 
         // Pre-validate every iovec entry before performing any I/O.
         for &e in &entries {
-            if validate_iovec_bounds(e, part_bytes, shm_size).is_none() {
+            if validate_iovec_bounds(e, part_bytes, shm_phys, shm_size).is_none() {
                 LOG.error(&format!(
-                    "RW_IOVEC bounds violation: caller={} sec={} num={} shm_off={} part={} shm={}",
-                    caller_id, e.sector_addr, e.num_sector, e.data_phy_addr_offset, part_bytes, shm_size
+                    "RW_IOVEC bounds violation: caller={} sec={} num={} shm_off={} phys=0x{:x} part={} shm={}",
+                    caller_id, e.sector_addr, e.num_sector, e.data_phy_addr_offset, shm_phys, part_bytes, shm_size
                 ));
                 self.slots[slot_idx].last_dev_error = 1;
                 self.send_qmi_err(peer, txn_id, QMI_RMTFS_RW_IOVEC_REQ, QMI_ERR_INVALID_ARG);
@@ -716,7 +727,7 @@ impl RmtfsServer {
         if let Some(file) = self.slots[slot_idx].file.as_ref() {
             for &e in &entries {
                 let Some((mut part_off, mut shm_off, mut rem)) =
-                    validate_iovec_bounds(e, part_bytes, shm_size)
+                    validate_iovec_bounds(e, part_bytes, shm_phys, shm_size)
                 else {
                     io_ok = false;
                     break;
@@ -994,8 +1005,30 @@ mod tests {
         let entries = parse_iovec_tlv(&raw).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(
-            validate_iovec_bounds(entries[0], 1024 * 1024, 65536),
+            validate_iovec_bounds(entries[0], 1024 * 1024, 0xF1A0_0000, 65536),
             Some((5120, 4096, 2048))
+        );
+
+        // SM8735 MPSS sends absolute physical address (shm_phys_addr + offset)
+        let phys_entry = RmtfsIovecEntry {
+            sector_addr: 1,
+            data_phy_addr_offset: 0xF1A0_0200,
+            num_sector: 1,
+        };
+        assert_eq!(
+            validate_iovec_bounds(phys_entry, 8 * 1024 * 1024, 0xF1A0_0000, 4 * 1024 * 1024),
+            Some((512, 512, 512))
+        );
+
+        // Out-of-bounds absolute physical address past shm_phys_addr + shm_size
+        let bad_phys = RmtfsIovecEntry {
+            sector_addr: 0,
+            data_phy_addr_offset: 0xF1E0_0000,
+            num_sector: 1,
+        };
+        assert_eq!(
+            validate_iovec_bounds(bad_phys, 8 * 1024 * 1024, 0xF1A0_0000, 4 * 1024 * 1024),
+            None
         );
 
         // Adversarial integer overflow: sector_addr * 512 or shm_off + len > shm_size
@@ -1004,14 +1037,20 @@ mod tests {
             data_phy_addr_offset: u32::MAX,
             num_sector: 2,
         };
-        assert_eq!(validate_iovec_bounds(bad_shm, 1024 * 1024, 65536), None);
+        assert_eq!(
+            validate_iovec_bounds(bad_shm, 1024 * 1024, 0xF1A0_0000, 65536),
+            None
+        );
 
         let bad_part = RmtfsIovecEntry {
             sector_addr: 2048,
             data_phy_addr_offset: 0,
             num_sector: 2,
         };
-        assert_eq!(validate_iovec_bounds(bad_part, 1024 * 1024, 65536), None);
+        assert_eq!(
+            validate_iovec_bounds(bad_part, 1024 * 1024, 0xF1A0_0000, 65536),
+            None
+        );
 
         // Truncated iovec TLV
         assert_eq!(parse_iovec_tlv(&[2u8, 0, 0, 0]), None);

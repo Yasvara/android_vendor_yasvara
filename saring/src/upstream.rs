@@ -445,7 +445,7 @@ mod dot {
     }
 
     fn drive_handshake(conn: &TlsConn) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(2500);
+        let deadline = Instant::now() + Duration::from_millis(1000);
         loop {
             // SAFETY: conn.ssl is valid.
             let ret = unsafe { SSL_connect(conn.ssl) };
@@ -507,7 +507,7 @@ mod dot {
                 unsafe { close(fd) };
                 return None;
             }
-            if !wait_fd(fd, POLLOUT, 2500) {
+            if !wait_fd(fd, POLLOUT, 1000) {
                 unsafe { close(fd) };
                 return None;
             }
@@ -804,6 +804,10 @@ mod dot {
         }
 
         pub fn flush_net(&self, netid: u32) {
+            // Clear TLS 1.3 0-RTT tickets so Wi-Fi <-> LTE transitions never reuse stale sessions.
+            if let Ok(mut sc) = SESSION_CACHE.lock() {
+                sc.clear();
+            }
             if let Ok(mut map) = self.workers.lock() {
                 map.retain(|k, w| {
                     if k.netid == netid {

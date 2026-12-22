@@ -16,14 +16,10 @@ extern "C" {
 
 #define YAS_FB_CACHE_CAP 64
 
-typedef struct YasFbCacheEntry {
-  uint64_t key;
-  uint32_t fb_id;
-  uint32_t epoch;
-} YasFbCacheEntry;
-
 typedef struct YasFbIdCache {
-  YasFbCacheEntry slots[YAS_FB_CACHE_CAP];
+  uint64_t keys[YAS_FB_CACHE_CAP];
+  uint32_t fb_ids[YAS_FB_CACHE_CAP];
+  uint32_t epochs[YAS_FB_CACHE_CAP];
   uint32_t clock;
   uint32_t count;
 } YasFbIdCache;

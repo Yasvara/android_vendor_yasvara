@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Direct init service for Yasvara Rust xtra-daemon (replaces stock loc_launcher wrapper).
+
+on post-fs-data
+    mkdir /dev/socket/qsap_location 0770 gps gps
+    mkdir /data/vendor/location/xtra 0770 gps gps
+
+service vendor.xtra-daemon /vendor/bin/xtra-daemon
+    class late_start
+    user gps
+    group gps inet diag system radio
+
+on property:persist.sys.xtra-daemon.enabled=false
+    stop vendor.xtra-daemon
+
+on property:persist.sys.xtra-daemon.enabled=true
+    start vendor.xtra-daemon

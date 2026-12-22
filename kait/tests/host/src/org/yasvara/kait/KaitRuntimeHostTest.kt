@@ -19,6 +19,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.yasvara.kait.impl.hooks.HookSnapshot
+import org.yasvara.kait.impl.hooks.KaitDirectHook
 import org.yasvara.kait.impl.hooks.KaitHookBuilder
 import org.yasvara.kait.impl.hooks.KaitHookRecord
 import org.yasvara.kait.impl.hooks.KaitNativeHooker
@@ -463,6 +464,115 @@ class KaitRuntimeHostTest {
         writer.join()
         readers.forEach { it.join() }
         assertEquals(0, failures.get())
+    }
+
+    @Test
+    fun singleModernChainPoolIsReentrantSafe() {
+        val addMethod = TargetSample::class.java.getDeclaredMethod("add", Int::class.java, Int::class.java)
+        val greetMethod = TargetSample::class.java.getDeclaredMethod("greet", String::class.java)
+        val innerHooker = KaitNativeHooker(addMethod)
+        innerHooker.backup = addMethod
+        val outerHooker = KaitNativeHooker(greetMethod)
+        outerHooker.backup = greetMethod
+
+        val sample = TargetSample()
+        innerHooker.snapshot = HookSnapshot(
+            arrayOf(
+                KaitHookRecord(
+                    hooker = Hooker { chain -> (chain.proceed() as Int) + 100 },
+                    priority = 50,
+                    exceptionMode = ExceptionMode.PROTECTIVE,
+                    id = null,
+                )
+            ),
+            emptyArray(),
+        )
+        outerHooker.snapshot = HookSnapshot(
+            arrayOf(
+                KaitHookRecord(
+                    hooker = Hooker { chain ->
+                        val nested = innerHooker.callback(sample, arrayOf(3, 4)) as Int
+                        val orig = chain.proceed() as String
+                        "$orig:$nested"
+                    },
+                    priority = 50,
+                    exceptionMode = ExceptionMode.PROTECTIVE,
+                    id = null,
+                )
+            ),
+            emptyArray(),
+        )
+
+        assertEquals("hi kait:107", outerHooker.callback(sample, arrayOf("kait")))
+        // Verify pooled chain was cleanly released for subsequent calls.
+        assertEquals(107, innerHooker.callback(sample, arrayOf(3, 4)))
+    }
+
+    @Test
+    fun fastArityCallback1AndCallback2PreserveChainSemantics() {
+        val greetMethod = TargetSample::class.java.getDeclaredMethod("greet", String::class.java)
+        val addMethod = TargetSample::class.java.getDeclaredMethod("add", Int::class.java, Int::class.java)
+        val h1 = KaitNativeHooker(greetMethod)
+        h1.backup = greetMethod
+        val h2 = KaitNativeHooker(addMethod)
+        h2.backup = addMethod
+        val sample = TargetSample()
+
+        // 0-hook passthrough via callback1 / callback2
+        assertEquals("hi world", h1.callback1(sample, "world"))
+        assertEquals(11, h2.callback2(sample, 4, 7))
+
+        // Single modern hook via callback1: inspect getArg(0), getArgs(), proceed()
+        h1.snapshot = HookSnapshot(
+            arrayOf(
+                KaitHookRecord(
+                    hooker = Hooker { chain ->
+                        assertEquals("fast", chain.getArg(0))
+                        assertEquals(listOf("fast"), chain.args)
+                        (chain.proceed() as String) + "!"
+                    },
+                    priority = 50,
+                    exceptionMode = ExceptionMode.PROTECTIVE,
+                    id = null,
+                )
+            ),
+            emptyArray(),
+        )
+        assertEquals("hi fast!", h1.callback1(sample, "fast"))
+
+        // Single modern hook via callback2: inspect getArg(0), getArg(1), getArgs(), proceed()
+        h2.snapshot = HookSnapshot(
+            arrayOf(
+                KaitHookRecord(
+                    hooker = Hooker { chain ->
+                        assertEquals(10, chain.getArg(0))
+                        assertEquals(20, chain.getArg(1))
+                        assertEquals(listOf(10, 20), chain.args)
+                        (chain.proceed() as Int) * 2
+                    },
+                    priority = 50,
+                    exceptionMode = ExceptionMode.PROTECTIVE,
+                    id = null,
+                )
+            ),
+            emptyArray(),
+        )
+        assertEquals(60, h2.callback2(sample, 10, 20))
+    }
+
+    @Test
+    fun directHookValidatesStaticAndUnhooksIdempotently() {
+        val target = TargetSample::class.java.getDeclaredMethod("staticDouble", Int::class.java)
+        val nonStatic = TargetSample::class.java.getDeclaredMethod("greet", String::class.java)
+        assertThrowsIllegalArg {
+            KaitDirectHook.install(target, nonStatic, target)
+        }
+        val handle = KaitDirectHook.install(target, target, target)
+        assertTrue(handle.isLive)
+        assertEquals(1L, handle.backupArtMethod)
+        assertTrue(handle.unhook())
+        assertFalse(handle.isLive)
+        assertFalse(handle.unhook())
     }
 
     private fun assertThrowsIllegalArg(block: () -> Unit) {

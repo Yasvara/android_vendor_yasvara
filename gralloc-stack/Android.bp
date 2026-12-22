@@ -1,0 +1,476 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Unified Gralloc / Mapper Stack for Poco F7 (onyx / SM8735).
+// Clean-room drop-in replacements for all 8 proprietary 64-bit gralloc DSOs:
+//   gralloc.default, mapper.qti, libgralloc.qti, libgralloccore,
+//   libgrallocutils, libmapperutils, libmemutils, libcom.xiaomi.grallocutils.
+// Strictly ARMv9.2-A, NO SVE/SVE2, compile_multilib: "64" only.
+
+soong_namespace {
+    imports: [
+        "hardware/qcom-caf/sm8750",
+        "vendor/qcom/opensource/commonsys-intf/display",
+        "vendor/xiaomi/onyx",
+        "vendor/yasvara/display-libs",
+    ],
+}
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_library_headers {
+    name: "libyasvara_gralloc_abi_headers",
+    export_include_dirs: ["include"],
+    vendor_available: true,
+    product_available: true,
+    recovery_available: true,
+    min_sdk_version: "29",
+    apex_available: [
+        "//apex_available:platform",
+        "//apex_available:anyapex",
+    ],
+}
+
+rust_ffi_static {
+    name: "libyasvara_gralloc_stack_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_gralloc_stack_rs",
+    srcs: ["rust/src/lib.rs"],
+    export_include_dirs: ["rust/include"],
+    flags: ["-C", "panic=abort"],
+}
+
+rust_test_host {
+    name: "yasvara_gralloc_stack_rs_test",
+    crate_name: "yasvara_gralloc_stack_rs",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_defaults {
+    name: "yasvara_gralloc_cc_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    header_libs: [
+        "libyasvara_gralloc_abi_headers",
+        "display_intf_headers",
+        "display_headers",
+    ],
+    cflags: [
+        "-D__QTI_DISPLAY_GRALLOC__",
+        "-DGRALLOC_HANDLE_HAS_RESERVED_SIZE",
+        "-DGRALLOC_HANDLE_HAS_CUSTOM_CONTENT_MD_RESERVED_SIZE",
+        "-DGRALLOC_HANDLE_HAS_UBWCP_FORMAT",
+        "-Wno-sign-conversion",
+        "-Wno-sign-compare",
+        "-Wno-unused-parameter",
+        "-Wno-unused-variable",
+        "-Wno-missing-field-initializers",
+    ],
+}
+
+// 1. libgralloc.qti.so
+cc_library_shared {
+    name: "libgralloc.qti_yasvara",
+    stem: "libgralloc.qti",
+    overrides: ["libgralloc.qti"],
+    defaults: ["yasvara_gralloc_cc_defaults"],
+    sanitize: {
+        cfi: true,
+    },
+    header_libs: [
+        "libimapper_stablec",
+        "libimapper_providerutils",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libgralloctypes",
+        "libhidlbase",
+        "libhardware",
+        "android.hardware.graphics.mapper@4.0",
+        "libvndksupport",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"qtigralloc\"",
+    ],
+    srcs: ["libgralloc_qti/QtiGralloc.cpp"],
+}
+
+// 2. libgrallocutils.so
+cc_library_shared {
+    name: "libgrallocutils_yasvara",
+    stem: "libgrallocutils",
+    overrides: ["libgrallocutils"],
+    defaults: [
+        "yasvara_gralloc_cc_defaults",
+        "qtidisplay_defaults_headless",
+        "qtidisplay_libubwcp_header_defaults",
+    ],
+    sanitize: {
+        integer_overflow: true,
+    },
+    local_include_dirs: ["libgrallocutils"],
+    export_include_dirs: ["libgrallocutils"],
+    header_libs: [
+        "qti_kernel_headers",
+        "qti_display_kernel_headers",
+        "device_kernel_headers",
+        "libubwcp_headers",
+        "snapalloc_interface_headers",
+        "common_interface_headers",
+        "libimapper_stablec",
+        "libimapper_providerutils",
+    ],
+    static_libs: [
+        "libyasvara_snap_ubwc_rs",
+        "libyasvara_gralloc_buf_rs",
+        "libyasvara_gralloc_stack_rs",
+    ],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libgralloctypes",
+        "libhidlbase",
+        "android.hardware.graphics.common@1.2",
+        "android.hardware.graphics.mapper@2.0",
+        "android.hardware.graphics.mapper@2.1",
+        "android.hardware.graphics.mapper@3.0",
+        "android.hardware.graphics.mapper@4.0",
+        "libbinder_ndk",
+        "libgralloc.qti_yasvara",
+        "android.hardware.graphics.allocator-V2-ndk",
+    ],
+    cflags: ["-DLOG_TAG=\"qdgralloc\""],
+    srcs: [
+        "libgrallocutils/gr_utils.cpp",
+        "libgrallocutils/gr_adreno_info.cpp",
+        "libgrallocutils/gr_camera_info.cpp",
+        "libgrallocutils/gr_ubwcp_utils.cpp",
+        "libgrallocutils/gr_snap_helper.cpp",
+        "libgrallocutils/gr_snap_debugger.cpp",
+    ],
+}
+
+// 3. libgralloccore.so
+cc_library_shared {
+    name: "libgralloccore_yasvara",
+    stem: "libgralloccore",
+    overrides: ["libgralloccore"],
+    defaults: [
+        "yasvara_gralloc_cc_defaults",
+        "qtidisplay_smmu_header_defaults",
+        "qtidisplay_libubwcp_header_defaults",
+    ],
+    sanitize: {
+        integer_overflow: true,
+        cfi: true,
+    },
+    local_include_dirs: [
+        "libgralloccore",
+        "libgrallocutils",
+    ],
+    export_include_dirs: ["libgralloccore"],
+    header_libs: [
+        "qti_kernel_headers",
+        "qti_display_kernel_headers",
+        "device_kernel_headers",
+        "libvmmem_headers",
+    ],
+    include_dirs: [
+        "system/memory/libion/include",
+        "system/memory/libion/kernel-headers",
+    ],
+    static_libs: [
+        "libyasvara_gralloc_buf_rs",
+        "libyasvara_gralloc_stack_rs",
+    ],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libgrallocutils_yasvara",
+        "libgralloctypes",
+        "libgralloc.qti_yasvara",
+        "libhidlbase",
+        "libion",
+        "libdmabufheap",
+        "libvmmem",
+        "android.hardware.graphics.mapper@2.1",
+        "android.hardware.graphics.mapper@3.0",
+        "android.hardware.graphics.mapper@4.0",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"qdgralloc\"",
+        "-DTARGET_USES_SMMU_PROXY",
+    ],
+    srcs: [
+        "libgralloccore/gr_allocator.cpp",
+        "libgralloccore/gr_buf_mgr.cpp",
+        "libgralloccore/gr_dma_legacy_mgr.cpp",
+        "libgralloccore/gr_dma_mgr.cpp",
+        "libgralloccore/gr_alloc_interface.cpp",
+    ],
+}
+
+// 4. libmapperutils.so
+cc_library_shared {
+    name: "libmapperutils_yasvara",
+    stem: "libmapperutils",
+    overrides: ["libmapperutils"],
+    defaults: ["yasvara_gralloc_cc_defaults"],
+    sanitize: {
+        integer_overflow: true,
+    },
+    local_include_dirs: [
+        "libmapperutils",
+        "libgrallocutils",
+    ],
+    export_include_dirs: ["libmapperutils"],
+    header_libs: [
+        "libbase_headers",
+        "snapalloc_interface_headers",
+        "common_interface_headers",
+        "libimapper_stablec",
+        "libimapper_providerutils",
+    ],
+    static_libs: ["libyasvara_mapper5_rs"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libgralloctypes",
+        "libgrallocutils_yasvara",
+        "libhidlbase",
+        "android.hardware.graphics.common@1.2",
+        "android.hardware.graphics.mapper@4.0",
+        "libbinder_ndk",
+        "libgralloc.qti_yasvara",
+        "libutilscallstack",
+        "android.hardware.graphics.allocator-V2-ndk",
+        "libvndksupport",
+    ],
+    cflags: ["-DLOG_TAG=\"qdgralloc\""],
+    srcs: ["libmapperutils/mapper_utils.cpp"],
+}
+
+// 5. hw/mapper.qti.so (AIMapper v5)
+cc_library_shared {
+    name: "mapper.qti_yasvara",
+    stem: "mapper.qti",
+    overrides: ["mapper.qti"],
+    relative_install_path: "hw",
+    defaults: ["yasvara_gralloc_cc_defaults"],
+    sanitize: {
+        integer_overflow: true,
+    },
+    local_include_dirs: [
+        "mapper_qti",
+        "libmapperutils",
+        "libgralloccore",
+        "libgrallocutils",
+    ],
+    header_libs: [
+        "libbase_headers",
+        "libimapper_stablec",
+        "libimapper_providerutils",
+        "libiqtimapperext_stablec",
+        "libiqtimapperext_providerutils",
+        "snapalloc_interface_headers",
+        "common_interface_headers",
+    ],
+    static_libs: [
+        "libyasvara_mapper5_rs",
+        "libyasvara_mapper4_ext_rs",
+    ],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libhidlbase",
+        "libgrallocutils_yasvara",
+        "libgralloccore_yasvara",
+        "libgralloctypes",
+        "libmapperutils_yasvara",
+        "libsync",
+        "libdmabufheap",
+        "android.hardware.graphics.allocator-V2-ndk",
+        "libvndksupport",
+    ],
+    cflags: ["-DLOG_TAG=\"qdgralloc\""],
+    srcs: [
+        "mapper_qti/QtiMapper5.cpp",
+        "mapper_qti/QtiMapperExtensions2.cpp",
+    ],
+    vintf_fragments: ["mapper_qti/mapper.qti.xml"],
+}
+
+// 6. hw/gralloc.default.so (legacy AOSP ashmem/fbdev gralloc0 shim)
+cc_library_shared {
+    name: "gralloc.default_yasvara",
+    stem: "gralloc.default",
+    overrides: ["gralloc.default"],
+    relative_install_path: "hw",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    header_libs: ["libhardware_headers"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"gralloc\"",
+        "-Wno-missing-field-initializers",
+        "-DUSE_PAN_DISPLAY=0",
+    ],
+    srcs: [
+        "gralloc_default/gralloc.cpp",
+        "gralloc_default/framebuffer.cpp",
+        "gralloc_default/mapper.cpp",
+    ],
+}
+
+// 7. libmemutils.so (MemBuf V1 / V2 client)
+cc_library_shared {
+    name: "libmemutils_yasvara",
+    stem: "libmemutils",
+    overrides: ["libmemutils"],
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    local_include_dirs: ["libmemutils"],
+    export_include_dirs: ["libmemutils/include"],
+    header_libs: [
+        "display_debug_headers",
+        "libvmmem_headers",
+        "qti_kernel_headers",
+        "device_kernel_headers",
+    ],
+    shared_libs: [
+        "libdisplaydebug_yasvara",
+        "libvmmem",
+        "libion",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"memutils\"",
+        "-Wno-unused-parameter",
+        "-fno-exceptions",
+        "-fvisibility=default",
+    ],
+    srcs: [
+        "libmemutils/membuf_impl_v1.cpp",
+        "libmemutils/membuf_impl_v2.cpp",
+        "libmemutils/membuf_interface.cpp",
+    ],
+}
+
+// 8. libcom.xiaomi.grallocutils.so (Xiaomi camera/UI GraphicBuffer shim)
+cc_library_shared {
+    name: "libcom.xiaomi.grallocutils_yasvara",
+    stem: "libcom.xiaomi.grallocutils",
+    overrides: ["libcom.xiaomi.grallocutils"],
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    local_include_dirs: ["libcom_xiaomi_grallocutils/include"],
+    export_include_dirs: ["libcom_xiaomi_grallocutils/include"],
+    header_libs: [
+        "libhardware_headers",
+        "libnativebase_headers",
+        "libsystem_headers",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+        "libui",
+        "libutils",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"GrallocUtils\"",
+        "-Wno-unused-parameter",
+        "-fno-operator-names",
+    ],
+    srcs: ["libcom_xiaomi_grallocutils/GrallocUtils.cpp"],
+}
+
+// 9. libqspm-mem-utils-vendor.so (QSPM shared memory allocator — Rust #![no_std] + C++ ABI shim)
+rust_ffi_static {
+    name: "libyasvara_qspm_mem_utils_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_qspm_mem_utils_rs",
+    srcs: ["libqspm_mem_utils/rust/src/lib.rs"],
+    export_include_dirs: ["libqspm_mem_utils/rust/include"],
+    flags: ["-C", "panic=abort"],
+}
+
+rust_test_host {
+    name: "yasvara_qspm_mem_utils_rs_test",
+    crate_name: "yasvara_qspm_mem_utils_rs",
+    srcs: ["libqspm_mem_utils/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqspm-mem-utils-vendor_yasvara",
+    stem: "libqspm-mem-utils-vendor",
+    overrides: ["libqspm-mem-utils-vendor"],
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    ldflags: ["-Wl,--exclude-libs,ALL"],
+    sanitize: {
+        cfi: true,
+    },
+    static_libs: ["libyasvara_qspm_mem_utils_rs"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    cflags: [
+        "-DLOG_TAG=\"qspm-mem-utils\"",
+        "-Wno-unused-parameter",
+    ],
+    srcs: ["libqspm_mem_utils/qspm_mem_utils.cpp"],
+}
+
+// 10. libcamxexternalformatutils.so (CamX external format/stride/UBWC utils — pure Rust #![no_std])
+rust_ffi_static {
+    name: "libyasvara_camx_fmt_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor_available: true,
+    crate_name: "yasvara_camx_fmt_rs",
+    srcs: ["libcamx_format_utils/rust/src/lib.rs"],
+    flags: ["-C", "panic=abort"],
+}
+
+rust_test_host {
+    name: "yasvara_camx_fmt_rs_test",
+    crate_name: "yasvara_camx_fmt_rs",
+    srcs: ["libcamx_format_utils/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libcamxexternalformatutils_yasvara",
+    stem: "libcamxexternalformatutils",
+    overrides: ["libcamxexternalformatutils"],
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    whole_static_libs: ["libyasvara_camx_fmt_rs"],
+}

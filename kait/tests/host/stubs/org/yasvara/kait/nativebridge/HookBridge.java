@@ -53,4 +53,31 @@ public final class HookBridge {
             throws IllegalAccessException, IllegalArgumentException, InvocationTargetException {
         throw new UnsupportedOperationException("Use testOriginalInvoker or backup in host tests");
     }
+
+    public static Object invokeBackup0(long backupArtMethod, Object thisObject) {
+        throw new UnsupportedOperationException("ART @FastNative not available on host JVM");
+    }
+
+    public static Object invokeBackup1(long backupArtMethod, Object thisObject, Object arg0) {
+        throw new UnsupportedOperationException("ART @FastNative not available on host JVM");
+    }
+
+    public static Object invokeBackup2(
+            long backupArtMethod, Object thisObject, Object arg0, Object arg1) {
+        throw new UnsupportedOperationException("ART @FastNative not available on host JVM");
+    }
+
+    public static Object invokeBackupDirect(
+            long backupArtMethod, Object thisObject, Object[] args) {
+        throw new UnsupportedOperationException("ART @FastNative not available on host JVM");
+    }
+
+    public static long hookDirect(
+            Executable target, java.lang.reflect.Method hook, java.lang.reflect.Method backup) {
+        return nextHookResult ? 1L : 0L;
+    }
+
+    public static boolean unhookDirect(Executable target, java.lang.reflect.Method backup) {
+        return nextUnhookResult;
+    }
 }

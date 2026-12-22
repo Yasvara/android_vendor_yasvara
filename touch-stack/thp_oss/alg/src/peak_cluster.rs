@@ -1997,7 +1997,7 @@ pub fn extract_candidates_with_peaks(
                 if halo_mask[idx] == 0 {
                     continue;
                 }
-                let w = (diff_raw.data[idx] as i32 - reduce_level as i32).max(0) as f32;
+                let w = (diff_filt.data[idx] as i32 - reduce_level as i32).max(0) as f32;
                 if w > 0.0 {
                     if (-1..=1).contains(&dr_i) {
                         s_row[(dr_i + 1) as usize] += w;
@@ -2020,7 +2020,7 @@ pub fn extract_candidates_with_peaks(
             best_peak.val,
         );
 
-        let (x_raw_f, y_raw_f) = if s_row[1] > 0.0 && s_col[1] > 0.0 {
+        let (x_raw_f, y_raw_f, used_edge_x, used_edge_y) = if s_row[1] > 0.0 && s_col[1] > 0.0 {
             let row_on_edge = pr == 0 || pr == ROWS - 1;
             let col_on_edge = pc == 0 || pc == COLS - 1;
 
@@ -2077,9 +2077,11 @@ pub fn extract_candidates_with_peaks(
                 (
                     x_lg + wx * (fused.centroid.x_raw - x_lg),
                     y_lg + wy * (fused.centroid.y_raw - y_lg),
+                    row_on_edge,
+                    col_on_edge,
                 )
             } else {
-                (x_lg, y_lg)
+                (x_lg, y_lg, row_on_edge, col_on_edge)
             }
         } else {
             let centroid =
@@ -2087,12 +2089,15 @@ pub fn extract_candidates_with_peaks(
             if centroid.weight_sum <= 0 {
                 continue;
             }
-            (centroid.x_raw, centroid.y_raw)
+            (centroid.x_raw, centroid.y_raw, false, false)
         };
 
         let x_int = round_i32(x_raw_f).clamp(0, MAX_X);
         let y_int = round_i32(y_raw_f).clamp(0, MAX_Y);
-        let (x_mapped, y_mapped) = mapping_axis(x_int, y_int);
+        // Avoid double-stretching bezel coordinates on axes already projected by Half-Gaussian.
+        let (x_map_full, y_map_full) = mapping_axis(x_int, y_int);
+        let x_mapped = if used_edge_x { x_int } else { x_map_full };
+        let y_mapped = if used_edge_y { y_int } else { y_map_full };
         let ell = fused.ellipse;
         let cov = fused.cov;
         let cov_kappa_milli = round_i32((cov.kappa * 1000.0).clamp(0.0, 65_000.0)) as u16;

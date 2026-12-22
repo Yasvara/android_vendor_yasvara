@@ -72,6 +72,8 @@ int32_t CPUInstructions::Init(bool track_all_thread, int32_t cpu_cores) {
   int32_t result = ioctl(event_fd_, PERF_EVENT_IOC_RESET, 0);
   if (result < 0) {
     DLOGE("PERF_EVENT_IOC_RESET ioctl failed error : %s", strerror(errno));
+    close(event_fd_);
+    event_fd_ = -1;
     return -1;
   }
 

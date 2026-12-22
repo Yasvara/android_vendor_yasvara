@@ -45,10 +45,20 @@ impl YasRect {
 
     #[inline]
     pub fn is_congruent(self, other: Self) -> bool {
-        self.left == other.left
-            && self.top == other.top
-            && self.right == other.right
-            && self.bottom == other.bottom
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        unsafe {
+            use core::arch::aarch64::{vceqq_f32, vld1q_f32, vminvq_u32};
+            let a = vld1q_f32(&self.left as *const f32);
+            let b = vld1q_f32(&other.left as *const f32);
+            vminvq_u32(vceqq_f32(a, b)) == u32::MAX
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            self.left == other.left
+                && self.top == other.top
+                && self.right == other.right
+                && self.bottom == other.bottom
+        }
     }
 
     #[inline]
@@ -56,14 +66,35 @@ impl YasRect {
         if !self.is_valid() || !other.is_valid() {
             return Self::ZERO;
         }
-        let l = if self.left > other.left { self.left } else { other.left };
-        let t = if self.top > other.top { self.top } else { other.top };
-        let r = if self.right < other.right { self.right } else { other.right };
-        let b = if self.bottom < other.bottom { self.bottom } else { other.bottom };
-        if r <= l || b <= t {
+        let out = {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            unsafe {
+                use core::arch::aarch64::{
+                    vcombine_f32, vget_high_f32, vget_low_f32, vld1q_f32, vmaxq_f32, vminq_f32,
+                    vst1q_f32,
+                };
+                let a = vld1q_f32(&self.left as *const f32);
+                let b = vld1q_f32(&other.left as *const f32);
+                let max_ab = vmaxq_f32(a, b);
+                let min_ab = vminq_f32(a, b);
+                let res = vcombine_f32(vget_low_f32(max_ab), vget_high_f32(min_ab));
+                let mut out = Self::ZERO;
+                vst1q_f32(&mut out.left as *mut f32, res);
+                out
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            {
+                let l = if self.left > other.left { self.left } else { other.left };
+                let t = if self.top > other.top { self.top } else { other.top };
+                let r = if self.right < other.right { self.right } else { other.right };
+                let b = if self.bottom < other.bottom { self.bottom } else { other.bottom };
+                Self::new(l, t, r, b)
+            }
+        };
+        if out.right <= out.left || out.bottom <= out.top {
             Self::ZERO
         } else {
-            Self::new(l, t, r, b)
+            out
         }
     }
 
@@ -75,22 +106,57 @@ impl YasRect {
         if !other.is_valid() {
             return self;
         }
-        Self::new(
-            if self.left < other.left { self.left } else { other.left },
-            if self.top < other.top { self.top } else { other.top },
-            if self.right > other.right { self.right } else { other.right },
-            if self.bottom > other.bottom { self.bottom } else { other.bottom },
-        )
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        unsafe {
+            use core::arch::aarch64::{
+                vcombine_f32, vget_high_f32, vget_low_f32, vld1q_f32, vmaxq_f32, vminq_f32,
+                vst1q_f32,
+            };
+            let a = vld1q_f32(&self.left as *const f32);
+            let b = vld1q_f32(&other.left as *const f32);
+            let min_ab = vminq_f32(a, b);
+            let max_ab = vmaxq_f32(a, b);
+            let res = vcombine_f32(vget_low_f32(min_ab), vget_high_f32(max_ab));
+            let mut out = Self::ZERO;
+            vst1q_f32(&mut out.left as *mut f32, res);
+            out
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            Self::new(
+                if self.left < other.left { self.left } else { other.left },
+                if self.top < other.top { self.top } else { other.top },
+                if self.right > other.right { self.right } else { other.right },
+                if self.bottom > other.bottom { self.bottom } else { other.bottom },
+            )
+        }
     }
 
     #[inline]
     pub fn contains(self, inner: Self) -> bool {
-        self.is_valid()
-            && inner.is_valid()
-            && self.left <= inner.left
-            && self.top <= inner.top
-            && self.right >= inner.right
-            && self.bottom >= inner.bottom
+        if !self.is_valid() || !inner.is_valid() {
+            return false;
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        unsafe {
+            use core::arch::aarch64::{
+                vcgeq_f32, vcleq_f32, vcombine_u32, vget_high_u32, vget_low_u32, vld1q_f32,
+                vminvq_u32,
+            };
+            let a = vld1q_f32(&self.left as *const f32);
+            let b = vld1q_f32(&inner.left as *const f32);
+            let le_lt = vcleq_f32(a, b);
+            let ge_rb = vcgeq_f32(a, b);
+            let mask = vcombine_u32(vget_low_u32(le_lt), vget_high_u32(ge_rb));
+            vminvq_u32(mask) == u32::MAX
+        }
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        {
+            self.left <= inner.left
+                && self.top <= inner.top
+                && self.right >= inner.right
+                && self.bottom >= inner.bottom
+        }
     }
 
     /// Exact SDM `Subtract(rect1, rect2)`: if `rect2` covers the full width or height

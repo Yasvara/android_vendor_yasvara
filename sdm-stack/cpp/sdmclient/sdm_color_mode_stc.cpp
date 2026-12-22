@@ -100,7 +100,81 @@ DisplayError SDMColorModeStc::Init() {
 DisplayError SDMColorModeStc::DeInit() {
   stc_mode_list_.list.clear();
   color_mode_map_.clear();
+  last_df_synced_intent_ = -1;
   return kErrorNone;
+}
+
+void SDMColorModeStc::SyncDisplayFeatureColorMode(bool hdr_present) {
+  if (hdr_present || display_feature_intf_ == nullptr || display_intf_ == nullptr) {
+    return;
+  }
+  SDMDisplayType disp_type = kDisplayMax;
+  if (display_intf_->GetDisplayType(&disp_type) != kErrorNone || disp_type != kBuiltIn) {
+    return;
+  }
+  const int32_t intent = static_cast<int32_t>(current_render_intent_);
+  if (intent == last_df_synced_intent_) {
+    return;
+  }
+
+  // Exact mapping verified against Onyx displayfeature.default.so
+  // (DisplayFeatureHal::setFeatureEnable / DisplayEffectBase::Handle*):
+  //   258 (Vivid)    -> case 0 (AUTO_COLOR), mode 2, cookie 0 (ACNormal -> 0x2a / ppMode 258, LUT=0)
+  //   256 (Saturated)-> case 1 (INCREASED_CONTRAST), mode 1, cookie 0 (-> 0x02 / ppMode 256)
+  //   257 (Standard) -> case 2 (STANDARD), mode 2, cookie 0 (-> 0x04 / ppMode 257)
+  //   NOTE: For case 26 (EXPERT_STATE), HandleExpert(case=cookie, value=mode_id):
+  //   266 (Exp Nat)  -> case 26 (EXPERT), mode 0, cookie 0 (-> 0x33 / ppMode 266)
+  //   269 (Original) -> case 26 (EXPERT), mode 1, cookie 0 (-> 0x36 / ppMode 269)
+  //   268 (P3)       -> case 26 (EXPERT), mode 2, cookie 0 (-> 0x35 / ppMode 268)
+  //   267 (sRGB)     -> case 26 (EXPERT), mode 3, cookie 0 (-> 0x34 / ppMode 267)
+  int case_id = -1;
+  int mode_id = 0;
+  int cookie = 0;
+  switch (intent) {
+    case 258:
+      case_id = 0;
+      mode_id = 2;
+      cookie = 0;
+      break;
+    case 256:
+      case_id = 1;
+      mode_id = 1;
+      cookie = 0;
+      break;
+    case 257:
+      case_id = 2;
+      mode_id = 2;
+      cookie = 0;
+      break;
+    case 266:
+      case_id = 26;
+      mode_id = 0;
+      cookie = 0;
+      break;
+    case 269:
+      case_id = 26;
+      mode_id = 1;
+      cookie = 0;
+      break;
+    case 268:
+      case_id = 26;
+      mode_id = 2;
+      cookie = 0;
+      break;
+    case 267:
+      case_id = 26;
+      mode_id = 3;
+      cookie = 0;
+      break;
+    default:
+      return;
+  }
+
+  const int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
+  DLOGI("Sync DisplayFeatureHal color mode: intent=%d -> setFeature(disp=%d, case=%d, mode=%d, cookie=%d)",
+        intent, disp_idx, case_id, mode_id, cookie);
+  display_feature_intf_->setFeature(disp_idx, case_id, mode_id, cookie);
+  last_df_synced_intent_ = intent;
 }
 
 void SDMColorModeStc::PopulateColorModes() {
@@ -297,34 +371,33 @@ SDMColorModeStc::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
     return kErrorNone;
   }
 
-  if (!apply_mode_ && !hdr_type_changed_) {
-    if ((hdr_present && curr_dynamic_range_ == kHdrType) ||
-        (!hdr_present && curr_dynamic_range_ == kSdrType))
-      return kErrorNone;
+  const bool range_changed =
+      (hdr_present && curr_dynamic_range_ != kHdrType) ||
+      (!hdr_present && curr_dynamic_range_ != kSdrType);
+
+  if (!apply_mode_ && !hdr_type_changed_ && !range_changed) {
+    return kErrorNone;
   }
 
   SDMDisplayType disp_type = kDisplayMax;
-  if (display_intf_ && display_intf_->GetDisplayType(&disp_type) == kErrorNone &&
-      disp_type == kBuiltIn && hdr_type_changed_) {
-    if (display_feature_intf_ != nullptr) {
-      static_assert(sizeof(YasDppsGate) == 40, "YasDppsGate ABI mismatch");
-      struct timespec ts = {};
-      clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
-      YasDppsGateInput df_in = {};
-      df_in.now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
-                     static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
-      df_in.color_mode = static_cast<uint32_t>(current_color_mode_);
-      df_in.render_intent = static_cast<uint32_t>(current_render_intent_);
-      df_in.hdr_type = hdr_present ? hdr_type_ : 0;
-      df_in.hdr_present = hdr_present ? 1 : 0;
-      df_in.want_dpps_enable = hdr_present ? 0 : 1;
-      YasDppsGateDecision df_out = {};
-      if (yas_dpps_gate_eval(&df_hdr_gate_, &df_in, &df_out) && df_out.emit_df_hdr) {
-        int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
-        display_feature_intf_->handleDisplayRequest(disp_idx, 10, hdr_present ? hdr_type_ : 0);
-      }
+  const bool is_builtin =
+      (display_intf_ && display_intf_->GetDisplayType(&disp_type) == kErrorNone &&
+       disp_type == kBuiltIn);
+
+  // On HDR -> SDR exit, ALWAYS notify DisplayFeatureHal(10, 0) immediately so
+  // HandleHDR exits mode:77 even if GetHdrType(0) was skipped (e.g. screenshot/scrcpy),
+  // and invalidate last_df_synced_intent_ so SyncDisplayFeatureColorMode restores SDR mode.
+  if (!hdr_present && (range_changed || hdr_type_changed_)) {
+    last_df_synced_intent_ = -1;
+    if (is_builtin && display_feature_intf_ != nullptr) {
+      int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
+      DLOGI("Exiting HDR -> SDR: handleDisplayRequest(disp=%d, 10, 0)", disp_idx);
+      display_feature_intf_->handleDisplayRequest(disp_idx, 10, 0);
     }
+    hdr_type_ = 0;
     hdr_type_changed_ = false;
+  } else if (hdr_present) {
+    last_df_synced_intent_ = -1;
   }
 
   curr_dynamic_range_ = (hdr_present) ? kHdrType : kSdrType;
@@ -351,7 +424,8 @@ SDMColorModeStc::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
   deb_in.target_intent = static_cast<int32_t>(current_render_intent_);
   deb_in.hdr_present = hdr_present ? 1u : 0u;
   YasColorModeDebounceOut deb_out = {};
-  if (yas_color_mode_debounce_eval(&mode_debounce_, &deb_in, &deb_out) && !deb_out.apply) {
+  if (!range_changed && !hdr_type_changed_ &&
+      yas_color_mode_debounce_eval(&mode_debounce_, &deb_in, &deb_out) && !deb_out.apply) {
     if (deb_out.clear_apply_mode) {
       apply_mode_ = false;
     }
@@ -371,6 +445,34 @@ SDMColorModeStc::ApplyCurrentColorModeWithRenderIntent(bool hdr_present) {
   }
 
   apply_mode_ = false;
+
+  // On HDR entry/update, notify DisplayFeatureHal AFTER SetStcColorMode so HandleHDR
+  // has the final word on DSPP LUT/PA/PCC (preventing SDR LUT fallback from crushing blacks).
+  if (hdr_present && (range_changed || hdr_type_changed_)) {
+    if (is_builtin && display_feature_intf_ != nullptr) {
+      static_assert(sizeof(YasDppsGate) == 40, "YasDppsGate ABI mismatch");
+      struct timespec ts = {};
+      clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+      YasDppsGateInput df_in = {};
+      df_in.now_ms = static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+                     static_cast<uint64_t>(ts.tv_nsec) / 1000000ULL;
+      df_in.color_mode = static_cast<uint32_t>(current_color_mode_);
+      df_in.render_intent = static_cast<uint32_t>(current_render_intent_);
+      const int effective_hdr_type = hdr_type_ ? hdr_type_ : 1;
+      df_in.hdr_type = effective_hdr_type;
+      df_in.hdr_present = 1;
+      df_in.want_dpps_enable = 0;
+      YasDppsGateDecision df_out = {};
+      if (range_changed || (yas_dpps_gate_eval(&df_hdr_gate_, &df_in, &df_out) && df_out.emit_df_hdr)) {
+        int disp_idx = display_intf_->IsPrimaryDisplay() ? 0 : 1;
+        DLOGI("Entering HDR: handleDisplayRequest(disp=%d, 10, %d)", disp_idx, effective_hdr_type);
+        display_feature_intf_->handleDisplayRequest(disp_idx, 10, effective_hdr_type);
+      }
+    }
+    hdr_type_changed_ = false;
+  }
+
+  SyncDisplayFeatureColorMode(hdr_present);
 
   DLOGV_IF(kTagQDCM, "Successfully applied mode = %d, intent = %d, range = %d",
            current_color_mode_, current_render_intent_, curr_dynamic_range_);

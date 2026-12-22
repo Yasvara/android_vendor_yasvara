@@ -291,6 +291,10 @@ int32_t DfEngineImpl::applyKelirLutLocked(std::unique_lock<std::mutex>& guard,
         return mistc_.disable3dLut(display_id);
     }
 
+    if (backend_mode_ == YAS_DF_BACKEND_STOCK) {
+        return 0;
+    }
+
     static_assert(sizeof(int32_t) == sizeof(uint32_t), "Kelir LUT element size mismatch");
     std::vector<int32_t> packed(DF_KELIR_LUT_ENTRIES * 3u, 0);
     (void)df_dsp_bake_kelir_lut17(&params, reinterpret_cast<uint32_t (*)[3]>(packed.data()));
@@ -308,9 +312,6 @@ int32_t DfEngineImpl::applyKelirLutLocked(std::unique_lock<std::mutex>& guard,
     if (backend_mode_ == YAS_DF_BACKEND_SHADOW) {
         recordShadowDiffLocked("setKelirLut17", display_id, YAS_DF_CASE_KELIR_LUT, mode_id,
                                active_pp_mode_, nullptr);
-        return 0;
-    }
-    if (backend_mode_ == YAS_DF_BACKEND_STOCK) {
         return 0;
     }
 

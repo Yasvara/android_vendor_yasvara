@@ -1,9 +1,63 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
 soong_namespace {
     imports: [
         "vendor/xiaomi/onyx",
     ],
 }
 
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Pure `#![no_std]` AArch64 NEON + ARMv8 CRC32C + LSE Atomic camera core.
+rust_ffi_static {
+    name: "libyasvara_micam_core",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_micam_core",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "libyasvara_micam_core_test",
+    crate_name: "yasvara_micam_core",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+// Drop-in OSS replacement for `libmicamera_fps_checker.so` backed by NEON Rust core.
+cc_library_shared {
+    name: "libmicamera_fps_checker_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libmicamera_fps_checker",
+    overrides: ["libmicamera_fps_checker"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+    srcs: ["fps_checker_shim.cpp"],
+    static_libs: ["libyasvara_micam_core"],
+    shared_libs: [
+        "libcamera_metadata",
+        "libcom.xiaomi.metadatautils",
+    ],
+}
+
+// True Lazy HAL camera provider daemon with NEON IBGService interpose & LSE idle controller.
 cc_binary {
     name: "vendor.qti.camera.provider-service_64_yasvara",
     defaults: ["yasvara_hw_cc_defaults"],
@@ -15,10 +69,23 @@ cc_binary {
     init_rc: ["vendor.qti.camera.provider-service_64.rc"],
     srcs: ["service.cpp"],
     cpp_std: "c++20",
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--export-dynamic-symbol=AServiceManager_addService",
+        "-Wl,--export-dynamic-symbol=_ZN4CamX11NCSIntfQSEE11ProbeSensorENS_13NCSSensorTypeE",
+        "-Wl,--export-dynamic-symbol=_ZN4CamX10EEPROMData16ReadEEPROMDeviceEv",
+        "-Wl,--export-dynamic-symbol=_ZN4CamX17TuningDataManager19CreateTunedModeTreeEPKc",
+    ],
+    static_libs: ["libyasvara_micam_core"],
     shared_libs: [
         "android.hardware.camera.provider-V2-ndk",
         "libbinder",
         "libbinder_ndk",
+        "libcamxcoreutils",
         "libhidlbase",
         "liblog",
         "libmicamera_aidl_provider",

@@ -5,6 +5,10 @@
 
 PATH_OVERRIDE_SOONG := $(shell echo $(TOOLS_PATH_OVERRIDE))
 
+# Strip volatile -j<N> from KERNEL_MAKE_FLAGS exported to Soong so CPU-count
+# changes do not invalidate generated_kernel_includes.
+KERNEL_MAKE_FLAGS_SOONG := $(filter-out -j%,$(KERNEL_MAKE_FLAGS))
+
 EXPORT_TO_SOONG := \
     KERNEL_ARCH \
     KERNEL_BUILD_OUT_PREFIX \
@@ -21,7 +25,8 @@ EXPORT_TO_SOONG := \
 
 # Keep lineageVarsPlugin namespace for upstream hardware/lineage/compat compatibility
 $(call add_soong_config_namespace,lineageVarsPlugin)
-$(foreach v,$(EXPORT_TO_SOONG),$(eval $(call add_soong_config_var,lineageVarsPlugin,$(v))))
+$(foreach v,$(filter-out KERNEL_MAKE_FLAGS,$(EXPORT_TO_SOONG)),$(eval $(call add_soong_config_var,lineageVarsPlugin,$(v))))
+$(call soong_config_set,lineageVarsPlugin,KERNEL_MAKE_FLAGS,$(KERNEL_MAKE_FLAGS_SOONG))
 
 # Yasvara dynamic-colour boot animation (device may override TARGET_BOOTANIMATION)
 ifneq ($(TARGET_BOOTANIMATION),)

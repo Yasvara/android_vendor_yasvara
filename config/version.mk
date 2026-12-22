@@ -8,9 +8,9 @@ YASVARA_VERSION_MINOR := 0
 YASVARA_ANDROID_VERSION := 17
 
 ifeq ($(YASVARA_VERSION_APPEND_TIME_OF_DAY),true)
-    YASVARA_BUILD_DATE := $(shell date -u +%Y%m%d_%H%M%S)
+    YASVARA_BUILD_DATE ?= $(shell date -u +%Y%m%d_%H%M%S)
 else
-    YASVARA_BUILD_DATE := $(shell date -u +%Y%m%d)
+    YASVARA_BUILD_DATE ?= $(shell date -u +%Y%m%d)
 endif
 
 ifndef YASVARA_BUILDTYPE

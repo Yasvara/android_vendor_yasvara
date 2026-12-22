@@ -50,6 +50,7 @@ cc_binary {
     srcs: [
         "daemon/main.cpp",
         "daemon/boot_control_shim.cpp",
+        "daemon/drm_alert.cpp",
     ],
     local_include_dirs: ["daemon/include"],
     init_rc: ["daemon/pasangd.rc"],
@@ -58,7 +59,9 @@ cc_binary {
     },
     static_libs: [
         "libpasang_core_ffi",
+        "libyasvara_liveboot_rs",
         "yasvara.pasang-cpp",
+        "libdrm",
         "libzstd",
         "libbz",
         "liblzma",

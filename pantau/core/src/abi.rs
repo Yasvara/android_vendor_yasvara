@@ -11,7 +11,7 @@ use core::ptr;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 
 pub const SNAP_MAGIC: u32 = 0x3154_4E50; // "PNT1"
-pub const SNAP_VERSION: u16 = 2;
+pub const SNAP_VERSION: u16 = 3;
 
 pub const MAX_CORES: usize = 16;
 pub const MAX_CLUSTERS: usize = 6;
@@ -312,7 +312,8 @@ pub struct ProcRow {
     pub name_off: u16,
     pub name_len: u8,
     pub is_system: u8, // 0=app, 1=system daemon/kernel, 2=thread
-    pub _pad: u16,
+    pub last_cpu: u8,  // 0..=254 = CPU core #, 0xFF = unknown
+    pub _pad: u8,
     pub mem_kb: u32,
 }
 
@@ -348,6 +349,20 @@ impl ProcTable {
     }
 
     pub fn push_kind(&mut self, uid: u32, pid: u32, cpu_permille: u16, mem_kb: u32, kind: u8, name: &[u8]) -> bool {
+        self.push_kind_cpu(uid, pid, cpu_permille, mem_kb, kind, 0xFF, name)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_kind_cpu(
+        &mut self,
+        uid: u32,
+        pid: u32,
+        cpu_permille: u16,
+        mem_kb: u32,
+        kind: u8,
+        last_cpu: u8,
+        name: &[u8],
+    ) -> bool {
         let idx = self.count as usize;
         if idx >= MAX_PROCS {
             return false;
@@ -363,6 +378,7 @@ impl ProcTable {
             name_off: off as u16,
             name_len: len as u8,
             is_system: kind,
+            last_cpu,
             _pad: 0,
             mem_kb,
         };
@@ -415,6 +431,13 @@ impl ProcTable {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct IoSnap {
+    pub read_kbps: u32,
+    pub write_kbps: u32,
+}
+
 /// Complete shared-memory snapshot mapped read-only by Pentas and CLI clients.
 #[repr(C, align(64))]
 #[derive(Debug, Default)]
@@ -431,6 +454,7 @@ pub struct Snapshot {
     pub psi: PsiSnap,
     pub hist: HistoryRings,
     pub procs: ProcTable,
+    pub io: IoSnap,
 }
 
 /// Plain-old-data copy of [`Snapshot`] without the atomic header word (for seqlock reads).
@@ -458,6 +482,7 @@ pub struct SnapshotCopy {
     pub psi: PsiSnap,
     pub hist: HistoryRings,
     pub procs: ProcTable,
+    pub io: IoSnap,
 }
 
 impl Default for SnapshotCopy {
@@ -484,6 +509,7 @@ impl Default for SnapshotCopy {
             psi: PsiSnap::default(),
             hist: HistoryRings::default(),
             procs: ProcTable::default(),
+            io: IoSnap::default(),
         }
     }
 }
@@ -522,6 +548,7 @@ impl Snapshot {
         self.psi = src.psi;
         self.hist = src.hist;
         self.procs = src.procs;
+        self.io = src.io;
 
         fence(Ordering::Release);
         self.hdr.seq.store((s0.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
@@ -561,6 +588,7 @@ impl Snapshot {
                 dst.psi = ptr::read_volatile(&self.psi);
                 dst.hist = ptr::read_volatile(&self.hist);
                 dst.procs = ptr::read_volatile(&self.procs);
+                dst.io = ptr::read_volatile(&self.io);
             }
             fence(Ordering::Acquire);
             let s2 = self.hdr.seq.load(Ordering::Acquire);
@@ -672,6 +700,9 @@ pub const LAYOUT_FIELDS: &[(&str, usize)] = &[
     ("OFF_PROCS_ROWS", offset_of!(Snapshot, procs) + offset_of!(ProcTable, rows)),
     ("OFF_PROCS_NAMES", offset_of!(Snapshot, procs) + offset_of!(ProcTable, names)),
     ("SIZE_PROC_ROW", size_of::<ProcRow>()),
+    ("OFF_IO", offset_of!(Snapshot, io)),
+    ("OFF_IO_READ_KBPS", offset_of!(Snapshot, io) + offset_of!(IoSnap, read_kbps)),
+    ("OFF_IO_WRITE_KBPS", offset_of!(Snapshot, io) + offset_of!(IoSnap, write_kbps)),
 ];
 
 const _: () = assert!(size_of::<SnapHeader>() == 64);

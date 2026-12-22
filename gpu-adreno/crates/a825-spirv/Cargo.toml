@@ -1,0 +1,9 @@
+[package]
+name = "a825-spirv"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency SPIR-V binary parser and Adreno Gen8 ir3 compute shader compiler"
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }
+a825-ir3 = { path = "../a825-ir3" }

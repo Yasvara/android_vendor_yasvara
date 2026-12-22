@@ -451,10 +451,23 @@ class AidlComposerClient : public BnComposerClient,
     Error postValidateDisplay(int64_t display, uint32_t &types_count, uint32_t &reqs_count);
 
     void GetSDMRectFromRect(const Rect *rect, sdm::SDMRegion *region) {
+      region->rects.reserve(region->num_rects);
       for (int i = 0; i < region->num_rects; i++) {
         sdm::SDMRect new_rec = {rect[i].left, rect[i].top, rect[i].right, rect[i].bottom};
         region->rects.push_back(new_rec);
       }
+    }
+
+    void GetSDMRectFromOptionalRects(const std::vector<std::optional<Rect>> &rects,
+                                     sdm::SDMRegion *region) {
+      region->rects.reserve(rects.size());
+      for (const auto &opt_rect : rects) {
+        if (opt_rect.has_value()) {
+          const Rect &r = *opt_rect;
+          region->rects.push_back({r.left, r.top, r.right, r.bottom});
+        }
+      }
+      region->num_rects = region->rects.size();
     }
   };
 

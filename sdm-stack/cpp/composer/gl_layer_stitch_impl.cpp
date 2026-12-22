@@ -145,7 +145,6 @@ int GLLayerStitchImpl::Blit(const std::vector<StitchParams> &stitch_params,
                             shared_ptr<Fence> *release_fence) {
   DTRACE_SCOPED();
 
-  std::vector<shared_ptr<Fence>> acquire_fences;
   std::vector<shared_ptr<Fence>> release_fences;
   bool can_batch = !NeedsGLScissor(stitch_params);
   for (auto &info : stitch_params) {
@@ -153,23 +152,21 @@ int GLLayerStitchImpl::Blit(const std::vector<StitchParams> &stitch_params,
     SetDestinationBuffer(info.dst_hnd);
     SetViewport(info.dst_rect);
     ClearWithTransparency(info.scissor_rect);
+    if (info.src_acquire_fence) {
+      WaitOnInputFence({info.src_acquire_fence});
+    }
     glDrawArrays(GL_TRIANGLES, 0, 3);
-
-    acquire_fences.push_back(info.src_acquire_fence);
 
     if (!can_batch) {
       // Trigger flush and cache release fence.
-      WaitOnInputFence(acquire_fences);
       shared_ptr<Fence> temp_release_fence = nullptr;
       CreateOutputFence(&temp_release_fence);
       release_fences.push_back(temp_release_fence);
-      acquire_fences = {};
     }
   }
 
   if (can_batch) {
     // Create output fence for client to wait on.
-    WaitOnInputFence(acquire_fences);
     CreateOutputFence(release_fence);
   } else {
     // Merge all fd's and return one.

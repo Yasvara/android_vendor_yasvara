@@ -7,8 +7,13 @@ name = "pantau"
 version = "0.1.0"
 dependencies = [
  "pantau_tap",
+ "yasvara_hw",
 ]
 
 [[package]]
 name = "pantau_tap"
+version = "0.1.0"
+
+[[package]]
+name = "yasvara_hw"
 version = "0.1.0"

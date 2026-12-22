@@ -1,0 +1,7 @@
+[package]
+name = "a825-hw"
+version = "0.1.0"
+edition = "2021"
+description = "Adreno 825 (SM8735 / gen8_6_0) hardware constants, Gen8 registers, and PM4/bitfield definitions"
+
+[dependencies]

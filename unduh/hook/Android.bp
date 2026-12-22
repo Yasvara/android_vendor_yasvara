@@ -1,0 +1,28 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// YasvaraUnduhHook — Kait companion module using KaitDirectHook (7.75 ns overhead)
+// to offload browser downloads (Chrome/Brave/Edge, including .torrent & magnet:)
+// to Yasvara's native `#![no_std]` `unduhd` daemon.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+android_app {
+    name: "YasvaraUnduhHook",
+    srcs: ["src/**/*.java"],
+    resource_dirs: ["res"],
+    asset_dirs: ["assets"],
+    manifest: "AndroidManifest.xml",
+    libs: ["yasvara-kait"],
+    platform_apis: true,
+    system_ext_specific: true,
+    certificate: "platform",
+    optimize: {
+        enabled: false,
+    },
+    dex_preopt: {
+        enabled: false,
+    },
+}

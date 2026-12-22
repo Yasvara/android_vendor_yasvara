@@ -56,13 +56,18 @@ fn fourcc_code(a: u8, b: u8, c: u8, d: u8) -> u32 {
 fn parse_hex_digits(bytes: &[u8]) -> u64 {
     let mut val = 0u64;
     for &b in bytes {
-        let d = (b - b'0') as u64;
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => 0,
+        } as u64;
         val = (val << 4) | d;
     }
     val
 }
 
-/// Parses DRM format capability strings matching `[[:alnum:]]{4}(/[[:digit:]]/[[:digit:]]{1,3})?`
+/// Parses DRM format capability strings matching `[[:alnum:]]{4}(/[[:digit:]]/[[:xdigit:]]{1,3})?`
 /// with exact parity to CAF `sde_drm::ParseFormats`.
 pub fn parse_formats(line: &[u8], out: &mut [YasDrmFormat]) -> usize {
     let n = line.len();
@@ -79,12 +84,12 @@ pub fn parse_formats(line: &[u8], out: &mut [YasDrmFormat]) -> usize {
                 && line[next] == b'/'
                 && is_digit(line[next + 1])
                 && line[next + 2] == b'/'
-                && is_digit(line[next + 3])
+                && line[next + 3].is_ascii_hexdigit()
             {
                 let vendor = (line[next + 1] - b'0') as u64;
                 let mod_start = next + 3;
                 let mut mod_end = mod_start + 1;
-                while mod_end < n && mod_end < mod_start + 3 && is_digit(line[mod_end]) {
+                while mod_end < n && mod_end < mod_start + 3 && line[mod_end].is_ascii_hexdigit() {
                     mod_end += 1;
                 }
                 let fmt_mod = parse_hex_digits(&line[mod_start..mod_end]);

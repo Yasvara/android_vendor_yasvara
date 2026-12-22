@@ -25,49 +25,64 @@
 #include <QtiGrallocPriv.h>
 #include <ui/GraphicBuffer.h>
 #include <fcntl.h>
-#include <string>
-#include <map>
-#include <utility>
+#include <cstdint>
+#include <cstring>
 #include <sys/stat.h>
 
-using std::string;
-using std::map;
-using std::pair;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 using aidl::android::hardware::graphics::common::StandardMetadataType;
 using private_handle_t = qtigralloc::private_handle_t;
 
-static string pidString = std::to_string(getpid());
-
 //-----------------------------------------------------------------------------
-static string get_ion_buff_str(int buff_fd)
+static inline uint64_t fallback_dev_ino_key(int fd)
 //-----------------------------------------------------------------------------
 {
-  string retStr = {};
-  if (buff_fd >= 0) {
-    struct stat stat1;
-    fstat(buff_fd, &stat1);
-    retStr = std::to_string(stat1.st_ino);
+  if (fd < 0) {
+    return 0;
   }
-
-  return retStr;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    return 0;
+  }
+  uint64_t key = (static_cast<uint64_t>(st.st_dev) << 32) ^ static_cast<uint64_t>(st.st_ino);
+  return (key != 0) ? key : 1;
 }
 
 //-----------------------------------------------------------------------------
-void EGLImageWrapper::DeleteEGLImageCallback::operator()(int& buffInt, EGLImageBuffer*& eglImage)
+static inline int find_slot(const uint64_t* keys, uint32_t cap, uint64_t target_key)
 //-----------------------------------------------------------------------------
 {
-  if (eglImage != 0) {
-    delete eglImage;
-  }
-
-  if (!mapClearPending) {
-    for (auto it = buffStrbuffIntMapPtr->begin(); it != buffStrbuffIntMapPtr->end(); it++) {
-      if (it->second == buffInt /* counter */) {
-        buffStrbuffIntMapPtr->erase(it);
-        return;
-      }
+#if defined(__aarch64__) && defined(__ARM_NEON)
+  const uint64x2_t needle = vdupq_n_u64(target_key);
+  for (uint32_t i = 0; i < cap; i += 8) {
+    const uint64x2_t c0 = vceqq_u64(vld1q_u64(&keys[i + 0]), needle);
+    const uint64x2_t c1 = vceqq_u64(vld1q_u64(&keys[i + 2]), needle);
+    const uint64x2_t c2 = vceqq_u64(vld1q_u64(&keys[i + 4]), needle);
+    const uint64x2_t c3 = vceqq_u64(vld1q_u64(&keys[i + 6]), needle);
+    const uint64x2_t any = vorrq_u64(vorrq_u64(c0, c1), vorrq_u64(c2, c3));
+    if (vmaxvq_u32(vreinterpretq_u32_u64(any)) != 0) {
+      if (vgetq_lane_u64(c0, 0)) return static_cast<int>(i + 0);
+      if (vgetq_lane_u64(c0, 1)) return static_cast<int>(i + 1);
+      if (vgetq_lane_u64(c1, 0)) return static_cast<int>(i + 2);
+      if (vgetq_lane_u64(c1, 1)) return static_cast<int>(i + 3);
+      if (vgetq_lane_u64(c2, 0)) return static_cast<int>(i + 4);
+      if (vgetq_lane_u64(c2, 1)) return static_cast<int>(i + 5);
+      if (vgetq_lane_u64(c3, 0)) return static_cast<int>(i + 6);
+      if (vgetq_lane_u64(c3, 1)) return static_cast<int>(i + 7);
     }
   }
+  return -1;
+#else
+  for (uint32_t i = 0; i < cap; ++i) {
+    if (keys[i] == target_key) {
+      return static_cast<int>(i);
+    }
+  }
+  return -1;
+#endif
 }
 
 //-----------------------------------------------------------------------------
@@ -88,30 +103,25 @@ EGLImageWrapper::~EGLImageWrapper()
 void EGLImageWrapper::Init()
 //-----------------------------------------------------------------------------
 {
-  eglImageBufferCache = new android::LruCache<int, EGLImageBuffer*>(32);
-  callback = new DeleteEGLImageCallback(&buffStrbuffIntMap);
-  eglImageBufferCache->setOnEntryRemovedListener(callback);
+  std::memset(keys_, 0, sizeof(keys_));
+  std::memset(imgs_, 0, sizeof(imgs_));
+  std::memset(epochs_, 0, sizeof(epochs_));
+  clock_ = 0;
 }
 
 //-----------------------------------------------------------------------------
 void EGLImageWrapper::Deinit()
 //-----------------------------------------------------------------------------
 {
-  if (eglImageBufferCache != 0) {
-    if (callback != 0) {
-      callback->mapClearPending = true;
+  for (uint32_t i = 0; i < kCacheCap; ++i) {
+    if (imgs_[i] != nullptr) {
+      delete imgs_[i];
+      imgs_[i] = nullptr;
     }
-    eglImageBufferCache->clear();
-    delete eglImageBufferCache;
-    eglImageBufferCache = 0;
-    buffStrbuffIntMap.clear();
+    keys_[i] = 0;
+    epochs_[i] = 0;
   }
-
-  if (callback != 0) {
-    delete callback;
-    callback = 0;
-  }
-
+  clock_ = 0;
 }
 
 //-----------------------------------------------------------------------------
@@ -125,10 +135,11 @@ static EGLImageBuffer *L_wrap(const private_handle_t *src)
   uint32_t stride = src->width;
   native_handle_t *native_handle = const_cast<private_handle_t *>(src);
 
-  CropRectangle_t crop;
+  CropRectangle_t crop = {};
   if (gralloc::GetMetaDataValue(const_cast<private_handle_t *>(src),
                                 (int64_t)StandardMetadataType::CROP,
-                                &crop) != gralloc::Error::NONE) {
+                                &crop) == gralloc::Error::NONE &&
+      crop.right > 0 && crop.bottom > 0) {
     unaligned_width = crop.right;
     unaligned_height = crop.bottom;
     uint32_t aligned_height = 0;
@@ -159,23 +170,50 @@ static EGLImageBuffer *L_wrap(const private_handle_t *src)
 EGLImageBuffer *EGLImageWrapper::wrap(const void *pvt_handle)
 //-----------------------------------------------------------------------------
 {
+  if (pvt_handle == nullptr) {
+    return nullptr;
+  }
   const private_handle_t *src = static_cast<const private_handle_t *>(pvt_handle);
-
-  string buffStr = get_ion_buff_str(src->fd);
-  EGLImageBuffer* eglImage = nullptr;
-  if (!buffStr.empty()) {
-    auto it = buffStrbuffIntMap.find(buffStr);
-    if (it != buffStrbuffIntMap.end()) {
-      eglImage = eglImageBufferCache->get(it->second);
-    } else {
-        eglImage = L_wrap(src);
-        buffStrbuffIntMap.insert(pair<string, int>(buffStr, buffInt));
-        eglImageBufferCache->put(buffInt, eglImage);
-        buffInt++;
-    }
-  } else {
+  if (src->fd < 0) {
     ALOGE("Could not provide an eglImage for fd = %d, EGLImageWrapper = %p", src->fd, this);
+    return nullptr;
   }
 
+  const uint64_t key = (src->id != 0) ? src->id : fallback_dev_ino_key(src->fd);
+  if (key == 0) {
+    ALOGE("Could not provide an eglImage for fd = %d, EGLImageWrapper = %p", src->fd, this);
+    return nullptr;
+  }
+
+  const int hit = find_slot(keys_, kCacheCap, key);
+  if (hit >= 0 && imgs_[hit] != nullptr) {
+    epochs_[hit] = ++clock_;
+    return imgs_[hit];
+  }
+
+  EGLImageBuffer* eglImage = L_wrap(src);
+  uint32_t victim = 0;
+  uint32_t max_age = 0;
+  bool found_empty = false;
+  for (uint32_t i = 0; i < kCacheCap; ++i) {
+    if (imgs_[i] == nullptr) {
+      victim = i;
+      found_empty = true;
+      break;
+    }
+    const uint32_t age = clock_ - epochs_[i];
+    if (age >= max_age) {
+      max_age = age;
+      victim = i;
+    }
+  }
+
+  if (!found_empty && imgs_[victim] != nullptr) {
+    delete imgs_[victim];
+  }
+
+  keys_[victim] = key;
+  imgs_[victim] = eglImage;
+  epochs_[victim] = ++clock_;
   return eglImage;
 }

@@ -998,7 +998,9 @@ void ThpShmSink::Detach() {
 
 int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
                            uint64_t capture_ts_ns) {
-    if (!IsAttached()) {
+    std::unique_lock<std::mutex> lock(lifecycle_mu_, std::try_to_lock);
+    if (!lock.owns_lock() || !attached_.load(std::memory_order_acquire) ||
+        ring_ == nullptr) {
         return -ENODEV;
     }
 
@@ -1008,15 +1010,22 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
     // a given capture_ts_ns) so InputConsumerNoResampling sees accurate sample times
     // and avoids skipping VSyncs at the frameTime - 2 ms boundary. Paced interpolated
     // sub-steps reuse the same capture_ts_ns and naturally fall through to now_ns.
+    uint64_t next_capture_ts_ns = last_capture_ts_ns_;
     if (capture_ts_ns != 0ULL && capture_ts_ns != last_capture_ts_ns_ &&
         capture_ts_ns <= now_ns && (now_ns - capture_ts_ns) < 50000000ULL) {
         ts_ns = capture_ts_ns;
-        last_capture_ts_ns_ = capture_ts_ns;
+        next_capture_ts_ns = capture_ts_ns;
     }
     if (ts_ns < last_pushed_ts_ns_) {
         ts_ns = last_pushed_ts_ns_;
     }
-    last_pushed_ts_ns_ = ts_ns;
+
+    // Stage tracking_ids_ locally and commit only after ring push succeeds,
+    // preventing ghost-finger desync when a frame is dropped under backpressure.
+    int32_t staged_tids[kMaxFingerSlots];
+    std::memcpy(staged_tids, tracking_ids_, sizeof(staged_tids));
+    int32_t staged_next_tid = next_tracking_id_;
+
     ThpShmPoint shm_pts[THP_SHM_MAX_POINTS]{};
     uint16_t slot_flags = 0u;
     uint16_t out_n = 0u;
@@ -1025,14 +1034,14 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
         // Release-all sync frame: emit ACTION_CANCEL for any active SHM slots.
         slot_flags |= THP_SHM_SLOT_FLAG_URGENT_EDGE;
         for (size_t s = 0; s < kMaxFingerSlots && out_n < THP_SHM_MAX_POINTS; ++s) {
-            if (tracking_ids_[s] >= 0) {
+            if (staged_tids[s] >= 0) {
                 ThpShmPoint& dst = shm_pts[out_n++];
                 dst.slot = static_cast<uint8_t>(s);
                 dst.action = THP_SHM_ACTION_CANCEL;
                 dst.tool_type = THP_SHM_TOOL_FINGER;
                 dst.flags = 0u;
                 dst.tracking_id = -1;
-                tracking_ids_[s] = -1;
+                staged_tids[s] = -1;
             }
         }
     } else {
@@ -1052,32 +1061,32 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
             if (action == ACTION_DOWN) {
                 shm_action = THP_SHM_ACTION_DOWN;
                 slot_flags |= THP_SHM_SLOT_FLAG_URGENT_EDGE;
-                if (next_tracking_id_ < 100 || next_tracking_id_ > 65535) {
-                    next_tracking_id_ = 100;
+                if (staged_next_tid < 100 || staged_next_tid > 65535) {
+                    staged_next_tid = 100;
                 }
-                tracking_ids_[fid] = next_tracking_id_++;
-                if (next_tracking_id_ > 65535) {
-                    next_tracking_id_ = 100;
+                staged_tids[fid] = staged_next_tid++;
+                if (staged_next_tid > 65535) {
+                    staged_next_tid = 100;
                 }
             } else if (action == ACTION_MOVE) {
                 shm_action = THP_SHM_ACTION_MOVE;
-                if (tracking_ids_[fid] < 0) {
-                    if (next_tracking_id_ < 100 || next_tracking_id_ > 65535) {
-                        next_tracking_id_ = 100;
+                if (staged_tids[fid] < 0) {
+                    if (staged_next_tid < 100 || staged_next_tid > 65535) {
+                        staged_next_tid = 100;
                     }
-                    tracking_ids_[fid] = next_tracking_id_++;
-                    if (next_tracking_id_ > 65535) {
-                        next_tracking_id_ = 100;
+                    staged_tids[fid] = staged_next_tid++;
+                    if (staged_next_tid > 65535) {
+                        staged_next_tid = 100;
                     }
                 }
             } else if (action == ACTION_UP) {
                 shm_action = THP_SHM_ACTION_UP;
                 slot_flags |= THP_SHM_SLOT_FLAG_URGENT_EDGE;
-                tracking_ids_[fid] = -1;
+                staged_tids[fid] = -1;
             } else {
                 shm_action = THP_SHM_ACTION_CANCEL;
                 slot_flags |= THP_SHM_SLOT_FLAG_URGENT_EDGE;
-                tracking_ids_[fid] = -1;
+                staged_tids[fid] = -1;
             }
 
             ThpShmPoint& dst = shm_pts[out_n++];
@@ -1099,7 +1108,7 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
                 slot_flags |= THP_SHM_SLOT_FLAG_FOD;
             }
             dst.flags = pflags;
-            dst.tracking_id = tracking_ids_[fid];
+            dst.tracking_id = staged_tids[fid];
             dst.x = src.finger.x;
             dst.y = src.finger.y;
             dst.major = static_cast<uint16_t>(
@@ -1119,6 +1128,11 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
                                shm_pts, out_n)) {
         return -EAGAIN;
     }
+
+    std::memcpy(tracking_ids_, staged_tids, sizeof(tracking_ids_));
+    next_tracking_id_ = staged_next_tid;
+    last_capture_ts_ns_ = next_capture_ts_ns;
+    last_pushed_ts_ns_ = ts_ns;
 
     // Kick eventfd via SeqCst-fenced CAS wake check (preventing ARM64 lost-wakeup race)
     // or immediately on URGENT_EDGE (DOWN/UP/CANCEL).
@@ -2228,6 +2242,9 @@ int HalSuspendResume(uint32_t is_suspended) {
     rt.suspended = (is_suspended != 0U);
     if (rt.suspended) {
         rt.driver.NotifyShmFingerQoS(false, 0ULL);
+        if (rt.driver.IsShmConsumerAttached()) {
+            (void)rt.driver.CommitShmPoints(nullptr, 0u, 0ULL);
+        }
         if (rt.driver.is_report_v1()) {
             rt.driver.ReleaseAllV1();
         } else {

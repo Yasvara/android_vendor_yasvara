@@ -1953,14 +1953,25 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
               hw_layers_info->left_frame_roi.size());
       }
 
-      for (uint32_t i = 0; i < hw_layers_info->left_frame_roi.size(); i++) {
+      const uint32_t roi_count =
+          std::min<uint32_t>(UINT32(hw_layers_info->left_frame_roi.size()), kNumMaxROIs);
+      if (hw_layers_info->left_frame_roi.size() > kNumMaxROIs) {
+        DLOGW("Clamping left_frame_roi size %zu to kNumMaxROIs (%d)",
+              hw_layers_info->left_frame_roi.size(), kNumMaxROIs);
+      }
+
+      for (uint32_t i = 0; i < roi_count; i++) {
         auto &roi = hw_layers_info->left_frame_roi.at(i);
         // TODO(user): In multi PU, stitch ROIs vertically adjacent and upate plane destination
 
         LayerRect panel_roi = {};
-        if (dest_scale_info_map.size() && dest_scale_info_map[0]->scale_data.enable.scale) {
-          for (uint32_t i = 0; i < dest_scale_info_map.size(); i++) {
-            panel_roi = Union(panel_roi, dest_scale_info_map[i]->panel_roi);
+        auto ds_it = dest_scale_info_map.find(0);
+        if (ds_it != dest_scale_info_map.end() && ds_it->second &&
+            ds_it->second->scale_data.enable.scale) {
+          for (const auto &entry : dest_scale_info_map) {
+            if (entry.second) {
+              panel_roi = Union(panel_roi, entry.second->panel_roi);
+            }
           }
         } else {
           panel_roi = roi;
@@ -1984,7 +1995,7 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
             UINT32(roi.bottom - FLOAT(hw_layers_info->common_info->spr_overfetch_lines.bottom));
       }
 
-      uint32_t num_rects = std::max(1u, UINT32(hw_layers_info->left_frame_roi.size()));
+      uint32_t num_rects = std::max(1u, roi_count);
       drm_atomic_intf_->Perform(DRMOps::CRTC_SET_ROI, token_.crtc_id, num_rects, crtc_rects,
                                 spr_rects);
       drm_atomic_intf_->Perform(DRMOps::CONNECTOR_SET_ROI, token_.conn_id, num_rects, conn_rects);

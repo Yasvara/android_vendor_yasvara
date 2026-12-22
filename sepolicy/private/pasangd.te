@@ -52,6 +52,10 @@ allowxperm pasangd super_block_device_type:blk_file ioctl { BLKIOMIN BLKALIGNOFF
 allowxperm pasangd dev_type:blk_file ioctl { BLKDISCARD BLKROGET BLKZEROOUT };
 
 # Persistent unencrypted metadata under `/metadata/pasang` and `/metadata/yasvara`.
+allow init pasang_metadata_file:dir create_dir_perms;
+allow init pasang_metadata_file:file create_file_perms;
+allow bootanim pasang_metadata_file:dir r_dir_perms;
+allow bootanim pasang_metadata_file:file r_file_perms;
 allow pasangd metadata_file:dir { getattr search };
 allow pasangd pasang_metadata_file:dir create_dir_perms;
 allow pasangd pasang_metadata_file:file create_file_perms;
@@ -76,7 +80,8 @@ allow pasangd proc_cmdline:file r_file_perms;
 allow pasangd sysfs_dm:dir r_dir_perms;
 allow pasangd sysfs_dm:file r_file_perms;
 
-# Developer-only OverlayFS inspection & cleanup (`/mnt/scratch/overlay`).
+# Developer-only OverlayFS inspection & cleanup (`/mnt/scratch/overlay`) +
+# USB-aware boot watchdog diagnostics (`dmesg`, `logcat`, `ps`, `/sys/class/udc`).
 # Strictly excluded from production `user` builds to satisfy CTS neverallows.
 # OTAs leave `scratch` out of the target slot's LpMetadata unless `keep_overlay` is set,
 # so the new slot boots without old-build upperdirs; `clean_overlay` also wipes them live.
@@ -85,4 +90,20 @@ userdebug_or_eng(`
     allow pasangd overlayfs_file:dir create_dir_perms;
     allow pasangd overlayfs_file:file { create_file_perms unlink };
     allow pasangd overlayfs_file:lnk_file { getattr unlink };
+
+    # Boot watchdog kernel/logcat/UDC diagnostics.
+    allow pasangd self:capability2 syslog;
+    allow pasangd kernel:system syslog_read;
+    allow pasangd kmsg_device:chr_file r_file_perms;
+    unix_socket_connect(pasangd, logdr, logd)
+    allow pasangd logcat_exec:file rx_file_perms;
+    allow pasangd toolbox_exec:file rx_file_perms;
+    allow pasangd proc_modules:file r_file_perms;
+    r_dir_file(pasangd, sysfs_udc)
+
+    # Lazy Emergency DRM/KMS console (only opened if SurfaceFlinger fails to start after 30s).
+    allow pasangd gpu_device:dir r_dir_perms;
+    allow pasangd gpu_device:chr_file rw_file_perms;
+    allow pasangd graphics_device:dir r_dir_perms;
+    allow pasangd graphics_device:chr_file rw_file_perms;
 ')

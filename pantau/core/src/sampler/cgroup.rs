@@ -199,6 +199,7 @@ impl CgroupScanner {
         let _ = now_ns;
         let mut tids = [0u32; MAX_PROCS];
         let mut ticks = [0u64; MAX_PROCS];
+        let mut cpus = [0xFFu8; MAX_PROCS];
         let mut names = [[0u8; 20]; MAX_PROCS];
         let mut nlens = [0u8; MAX_PROCS];
         let mut count = 0usize;
@@ -221,7 +222,7 @@ impl CgroupScanner {
             let Some(raw) = raw_opt else {
                 continue;
             };
-            let Some((comm, t_sum)) = parse_thread_stat(raw) else {
+            let Some((comm, t_sum, last_cpu)) = parse_thread_stat(raw) else {
                 continue;
             };
             if t_sum == 0 {
@@ -234,6 +235,7 @@ impl CgroupScanner {
                 if pos < MAX_PROCS {
                     ticks[pos] = ticks[pos - 1];
                     tids[pos] = tids[pos - 1];
+                    cpus[pos] = cpus[pos - 1];
                     names[pos] = names[pos - 1];
                     nlens[pos] = nlens[pos - 1];
                 }
@@ -242,6 +244,7 @@ impl CgroupScanner {
             if pos < MAX_PROCS {
                 ticks[pos] = t_sum;
                 tids[pos] = tid;
+                cpus[pos] = last_cpu;
                 let cl = comm.len().min(20);
                 names[pos][..cl].copy_from_slice(&comm[..cl]);
                 nlens[pos] = cl as u8;
@@ -256,12 +259,13 @@ impl CgroupScanner {
             let denom = total_ticks.max(1);
             for i in 0..count {
                 let pm = ((ticks[i].saturating_mul(1000)) / denom).min(1000) as u16;
-                out.push_kind(
+                out.push_kind_cpu(
                     focused_uid,
                     tids[i],
                     pm,
                     0,
                     2, // thread row
+                    cpus[i],
                     &names[i][..nlens[i] as usize],
                 );
             }
@@ -528,7 +532,7 @@ fn find_pid_for_uid(uid: u32, io_buf: &mut [u8]) -> Option<u32> {
     None
 }
 
-fn parse_thread_stat(raw: &[u8]) -> Option<(&[u8], u64)> {
+fn parse_thread_stat(raw: &[u8]) -> Option<(&[u8], u64, u8)> {
     let lp = raw.iter().position(|&b| b == b'(')?;
     let rp = raw.iter().rposition(|&b| b == b')')?;
     if rp <= lp + 1 || rp + 2 >= raw.len() {
@@ -536,18 +540,21 @@ fn parse_thread_stat(raw: &[u8]) -> Option<(&[u8], u64)> {
     }
     let comm = &raw[lp + 1..rp];
     let rest = &raw[rp + 2..];
-    // Fields after ") ": 0=state, 1=ppid, ..., 11=utime, 12=stime
+    // Fields after ") ": 0=state, 1=ppid, ..., 11=utime, 12=stime, ..., 36=processor (field 39)
     let mut idx = 0usize;
     let mut utime = 0u64;
     let mut stime = 0u64;
+    let mut last_cpu = 0xFFu8;
     for tok in rest.split(|&b| b == b' ').filter(|s| !s.is_empty()) {
         if idx == 11 {
             utime = parse_u64(tok).unwrap_or(0);
         } else if idx == 12 {
             stime = parse_u64(tok).unwrap_or(0);
+        } else if idx == 36 {
+            last_cpu = parse_u64(tok).map(|v| v.min(254) as u8).unwrap_or(0xFF);
             break;
         }
         idx += 1;
     }
-    Some((comm, utime.saturating_add(stime)))
+    Some((comm, utime.saturating_add(stime), last_cpu))
 }

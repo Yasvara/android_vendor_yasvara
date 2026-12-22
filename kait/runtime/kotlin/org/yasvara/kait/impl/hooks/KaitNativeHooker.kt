@@ -158,10 +158,69 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
     @Volatile
     var backup: Method? = null
 
+    /** Raw backup ArtMethod* pointer wired by `libyasvara_kait.so` for @FastNative ABI v3. */
+    @JvmField
+    @Volatile
+    var backupArtMethod: Long = 0L
+
     /** Optional test-only invoker override for host JVM unit tests without ART JNI. */
     internal var testOriginalInvoker: ((Any?, Array<Any?>) -> Any?)? = null
 
     private val returnType: Class<*>? = if (method is Method) method.returnType else null
+
+    private val returnKind: Int =
+        when (returnType) {
+            null, Void.TYPE -> RET_VOID
+            Int::class.javaPrimitiveType -> RET_INT
+            Boolean::class.javaPrimitiveType -> RET_BOOLEAN
+            Long::class.javaPrimitiveType -> RET_LONG
+            Double::class.javaPrimitiveType -> RET_DOUBLE
+            Float::class.javaPrimitiveType -> RET_FLOAT
+            Byte::class.javaPrimitiveType -> RET_BYTE
+            Char::class.javaPrimitiveType -> RET_CHAR
+            Short::class.javaPrimitiveType -> RET_SHORT
+            else -> RET_OBJECT
+        }
+
+    /**
+     * Zero-`Object[]` fast entrypoint for 1-parameter hooked methods, emitted directly by
+     * `libkait_dex`.
+     */
+    fun callback1(thisObject: Any?, arg0: Any?): Any? {
+        val snap = snapshot
+        val modernHooks = snap.modern
+        val legacyHooks = snap.legacy
+
+        if (modernHooks.isEmpty() && legacyHooks.isEmpty()) {
+            return invokeOriginal1Safely(thisObject, arg0)
+        }
+        if (modernHooks.size == 1 && legacyHooks.isEmpty()) {
+            val result = dispatchSingleModern1(modernHooks[0], thisObject, arg0)
+            validateReturnType(result)
+            return result
+        }
+        return callback(thisObject, arrayOf(arg0))
+    }
+
+    /**
+     * Zero-`Object[]` fast entrypoint for 2-parameter hooked methods, emitted directly by
+     * `libkait_dex`.
+     */
+    fun callback2(thisObject: Any?, arg0: Any?, arg1: Any?): Any? {
+        val snap = snapshot
+        val modernHooks = snap.modern
+        val legacyHooks = snap.legacy
+
+        if (modernHooks.isEmpty() && legacyHooks.isEmpty()) {
+            return invokeOriginal2Safely(thisObject, arg0, arg1)
+        }
+        if (modernHooks.size == 1 && legacyHooks.isEmpty()) {
+            val result = dispatchSingleModern2(modernHooks[0], thisObject, arg0, arg1)
+            validateReturnType(result)
+            return result
+        }
+        return callback(thisObject, arrayOf(arg0, arg1))
+    }
 
     /**
      * Invoked directly by the generated DEX trampoline (`libkait_dex`).
@@ -170,16 +229,20 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
      * [rawArgs] is `null` for 0-parameter methods, avoiding any array allocation in the trampoline.
      */
     fun callback(thisObject: Any?, rawArgs: Array<Any?>?): Any? {
-        val actualArgs = rawArgs ?: EMPTY_ARGS
         val snap = snapshot
         val modernHooks = snap.modern
         val legacyHooks = snap.legacy
 
         // Fast path 0: All hooks removed while trampoline was entered.
         if (modernHooks.isEmpty() && legacyHooks.isEmpty()) {
-            return invokeOriginalSafely(thisObject, actualArgs)
+            return if (rawArgs == null || rawArgs.isEmpty()) {
+                invokeOriginal0Safely(thisObject)
+            } else {
+                invokeOriginalSafely(thisObject, rawArgs)
+            }
         }
 
+        val actualArgs = rawArgs ?: EMPTY_ARGS
         val result: Any? =
             when {
                 // Fast path 1: Single modern hook, no legacy hooks (most common case).
@@ -217,12 +280,12 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
         return result
     }
 
-    private fun dispatchSingleModern(
+    private fun runSingleModern(
         record: KaitHookRecord,
+        chain: SingleModernChain,
+        pooled: Boolean,
         thisObject: Any?,
-        actualArgs: Array<Any?>,
     ): Any? {
-        val chain = SingleModernChain(method, thisObject, actualArgs, this)
         return try {
             record.hooker.intercept(chain)
         } catch (t: Throwable) {
@@ -236,52 +299,175 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
             val hookerName = record.hooker.javaClass.name
             if (!chain.proceedCalled) {
                 Utils.logD("Hooker [$hookerName] crashed before proceed. Skipping.", t)
-                chain.invokeOriginal(thisObject, actualArgs)
+                chain.invokeOriginalSameArgs(thisObject)
             } else {
                 Utils.logD("Hooker [$hookerName] crashed after proceed. Restoring state.", t)
                 chain.downstreamThrowable?.let { throw it }
                 chain.downstreamResult
             }
+        } finally {
+            if (pooled) {
+                chain.release()
+            }
         }
+    }
+
+    private fun dispatchSingleModern(
+        record: KaitHookRecord,
+        thisObject: Any?,
+        actualArgs: Array<Any?>,
+    ): Any? {
+        val pool = SINGLE_CHAIN_POOL
+        val existing = pool.get()
+        val chain: SingleModernChain
+        val pooled: Boolean
+        if (existing == null) {
+            chain = SingleModernChain(method, thisObject, actualArgs, this)
+            if (actualArgs.isEmpty()) chain.reset0(method, thisObject, this)
+            pool.set(chain)
+            pooled = true
+        } else if (!existing.inUse) {
+            if (actualArgs.isEmpty()) existing.reset0(method, thisObject, this)
+            else existing.reset(method, thisObject, actualArgs, this)
+            chain = existing
+            pooled = true
+        } else {
+            chain = SingleModernChain(method, thisObject, actualArgs, this)
+            if (actualArgs.isEmpty()) chain.reset0(method, thisObject, this)
+            pooled = false
+        }
+        return runSingleModern(record, chain, pooled, thisObject)
+    }
+
+    private fun dispatchSingleModern1(
+        record: KaitHookRecord,
+        thisObject: Any?,
+        arg0: Any?,
+    ): Any? {
+        val pool = SINGLE_CHAIN_POOL
+        val existing = pool.get()
+        val chain: SingleModernChain
+        val pooled: Boolean
+        if (existing == null) {
+            chain = SingleModernChain(method, thisObject, EMPTY_ARGS, this)
+            chain.reset1(method, thisObject, arg0, this)
+            pool.set(chain)
+            pooled = true
+        } else if (!existing.inUse) {
+            existing.reset1(method, thisObject, arg0, this)
+            chain = existing
+            pooled = true
+        } else {
+            chain = SingleModernChain(method, thisObject, EMPTY_ARGS, this)
+            chain.reset1(method, thisObject, arg0, this)
+            pooled = false
+        }
+        return runSingleModern(record, chain, pooled, thisObject)
+    }
+
+    private fun dispatchSingleModern2(
+        record: KaitHookRecord,
+        thisObject: Any?,
+        arg0: Any?,
+        arg1: Any?,
+    ): Any? {
+        val pool = SINGLE_CHAIN_POOL
+        val existing = pool.get()
+        val chain: SingleModernChain
+        val pooled: Boolean
+        if (existing == null) {
+            chain = SingleModernChain(method, thisObject, EMPTY_ARGS, this)
+            chain.reset2(method, thisObject, arg0, arg1, this)
+            pool.set(chain)
+            pooled = true
+        } else if (!existing.inUse) {
+            existing.reset2(method, thisObject, arg0, arg1, this)
+            chain = existing
+            pooled = true
+        } else {
+            chain = SingleModernChain(method, thisObject, EMPTY_ARGS, this)
+            chain.reset2(method, thisObject, arg0, arg1, this)
+            pooled = false
+        }
+        return runSingleModern(record, chain, pooled, thisObject)
     }
 
     private fun validateReturnType(result: Any?) {
-        val rt = returnType ?: return
-        if (rt == Void.TYPE) return
-        if (result == null) {
-            if (rt.isPrimitive) {
-                throw NullPointerException(
-                    "Hook returned null for a primitive return type: $method"
-                )
+        val kind = returnKind
+        if (kind == RET_VOID) return
+        if (kind == RET_OBJECT) {
+            if (result != null && !returnType!!.isInstance(result)) {
+                logReturnMismatch(result)
             }
             return
         }
-        // Fast ART intrinsic check before any fallback; avoids JNI crossing on hot path.
-        if (!rt.isInstance(result) && !isBoxingCompatible(result, rt)) {
-            Utils.logD(
-                "Hook return type mismatch. Expected ${rt.name}, got ${result.javaClass.name}"
+        if (result == null) {
+            throw NullPointerException(
+                "Hook returned null for a primitive return type: $method"
             )
+        }
+        val ok =
+            when (kind) {
+                RET_INT -> result is Int
+                RET_BOOLEAN -> result is Boolean
+                RET_LONG -> result is Long
+                RET_DOUBLE -> result is Double
+                RET_FLOAT -> result is Float
+                RET_BYTE -> result is Byte
+                RET_CHAR -> result is Char
+                RET_SHORT -> result is Short
+                else -> false
+            }
+        if (!ok) {
+            logReturnMismatch(result)
         }
     }
 
-    private fun isBoxingCompatible(obj: Any, targetType: Class<*>): Boolean {
-        if (!targetType.isPrimitive) return false
-        return when (targetType) {
-            Int::class.javaPrimitiveType -> obj is Int
-            Long::class.javaPrimitiveType -> obj is Long
-            Boolean::class.javaPrimitiveType -> obj is Boolean
-            Double::class.javaPrimitiveType -> obj is Double
-            Float::class.javaPrimitiveType -> obj is Float
-            Byte::class.javaPrimitiveType -> obj is Byte
-            Char::class.javaPrimitiveType -> obj is Char
-            Short::class.javaPrimitiveType -> obj is Short
-            else -> false
+    private fun logReturnMismatch(result: Any) {
+        Utils.logD(
+            "Hook return type mismatch. Expected ${returnType?.name}, got ${result.javaClass.name}"
+        )
+    }
+
+    internal fun invokeOriginal0Safely(tObj: Any?): Any? {
+        testOriginalInvoker?.let { return it(tObj, EMPTY_ARGS) }
+        val ptr = backupArtMethod
+        if (ptr != 0L) {
+            return HookBridge.invokeBackup0(ptr, tObj)
         }
+        return invokeOriginalSafely(tObj, EMPTY_ARGS)
+    }
+
+    internal fun invokeOriginal1Safely(tObj: Any?, arg0: Any?): Any? {
+        testOriginalInvoker?.let { return it(tObj, arrayOf(arg0)) }
+        val ptr = backupArtMethod
+        if (ptr != 0L) {
+            return HookBridge.invokeBackup1(ptr, tObj, arg0)
+        }
+        return invokeOriginalSafely(tObj, arrayOf(arg0))
+    }
+
+    internal fun invokeOriginal2Safely(tObj: Any?, arg0: Any?, arg1: Any?): Any? {
+        testOriginalInvoker?.let { return it(tObj, arrayOf(arg0, arg1)) }
+        val ptr = backupArtMethod
+        if (ptr != 0L) {
+            return HookBridge.invokeBackup2(ptr, tObj, arg0, arg1)
+        }
+        return invokeOriginalSafely(tObj, arrayOf(arg0, arg1))
     }
 
     /** Safely invokes the original backup method, unwrapping [InvocationTargetException]. */
     internal fun invokeOriginalSafely(tObj: Any?, tArgs: Array<Any?>): Any? {
         testOriginalInvoker?.let { return it(tObj, tArgs) }
+        val ptr = backupArtMethod
+        if (ptr != 0L) {
+            return when (tArgs.size) {
+                0 -> HookBridge.invokeBackup0(ptr, tObj)
+                1 -> HookBridge.invokeBackup1(ptr, tObj, tArgs[0])
+                2 -> HookBridge.invokeBackup2(ptr, tObj, tArgs[0], tArgs[1])
+                else -> HookBridge.invokeBackupDirect(ptr, tObj, tArgs)
+            }
+        }
         return try {
             val b = backup
             if (b != null) {
@@ -295,6 +481,19 @@ class KaitNativeHooker<T : Executable>(private val method: T) {
     }
 
     companion object {
+        private const val RET_VOID = 0
+        private const val RET_OBJECT = 1
+        private const val RET_INT = 2
+        private const val RET_BOOLEAN = 3
+        private const val RET_LONG = 4
+        private const val RET_DOUBLE = 5
+        private const val RET_FLOAT = 6
+        private const val RET_BYTE = 7
+        private const val RET_CHAR = 8
+        private const val RET_SHORT = 9
+
+        private val SINGLE_CHAIN_POOL: ThreadLocal<SingleModernChain> = ThreadLocal()
+
         @JvmField
         val EMPTY_ARGS: Array<Any?> = emptyArray()
     }

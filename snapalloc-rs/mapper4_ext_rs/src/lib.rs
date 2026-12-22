@@ -474,12 +474,16 @@ pub const fn validate_access_region(
     buf_width: i32,
     buf_height: i32,
 ) -> bool {
-    left >= 0
-        && top >= 0
-        && width >= 0
-        && height >= 0
-        && width <= buf_width
-        && height <= buf_height
+    if left < 0 || top < 0 || width < 0 || height < 0 || buf_width < 0 || buf_height < 0 {
+        return false;
+    }
+    let Some(right) = left.checked_add(width) else {
+        return false;
+    };
+    let Some(bottom) = top.checked_add(height) else {
+        return false;
+    };
+    right <= buf_width && bottom <= buf_height
 }
 
 #[inline]

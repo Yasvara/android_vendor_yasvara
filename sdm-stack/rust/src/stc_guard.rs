@@ -173,6 +173,12 @@ impl YasStcLutGuard {
             self.consecutive_missing = self.consecutive_missing.saturating_add(1);
             self.held_lut_count = self.held_lut_count.saturating_add(1);
             hold_lut = true;
+        } else {
+            // Genuine intentional LUT disable (e.g. DisplayFeatureHal HandleACNormal clearing
+            // boot expert_wcg_srgb miLut_15) sustained past the transient hold window.
+            // Commit the disable and clear `has_valid_lut` so future disabled frames pass cleanly.
+            self.has_valid_lut = 0;
+            self.consecutive_missing = 0;
         }
 
         if obs.pcc_present != 0 {

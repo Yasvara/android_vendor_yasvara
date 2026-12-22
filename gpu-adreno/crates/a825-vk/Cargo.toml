@@ -1,0 +1,16 @@
+[package]
+name = "a825-vk"
+version = "0.1.0"
+edition = "2021"
+description = "Yasvara pure-Rust Vulkan 1.3 ICD & Android HAL (HMI) driver for Adreno 825 (SM8735)"
+
+[lib]
+name = "vulkan_yasvara"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }
+a825-kgsl = { path = "../a825-kgsl" }
+a825-pm4 = { path = "../a825-pm4" }
+a825-ir3 = { path = "../a825-ir3" }
+a825-spirv = { path = "../a825-spirv" }

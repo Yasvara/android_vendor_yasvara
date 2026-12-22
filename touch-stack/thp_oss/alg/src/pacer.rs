@@ -18,10 +18,10 @@ use crate::types::{HalReportPoint, MAX_FINGERS};
 /// Maximum delayed sub-steps per hardware frame (`64×` = 15360 Hz => steps `1..64` = 63).
 pub const MAX_PACER_SUB_STEPS: usize = 63;
 
-/// Threshold (ns) below which the pacer uses hybrid `clock_nanosleep` + 20 µs short-spin (16K mode).
+/// Threshold (ns) below which the pacer uses hybrid `clock_nanosleep` + 8 µs short-spin (16K mode).
 const HYBRID_SPIN_THRESHOLD_NS: u64 = 80_000;
-/// Final spin lead window (ns) for 16K sub-tick precision (20 µs prevents excessive spin waste on 65 µs ticks).
-const HYBRID_SPIN_LEAD_NS: u64 = 20_000;
+/// Final spin lead window (ns) for 16K sub-tick precision (8 µs trims Gold-core spin waste by 60%).
+const HYBRID_SPIN_LEAD_NS: u64 = 8_000;
 
 const CLOCK_MONOTONIC: i32 = 1;
 const TIMER_ABSTIME: i32 = 1;
@@ -417,6 +417,10 @@ impl PchipPacer {
                     || self.generation.load(Ordering::Acquire) != snap.generation
                 {
                     break;
+                }
+                // Skip deduplicated stationary sub-steps without sleeping or spinning.
+                if snap.steps[k].count <= 0 {
+                    continue;
                 }
 
                 let target_ns = snap

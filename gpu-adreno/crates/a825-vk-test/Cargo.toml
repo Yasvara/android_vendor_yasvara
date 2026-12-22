@@ -1,0 +1,8 @@
+[package]
+name = "a825-vk-test"
+version = "0.1.0"
+edition = "2021"
+description = "Live Android ARM64 Vulkan Compute ICD & HAL (HMI) end-to-end test harness"
+
+[dependencies]
+a825-spirv = { path = "../a825-spirv" }

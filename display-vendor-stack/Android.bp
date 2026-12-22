@@ -1,0 +1,387 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unified Soong blueprint for Yasvara OS 17 Display/Color/SDM/ODM vendor stack
+// Target: Poco F7 (onyx / SM8735, Cortex-A720 + X4, ARMv9.2-A, STRICTLY NO SVE/SVE2, 64-bit only)
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_display_vendor_cc_defaults",
+    compile_multilib: "64",
+    local_include_dirs: ["include"],
+    cflags: [
+        "-O3",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+        "-Wno-unused-parameter",
+        "-fno-exceptions",
+        "-fno-operator-names",
+        "-fstack-protector-strong",
+        "-D_FORTIFY_SOURCE=2",
+        "-mbranch-protection=standard",
+    ],
+    arch: {
+        arm64: {
+            cflags: [
+                "-march=armv9.2-a+crc+crypto+sha3+dotprod+fp16+i8mm+bf16+nosve+nosve2",
+                "-mtune=cortex-a720",
+            ],
+        },
+    },
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-z,relro",
+    ],
+}
+
+// ---------------------------------------------------------------------------
+// 0. Zero-allocation #![no_std] Rust hot-path library
+// ---------------------------------------------------------------------------
+rust_ffi_static {
+    name: "libyasvara_display_vendor_rs",
+    crate_name: "yasvara_display_vendor_rs",
+    srcs: ["rust/src/lib.rs"],
+    export_include_dirs: ["rust/include"],
+    vendor_available: true,
+    compile_multilib: "64",
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+        "-C", "opt-level=3",
+    ],
+    arch: {
+        arm64: {
+            flags: [
+                "-C",
+                "target-cpu=cortex-a720",
+                "-C",
+                "target-feature=+neon,+crc,+lse,+fp16,+dotprod,+i8mm,+bf16,-sve,-sve2",
+            ],
+        },
+    },
+}
+
+rust_test_host {
+    name: "yasvara_display_vendor_rs_test",
+    crate_name: "yasvara_display_vendor_rs",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+// ---------------------------------------------------------------------------
+// 1. libdisplayqos.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdisplayqos_yasvara",
+    stem: "libdisplayqos",
+    overrides: ["libdisplayqos"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libdisplayqos"],
+    export_include_dirs: ["libdisplayqos"],
+    srcs: [
+        "libdisplayqos/qos_parser.cpp",
+        "libdisplayqos/qos_impl.cpp",
+    ],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libdisplaydebug",
+        "libtinyxml2",
+        "liblog",
+    ],
+    cflags: ["-DLOG_TAG=\"DisplayQoS\""],
+}
+
+// ---------------------------------------------------------------------------
+// 2. libdisplayskuutils.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdisplayskuutils_yasvara",
+    stem: "libdisplayskuutils",
+    overrides: ["libdisplayskuutils"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libdisplayskuutils/include"],
+    export_include_dirs: ["libdisplayskuutils/include"],
+    srcs: ["libdisplayskuutils/display_sku_utils.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdmutils",
+    ],
+    cflags: ["-DLOG_TAG=\"DisplaySkuUtils\""],
+}
+
+// ---------------------------------------------------------------------------
+// 3. libsdm-disp-vndapis.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsdm-disp-vndapis_yasvara",
+    stem: "libsdm-disp-vndapis",
+    overrides: ["libsdm-disp-vndapis"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libsdm_disp_vndapis"],
+    header_libs: ["display_headers"],
+    srcs: [
+        "libsdm_disp_vndapis/disp_vndapis_ipc.cpp",
+        "libsdm_disp_vndapis/disp_vndapis_exports.cpp",
+    ],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libdisplaydebug",
+        "libqservice",
+        "libbinder",
+        "libcutils",
+        "libutils",
+        "liblog",
+    ],
+    cflags: ["-DLOG_TAG=\"DispVndApis\""],
+}
+
+// ---------------------------------------------------------------------------
+// 4. libsdm-brightnessaware-parser.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsdm-brightnessaware-parser_yasvara",
+    stem: "libsdm-brightnessaware-parser",
+    overrides: ["libsdm-brightnessaware-parser"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libsdm_brightnessaware_parser"],
+    export_include_dirs: ["libsdm_brightnessaware_parser"],
+    header_libs: ["display_headers"],
+    srcs: ["libsdm_brightnessaware_parser/ba_parser_imp.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libjsoncpp",
+    ],
+    cflags: ["-DLOG_TAG=\"BrightnessAwareParser\""],
+}
+
+// ---------------------------------------------------------------------------
+// 5. libsdm-colormgr-algo.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsdm-colormgr-algo_yasvara",
+    stem: "libsdm-colormgr-algo",
+    overrides: ["libsdm-colormgr-algo"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libsdm_colormgr_algo"],
+    header_libs: ["display_headers"],
+    srcs: [
+        "libsdm_colormgr_algo/color_mgr_algo_impl.cpp",
+        "libsdm_colormgr_algo/gamut_algo.cpp",
+        "libsdm_colormgr_algo/igc_algo.cpp",
+        "libsdm_colormgr_algo/gc_algo.cpp",
+    ],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "liblog",
+        "libdisplaydebug",
+    ],
+    cflags: ["-DLOG_TAG=\"SDM\""],
+}
+
+// ---------------------------------------------------------------------------
+// 6. libsnapdragoncolor-qdcm.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsnapdragoncolor-qdcm_yasvara",
+    stem: "libsnapdragoncolor-qdcm",
+    overrides: ["libsnapdragoncolor-qdcm"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libsnapdragoncolor_qdcm"],
+    header_libs: ["display_headers"],
+    srcs: ["libsnapdragoncolor_qdcm/stc_qdcm_impl.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdm-color",
+        "libbinder",
+        "libsdmutils",
+    ],
+    cflags: ["-DLOG_TAG=\"StcQdcmImpl\""],
+}
+
+// ---------------------------------------------------------------------------
+// 7. libsnapdragoncolor-manager.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libsnapdragoncolor-manager_yasvara",
+    stem: "libsnapdragoncolor-manager",
+    overrides: ["libsnapdragoncolor-manager"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libsnapdragoncolor_manager/include"],
+    export_include_dirs: ["libsnapdragoncolor_manager/include"],
+    header_libs: ["display_headers"],
+    srcs: ["libsnapdragoncolor_manager/src/snapdragon_color_manager.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "liblog",
+        "libcutils",
+        "libutils",
+        "libdisplaydebug",
+        "libsdm-color",
+        "libbinder",
+        "libsdmutils",
+        "libdrm",
+    ],
+    cflags: ["-DLOG_TAG=\"SnapdragonColorManager\""],
+}
+
+// ---------------------------------------------------------------------------
+// 8. libcolortempmode.so (odm / device_specific)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libcolortempmode_yasvara",
+    stem: "libcolortempmode",
+    overrides: ["libcolortempmode"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    device_specific: true,
+    local_include_dirs: ["libcolortempmode"],
+    export_include_dirs: ["libcolortempmode"],
+    srcs: ["libcolortempmode/ColorTempMode.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libbase",
+        "libcutils",
+        "liblog",
+        "libmiXmlParser",
+        "libutils",
+    ],
+    cflags: ["-DLOG_TAG=\"COLORTEMPMODE\""],
+}
+
+// ---------------------------------------------------------------------------
+// 9. libdisplaycount.so (odm / device_specific)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdisplaycount_yasvara",
+    stem: "libdisplaycount",
+    overrides: ["libdisplaycount"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    device_specific: true,
+    local_include_dirs: ["libdisplaycount"],
+    export_include_dirs: ["libdisplaycount"],
+    srcs: ["libdisplaycount/DisplayCount.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    cflags: ["-DLOG_TAG=\"displaycount\""],
+}
+
+// ---------------------------------------------------------------------------
+// 10. libdisplaylog.so (odm / device_specific)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdisplaylog_yasvara",
+    stem: "libdisplaylog",
+    overrides: ["libdisplaylog"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    device_specific: true,
+    local_include_dirs: ["libdisplaylog"],
+    export_include_dirs: ["libdisplaylog"],
+    srcs: ["libdisplaylog/DisplayLog.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    cflags: ["-DLOG_TAG=\"displaylog\""],
+}
+
+// ---------------------------------------------------------------------------
+// 11. libBlAlgointf.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libBlAlgointf_yasvara",
+    stem: "libBlAlgointf",
+    overrides: ["libBlAlgointf"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libblalgointf"],
+    export_include_dirs: ["libblalgointf"],
+    srcs: ["libblalgointf/brightness_algo.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libcutils",
+        "libjsoncpp",
+        "liblog",
+        "libutils",
+    ],
+    cflags: ["-DLOG_TAG=\"BrightnessAlgo\""],
+}
+
+// ---------------------------------------------------------------------------
+// 12. libdfintf.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdfintf_yasvara",
+    stem: "libdfintf",
+    overrides: ["libdfintf"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libdfintf"],
+    export_include_dirs: ["libdfintf"],
+    srcs: ["libdfintf/display_feature_intf.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libbinder_ndk",
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+        "vendor.xiaomi.hardware.displayfeature_aidl-V2-ndk",
+    ],
+    cflags: ["-DLOG_TAG=\"DisplayFeatureIntf\""],
+}
+
+// ---------------------------------------------------------------------------
+// 13. libdigital-dimming.so (vendor)
+// ---------------------------------------------------------------------------
+cc_library_shared {
+    name: "libdigital-dimming_yasvara",
+    stem: "libdigital-dimming",
+    overrides: ["libdigital-dimming"],
+    defaults: ["yasvara_display_vendor_cc_defaults"],
+    vendor: true,
+    local_include_dirs: ["libdigital_dimming"],
+    export_include_dirs: ["libdigital_dimming"],
+    header_libs: ["display_headers"],
+    srcs: ["libdigital_dimming/digital_dimming.cpp"],
+    static_libs: ["libyasvara_display_vendor_rs"],
+    shared_libs: [
+        "libcutils",
+        "libdisplaydebug",
+        "liblog",
+        "libutils",
+    ],
+    cflags: ["-DLOG_TAG=\"DigitalDimming\""],
+}

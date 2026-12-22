@@ -4,6 +4,7 @@
  */
 #define LOG_TAG "pasangd"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/klog.h>
@@ -35,6 +36,11 @@
 #include "pasang_ffi.h"
 
 #ifndef PASANG_RECOVERY_MODE
+namespace yasvara {
+void emergencyDrmRenderText(const std::string& text);
+void emergencyDrmClose();
+} // namespace yasvara
+
 namespace {
 
 using android::IPCThreadState;
@@ -238,27 +244,137 @@ void captureCmdToFile(const char* outPath, const char* const argv[]) {
     }
 }
 
-int runBootWatchdog() {
-    // Wait up to 120s for sys.boot_completed=1; exit immediately (0 KB RAM) on healthy boot.
-    constexpr int kTimeoutSec = 120;
-    for (int elapsed = 0; elapsed < kTimeoutSec; elapsed += 2) {
-        if (android::base::GetProperty("sys.boot_completed", "") == "1") {
-            return 0;
+bool isUsbConfigured() {
+    bool anyReadable = false;
+    if (DIR* dir = opendir("/sys/class/udc")) {
+        while (struct dirent* ent = readdir(dir)) {
+            if (ent->d_name[0] == '.') continue;
+            std::string p = std::string("/sys/class/udc/") + ent->d_name + "/state";
+            std::ifstream f(p);
+            std::string state;
+            if (f && std::getline(f, state)) {
+                anyReadable = true;
+                if (state.rfind("configured", 0) == 0) {
+                    closedir(dir);
+                    return true;
+                }
+            }
         }
-        std::this_thread::sleep_for(std::chrono::seconds(2));
+        closedir(dir);
     }
-    if (android::base::GetProperty("sys.boot_completed", "") == "1") {
-        return 0;
+    if (anyReadable) return false;
+    // Fallback when UDC sysfs node lacks sysfs_udc genfscon label: live ADB daemon + config.
+    const std::string usbCfg = android::base::GetProperty("sys.usb.config", "");
+    return android::base::GetProperty("init.svc.adbd", "") == "running" &&
+           usbCfg.find("adb") != std::string::npos;
+}
+
+std::string captureCmdTailLines(const char* const argv[], size_t maxLines) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return {};
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        execv(argv[0], const_cast<char* const*>(argv));
+        _exit(127);
     }
+    close(pipefd[1]);
+    std::string raw;
+    if (pid > 0) {
+        fcntl(pipefd[0], F_SETFL, O_NONBLOCK);
+        char buf[1024];
+        for (int i = 0; i < 20; ++i) {
+            ssize_t n;
+            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+                if (raw.size() < 16384) raw.append(buf, static_cast<size_t>(n));
+            }
+            int status = 0;
+            if (waitpid(pid, &status, WNOHANG) == pid) {
+                while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+                    if (raw.size() < 16384) raw.append(buf, static_cast<size_t>(n));
+                }
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        int status = 0;
+        if (waitpid(pid, &status, WNOHANG) == 0) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
+        }
+    }
+    close(pipefd[0]);
 
-    LOG(ERROR) << "pasang-boot-watchdog: boot did not complete in " << kTimeoutSec
-               << "s; dumping diagnostics to /metadata/yasvara/boot_fail and rebooting to recovery";
+    std::vector<std::string> lines;
+    size_t start = 0;
+    while (start < raw.size()) {
+        size_t nl = raw.find('\n', start);
+        std::string line = (nl == std::string::npos) ? raw.substr(start) : raw.substr(start, nl - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty() && line.rfind("--------- beginning of", 0) != 0) {
+            lines.push_back(std::move(line));
+        }
+        if (nl == std::string::npos) break;
+        start = nl + 1;
+    }
+    std::string out;
+    size_t from = lines.size() > maxLines ? lines.size() - maxLines : 0;
+    for (size_t i = from; i < lines.size(); ++i) {
+        out += "<3>" + lines[i].substr(0, 120) + "\n";
+    }
+    return out;
+}
 
-    mkdir("/metadata/yasvara", 0770);
-    mkdir("/metadata/yasvara/boot_fail", 0770);
+void writeLiveAlert(int elapsedSec, int timeoutSec, bool holding, bool usbConfigured) {
+    mkdir("/metadata/yasvara", 0755);
+    chmod("/metadata/yasvara", 0755);
+    mkdir("/metadata/yasvara/boot_fail", 0755);
+    chmod("/metadata/yasvara/boot_fail", 0755);
+
+    std::string alert;
+    if (holding) {
+        alert += "<3>[YASVARA CRASH HOLD] Boot stalled t=" + std::to_string(elapsedSec) +
+                 "s | USB ADB LIVE (run: ./yv crash)\n";
+    } else {
+        int rem = timeoutSec > elapsedSec ? (timeoutSec - elapsedSec) : 0;
+        alert += "<4>[YASVARA BOOT WATCHDOG] Stalled t=" + std::to_string(elapsedSec) + "s | " +
+                 (usbConfigured ? "USB detected -> HOLD in " : "Auto-Pulih recovery in ") +
+                 std::to_string(rem) + "s\n";
+    }
+    alert += "<6>slot=" + android::base::GetProperty("ro.boot.slot_suffix", "?") +
+             " sf=" + android::base::GetProperty("init.svc.surfaceflinger", "?") +
+             " zygote=" + android::base::GetProperty("init.svc.zygote", "?") +
+             " vold=" + android::base::GetProperty("init.svc.vold", "?") +
+             " netd=" + android::base::GetProperty("init.svc.netd", "?") + "\n";
+
+    const char* const crash_cmd[] = {"/system/bin/logcat", "-d", "-b", "crash", "-v", "brief", "-t", "6", nullptr};
+    std::string tail = captureCmdTailLines(crash_cmd, 4);
+    if (tail.empty()) {
+        const char* const err_cmd[] = {"/system/bin/logcat", "-d", "-b", "main,system", "-v", "brief", "-t", "12", "*:E", nullptr};
+        tail = captureCmdTailLines(err_cmd, 4);
+    }
+    alert += tail;
+
+    const char* tmpPath = "/metadata/yasvara/boot_fail/.live_alert.tmp";
+    const char* dstPath = "/metadata/yasvara/boot_fail/live_alert.txt";
+    writeTextFile(tmpPath, alert);
+    chmod(tmpPath, 0644);
+    rename(tmpPath, dstPath);
+}
+
+void dumpBootDiagnostics(const char* mode, int elapsedSec, bool usbConfigured) {
+    mkdir("/metadata/yasvara", 0755);
+    chmod("/metadata/yasvara", 0755);
+    mkdir("/metadata/yasvara/boot_fail", 0755);
+    chmod("/metadata/yasvara/boot_fail", 0755);
 
     std::string reason;
-    reason += "timeout_sec=" + std::to_string(kTimeoutSec) + "\n";
+    reason += std::string("mode=") + mode + "\n";
+    reason += "elapsed_sec=" + std::to_string(elapsedSec) + "\n";
+    reason += std::string("usb_configured=") + (usbConfigured ? "1" : "0") + "\n";
     reason += "slot=" + android::base::GetProperty("ro.boot.slot_suffix", "unknown") + "\n";
     reason += "build=" + android::base::GetProperty("ro.build.display.id", "unknown") + "\n";
     reason += "vendor.all.modules.ready=" + android::base::GetProperty("vendor.all.modules.ready", "") + "\n";
@@ -266,8 +382,11 @@ int runBootWatchdog() {
     reason += "init.svc.gki.modprobe=" + android::base::GetProperty("init.svc.gki.modprobe", "") + "\n";
     reason += "init.svc.surfaceflinger=" + android::base::GetProperty("init.svc.surfaceflinger", "") + "\n";
     reason += "init.svc.zygote=" + android::base::GetProperty("init.svc.zygote", "") + "\n";
+    reason += "init.svc.vold=" + android::base::GetProperty("init.svc.vold", "") + "\n";
+    reason += "init.svc.netd=" + android::base::GetProperty("init.svc.netd", "") + "\n";
     reason += "sys.usb.config=" + android::base::GetProperty("sys.usb.config", "") + "\n";
     writeTextFile("/metadata/yasvara/boot_fail/reason.txt", reason);
+    chmod("/metadata/yasvara/boot_fail/reason.txt", 0644);
 
     // Direct kernel ring buffer via klogctl (fallback to /system/bin/dmesg).
     int klen = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, nullptr, 0);
@@ -285,6 +404,9 @@ int runBootWatchdog() {
 
     copyProcFile("/proc/modules", "/metadata/yasvara/boot_fail/modules.log");
     copyProcFile("/proc/cmdline", "/metadata/yasvara/boot_fail/cmdline.log");
+    copyProcFile("/proc/mounts", "/metadata/yasvara/boot_fail/mounts.log");
+    copyProcFile("/apex/apex-info-list.xml", "/metadata/yasvara/boot_fail/apex_info.xml");
+    copyProcFile("/linkerconfig/ld.config.txt", "/metadata/yasvara/boot_fail/ld.config.txt");
 
     const char* const logcat_cmd[] = {"/system/bin/logcat", "-d", "-b", "all", "-t", "2000", nullptr};
     captureCmdToFile("/metadata/yasvara/boot_fail/logcat.log", logcat_cmd);
@@ -296,6 +418,177 @@ int runBootWatchdog() {
     captureCmdToFile("/metadata/yasvara/boot_fail/ps.log", ps_cmd);
 
     sync();
+}
+
+std::string buildEmergencyDrmText(int elapsedSec, int timeoutSec, bool holding, bool usbConfigured) {
+    std::string out;
+    out += "<3>============================================================\n";
+    if (holding) {
+        out += "<3>  YASVARA EARLY-BOOT CRASH HOLD (t=" + std::to_string(elapsedSec) + "s)\n";
+        out += "<6>  SurfaceFlinger NOT running | USB ADB LIVE (run: ./yv crash)\n";
+    } else {
+        int rem = timeoutSec > elapsedSec ? (timeoutSec - elapsedSec) : 0;
+        out += "<3>  YASVARA EARLY-BOOT WATCHDOG ALERT (t=" + std::to_string(elapsedSec) + "s)\n";
+        out += "<4>  SurfaceFlinger NOT running | " +
+               std::string(usbConfigured ? "USB HOLD in " : "Auto-Pulih recovery in ") +
+               std::to_string(rem) + "s\n";
+    }
+    out += "<3>============================================================\n";
+    out += "<6>slot=" + android::base::GetProperty("ro.boot.slot_suffix", "?") +
+           " build=" + android::base::GetProperty("ro.build.display.id", "?") + "\n";
+    out += "<4>apexd.status=" + android::base::GetProperty("apexd.status", "(empty)") +
+           " apex.all.ready=" + android::base::GetProperty("apex.all.ready", "(empty)") + "\n";
+    out += "<4>svc: apexd=" + android::base::GetProperty("init.svc.apexd", "?") +
+           " snapde=" + android::base::GetProperty("init.svc.apexd-snapshotde", "?") +
+           " vold=" + android::base::GetProperty("init.svc.vold", "?") +
+           " sf=" + android::base::GetProperty("init.svc.surfaceflinger", "?") +
+           " adbd=" + android::base::GetProperty("init.svc.adbd", "?") + "\n";
+
+    // Include latest fatal logcat lines from live_alert.txt so linker/userspace crashes
+    // show up directly on the emergency DRM screen alongside kernel dmesg.
+    {
+        std::ifstream af("/metadata/yasvara/boot_fail/live_alert.txt");
+        if (af) {
+            std::string aline;
+            int idx = 0;
+            bool headerPrinted = false;
+            while (std::getline(af, aline)) {
+                ++idx;
+                if (idx <= 2 || aline.empty()) continue;
+                if (!headerPrinted) {
+                    out += "<3>--- Fatal logcat ---\n";
+                    headerPrinted = true;
+                }
+                out += aline.substr(0, 110) + "\n";
+            }
+        }
+    }
+    out += "<6>--- Last kernel dmesg (filtered) ---\n";
+
+    int klen = klogctl(10 /* SYSLOG_ACTION_SIZE_BUFFER */, nullptr, 0);
+    if (klen > 0 && klen <= 4 * 1024 * 1024) {
+        std::string kbuf(static_cast<size_t>(klen), '\0');
+        int got = klogctl(3 /* SYSLOG_ACTION_READ_ALL */, kbuf.data(), klen);
+        if (got > 0) {
+            kbuf.resize(static_cast<size_t>(got));
+            std::vector<std::string> kept;
+            size_t pos = 0;
+            while (pos < kbuf.size()) {
+                size_t nl = kbuf.find('\n', pos);
+                std::string line = (nl == std::string::npos) ? kbuf.substr(pos)
+                                                             : kbuf.substr(pos, nl - pos);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!line.empty() &&
+                    line.find("spf-core") == std::string::npos &&
+                    line.find("gpr_send_pkt") == std::string::npos &&
+                    line.find("mca_") == std::string::npos &&
+                    line.find("qcom_subpmic") == std::string::npos &&
+                    line.find("qcom_q6v5_pas") == std::string::npos) {
+                    kept.push_back(std::move(line));
+                }
+                if (nl == std::string::npos) break;
+                pos = nl + 1;
+            }
+            size_t from = kept.size() > 32 ? kept.size() - 32 : 0;
+            for (size_t i = from; i < kept.size(); ++i) {
+                out += kept[i].substr(0, 110) + "\n";
+            }
+        }
+    }
+    return out;
+}
+
+int runBootWatchdog() {
+    // Clear any stale live alert from a previous stalled boot.
+    unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+
+    constexpr int kAlertStartSec = 25;
+    constexpr int kDrmFallbackSec = 30;
+    constexpr int kTimeoutSec = 90;
+    const bool isUserdebug = android::base::GetProperty("ro.build.type", "user") != "user";
+    bool drmActive = false;
+
+    int elapsed = 0;
+    for (; elapsed < kTimeoutSec; elapsed += 2) {
+        if (android::base::GetProperty("sys.boot_completed", "") == "1") {
+            if (drmActive) yasvara::emergencyDrmClose();
+            unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+            return 0;
+        }
+        const bool sfRunning =
+                android::base::GetProperty("init.svc.surfaceflinger", "") == "running";
+        if (sfRunning && drmActive) {
+            yasvara::emergencyDrmClose();
+            drmActive = false;
+        }
+        if (isUserdebug && elapsed >= kAlertStartSec &&
+            (elapsed == kAlertStartSec || (elapsed - kAlertStartSec) % 5 == 0 ||
+             (elapsed - kAlertStartSec) % 5 == 1)) {
+            const bool usb = isUsbConfigured();
+            writeLiveAlert(elapsed, kTimeoutSec, false, usb);
+            if (!sfRunning && elapsed >= kDrmFallbackSec) {
+                yasvara::emergencyDrmRenderText(
+                        buildEmergencyDrmText(elapsed, kTimeoutSec, false, usb));
+                drmActive = true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+    }
+    if (android::base::GetProperty("sys.boot_completed", "") == "1") {
+        if (drmActive) yasvara::emergencyDrmClose();
+        unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+        return 0;
+    }
+
+    bool usbNow = isUsbConfigured();
+    if (isUserdebug && usbNow) {
+        LOG(ERROR) << "pasang-boot-watchdog: boot stalled at " << elapsed
+                   << "s with USB configured; dumping diagnostics and HOLDING with live ADB";
+        dumpBootDiagnostics("watchdog_hold_usb", elapsed, true);
+        writeLiveAlert(elapsed, kTimeoutSec, true, true);
+        if (android::base::GetProperty("init.svc.surfaceflinger", "") != "running") {
+            yasvara::emergencyDrmRenderText(
+                    buildEmergencyDrmText(elapsed, kTimeoutSec, true, true));
+            drmActive = true;
+        }
+
+        int disconnectedSec = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(5));
+            elapsed += 5;
+            if (android::base::GetProperty("sys.boot_completed", "") == "1") {
+                if (drmActive) yasvara::emergencyDrmClose();
+                unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+                return 0;
+            }
+            if (isUsbConfigured()) {
+                disconnectedSec = 0;
+                writeLiveAlert(elapsed, kTimeoutSec, true, true);
+                if (android::base::GetProperty("init.svc.surfaceflinger", "") != "running") {
+                    yasvara::emergencyDrmRenderText(
+                            buildEmergencyDrmText(elapsed, kTimeoutSec, true, true));
+                    drmActive = true;
+                } else if (drmActive) {
+                    yasvara::emergencyDrmClose();
+                    drmActive = false;
+                }
+            } else {
+                disconnectedSec += 5;
+                if (disconnectedSec >= 15) {
+                    LOG(ERROR) << "pasang-boot-watchdog: USB disconnected during hold; rebooting to recovery";
+                    if (drmActive) yasvara::emergencyDrmClose();
+                    dumpBootDiagnostics("watchdog_hold_usb_unplugged", elapsed, false);
+                    android::base::SetProperty("sys.powerctl", "reboot,recovery");
+                    return 0;
+                }
+            }
+        }
+    }
+
+    LOG(ERROR) << "pasang-boot-watchdog: boot did not complete in " << kTimeoutSec
+               << "s; dumping diagnostics to /metadata/yasvara/boot_fail and rebooting to recovery";
+    if (drmActive) yasvara::emergencyDrmClose();
+    dumpBootDiagnostics("watchdog_recovery", elapsed, usbNow);
     android::base::SetProperty("sys.powerctl", "reboot,recovery");
     return 0;
 }

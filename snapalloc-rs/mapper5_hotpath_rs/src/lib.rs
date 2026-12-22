@@ -1014,10 +1014,10 @@ pub unsafe extern "C" fn yasvara_mapper5_decode_crop(
     let Ok(count) = usize::try_from(raw_count) else {
         return AIMAPPER_ERROR_BAD_VALUE;
     };
-    *out_num_rects = count;
     if count > max_rects || (count > 0 && out_rects.is_null()) {
         return AIMAPPER_ERROR_BAD_VALUE;
     }
+    *out_num_rects = count;
     for i in 0..count {
         let (Some(left), Some(top), Some(right), Some(bottom)) = (
             reader.read_i32(),

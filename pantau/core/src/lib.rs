@@ -109,11 +109,28 @@ impl Engine {
 
     pub fn configure(&mut self, profile_bytes: &[u8]) -> LifeActions {
         let p = HudProfile::parse(profile_bytes);
+        let prev_collapsed = self.life.profile().collapsed_mask;
         if p == *self.life.profile() && self.work_snap.tick_boottime_ns != 0 {
             return self.last_actions;
         }
         let now = boottime_ns();
         self.last_actions = self.life.set_profile(p, now);
+        if ((prev_collapsed ^ p.collapsed_mask) & 1) != 0 && self.last_actions.hud_visible {
+            self.hud.trigger_classic_anim(p.widget_collapsed(schema::WidgetId::Classic), now);
+        }
+        if ((prev_collapsed ^ p.collapsed_mask) & (1 << (schema::WidgetId::Processes as u8))) != 0
+            && self.last_actions.hud_visible
+        {
+            self.hud.trigger_procs_anim(p.widget_collapsed(schema::WidgetId::Processes), now);
+        }
+        self.stamp_jejak_actions(&mut self.last_actions.clone());
+        if self.hud.is_animating() && self.last_actions.hud_visible {
+            self.last_actions.timer_ms = if self.last_actions.timer_ms == 0 {
+                16
+            } else {
+                self.last_actions.timer_ms.min(16)
+            };
+        }
         if self.last_actions.active_consumers != 0 && self.work_snap.tick_boottime_ns == 0 {
             self.tick_at(now);
         }
@@ -371,6 +388,9 @@ impl Engine {
         a.tap_sf_mask = if self.jejak.active { self.jejak.tap_sf_mask } else { 0 };
         a.tap_uid_mode = if self.jejak.active { self.jejak.tap_uid_mode } else { 0 };
         a.tap_ttl_sec = if self.jejak.active { self.jejak.tap_ttl_sec } else { 0 };
+        if self.hud.is_animating() && a.hud_visible {
+            a.timer_ms = if a.timer_ms == 0 { 16 } else { a.timer_ms.min(16) };
+        }
     }
 
     /// Ingests drained SurfaceFlinger tap record batches into the active Jejak session (0 alloc).

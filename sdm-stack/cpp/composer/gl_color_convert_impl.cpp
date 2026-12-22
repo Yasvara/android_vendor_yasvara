@@ -185,10 +185,11 @@ int GLColorConvertImpl::Blit(const native_handle_t *src_hnd, const native_handle
   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kFullScreenVertices);
   glEnableVertexAttribArray(1);
   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, kFullScreenTexCoords);
-  glDrawArrays(GL_TRIANGLES, 0, 3);
 
   std::vector<shared_ptr<Fence>> in_fence = {Fence::Merge(src_acquire_fence, dst_acquire_fence)};
   WaitOnInputFence(in_fence);
+
+  glDrawArrays(GL_TRIANGLES, 0, 3);
 
   // Create output fence for client to wait on.
   CreateOutputFence(release_fence);

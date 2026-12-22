@@ -125,8 +125,9 @@ inline uint8_t FormatBppX2(sdm::LayerBufferFormat fmt) {
     case sdm::kFormatYCbCr420SemiPlanarVenus:
     case sdm::kFormatYCrCb420SemiPlanarVenus:
     case sdm::kFormatYCbCr420SPVenusUbwc:
-    case sdm::kFormatYCbCr420TP10Ubwc:
       return 3;
+    case sdm::kFormatYCbCr420TP10Ubwc:
+      return 4;  // 2.0 Bpp (10-bit packed TP10 UBWC)
     case sdm::kFormatYCbCr420P010:
     case sdm::kFormatYCbCr420P010Ubwc:
     case sdm::kFormatYCbCr420P010Venus:
@@ -261,14 +262,15 @@ YasResourceProxy::YasResourceProxy(const std::vector<sdm::HWResourceInfo> &hw_re
     pipe_tables_[i] = PackPipeTable(hw_res_info[i]);
     const float fudge = hw_res_info[i].ib_fudge_factor;
     ib_fudge_x100_[i] = (fudge >= 1.0f && fudge < 10.0f) ? static_cast<uint32_t>(fudge * 100.0f) : 125u;
+    max_sde_clk_[i] = hw_res_info[i].max_sde_clk;
     ubwc_v4_[i] = (hw_res_info[i].ubwc_version != 1u);
     if (hw_res_info[i].cac_version != sdm::kCacVersionNone) {
       cac_supported_ = true;
     }
-    ALOGI("YasResourceProxy core[%u] vig=%u dma=%u pipes=%u stages=%u fudge=%u ubwc_v=%u cac=%d",
+    ALOGI("YasResourceProxy core[%u] vig=%u dma=%u pipes=%u stages=%u fudge=%u max_clk=%u ubwc_v=%u cac=%d",
           cores_[i].core_id, cores_[i].num_vig_pipe, cores_[i].num_dma_pipe,
           pipe_tables_[i].count, cores_[i].num_blending_stages, ib_fudge_x100_[i],
-          hw_res_info[i].ubwc_version, cac_supported_ ? 1 : 0);
+          max_sde_clk_[i], hw_res_info[i].ubwc_version, cac_supported_ ? 1 : 0);
   }
 }
 
@@ -549,6 +551,14 @@ void YasResourceProxy::UpdateDispEntry(DispEntry *e, sdm::DisplayId display_id,
   e->v_total = client_ctx.display_attributes.v_total;
   e->h_total = client_ctx.display_attributes.h_total;
   e->lm_split = (client_ctx.hw_panel_info.split_info.right_split > 0);
+  if (e->max_sde_clk == 0) {
+    for (size_t i = 0; i < core_count_; i++) {
+      if (cores_[i].core_id == e->core_id && max_sde_clk_[i] > 0) {
+        e->max_sde_clk = max_sde_clk_[i];
+        break;
+      }
+    }
+  }
 }
 
 void YasResourceProxy::FetchDefaultQos(DispEntry *e) {
@@ -648,14 +658,16 @@ void YasResourceProxy::PackPrepareInput(const DispEntry *disp, const sdm::HWLaye
   out->fps = disp->fps;
   out->v_total = disp->v_total;
   out->h_total = disp->h_total;
-  out->max_sde_clk = disp->max_sde_clk;
   uint32_t fudge = 125u;
+  uint32_t hw_max_clk = 0u;
   for (size_t c = 0; c < core_count_; c++) {
     if (cores_[c].core_id == disp->core_id) {
       fudge = ib_fudge_x100_[c];
+      hw_max_clk = max_sde_clk_[c];
       break;
     }
   }
+  out->max_sde_clk = disp->max_sde_clk > 0 ? disp->max_sde_clk : hw_max_clk;
   out->ib_fudge_x100 = fudge;
   out->default_qos = disp->default_qos;
 

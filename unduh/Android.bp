@@ -1,0 +1,57 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Unduh — Pure `#![no_std]` Rust parallel HTTP/HTTPS + Full BitTorrent (BEP-3/5/9/10/11/15/23)
+// engine, lazy daemon (`unduhd`), multi-call CLI (`unduh`), and Kait browser hook.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libunduh_core",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "unduh_core",
+    srcs: ["core/src/lib.rs"],
+    system_ext_specific: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "unduh_core_test",
+    crate_name: "unduh_core",
+    srcs: ["core/src/lib.rs"],
+    edition: "2021",
+    shared_libs: [
+        "libssl",
+        "libcrypto",
+    ],
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "unduhd",
+    defaults: ["yasvara_hw_cc_defaults"],
+    system_ext_specific: true,
+    compile_multilib: "64",
+    symlinks: ["unduh"],
+    srcs: ["bin/entry.c"],
+    static_libs: ["libunduh_core"],
+    shared_libs: [
+        "libssl",
+        "libcrypto",
+    ],
+    ldflags: ["-Wl,--gc-sections"],
+    init_rc: ["unduhd.rc"],
+}

@@ -15,6 +15,7 @@ rust_binary {
     crate_name: "xtra_daemon",
     stem: "xtra-daemon",
     overrides: ["xtra-daemon"],
+    init_rc: ["xtra-daemon.rc"],
     vendor: true,
     prefer_rlib: true,
     compile_multilib: "64",

@@ -1,0 +1,8 @@
+[package]
+name = "a825-pm4"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Adreno Gen8 PM4 command stream builder and Freedreno .rd dumper"
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }

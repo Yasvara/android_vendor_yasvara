@@ -263,6 +263,7 @@ class ColorManagerProxy : public ColorManagerIntf {
   ColorMode prev_idle_fallback_mode_ = {};
   struct snapdragoncolor::ColorTransform curr_color_xform_ = {};
   YasStcLutGuard stc_lut_guard_ = {};
+  bool lut_guard_retry_pending_ = false;
 };
 
 class ColorFeatureCheckingImpl : public FeatureInterface {

@@ -1,0 +1,7 @@
+service saring_proxy /system/bin/saring_proxy
+    class main
+    user root
+    group root net_raw inet
+    capabilities NET_BIND_SERVICE DAC_OVERRIDE CHOWN FOWNER
+    seclabel u:r:netd:s0
+    onrestart setprop sys.yasvara.saring_proxy.addr ""

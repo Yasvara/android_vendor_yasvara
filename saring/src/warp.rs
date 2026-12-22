@@ -542,33 +542,43 @@ pub fn on_network_change(netid: u32, force: bool) {
     if !NAT64_READY.load(Ordering::Acquire) && !BOOST_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    // Avoid disrupting active WARP sessions on same-netId force refreshes unless stalled.
+    if prev_net == netid && !TUNNEL_PAUSED.load(Ordering::Acquire) {
+        return;
+    }
 
-    let ep_idx = {
-        let Ok(mut st) = WARP_STATE.lock() else {
-            return;
-        };
-        if !st.wg_up {
-            return;
-        }
-        let old_v4 = st.boost_ring_v4.drain_all();
-        let old_v6 = st.boost_ring_v6.drain_all();
-        clear_boost_routes(&old_v4);
-        clear_boost_v6_routes(&old_v6);
-        if prev_net != netid {
-            // Switched to a different physical network: retry primary UDP/4500 endpoint first.
-            st.endpoint_idx = 0;
-        }
-        st.endpoint_fails = 0;
-        st.endpoint_idx
-    };
-    TUNNEL_PAUSED.store(false, Ordering::Release);
-    reset_health_counters();
+    // Offload netlink route/rule cleanup + WireGuard endpoint switch so netd binder
+    // threads never block on WARP_STATE or netlink syscalls.
+    let _ = std::thread::Builder::new()
+        .name("saring_netchg".into())
+        .spawn(move || {
+            let ep_idx = {
+                let Ok(mut st) = WARP_STATE.lock() else {
+                    return;
+                };
+                if !st.wg_up {
+                    return;
+                }
+                let old_v4 = st.boost_ring_v4.drain_all();
+                let old_v6 = st.boost_ring_v6.drain_all();
+                clear_boost_routes(&old_v4);
+                clear_boost_v6_routes(&old_v6);
+                if prev_net != netid {
+                    // Switched to a different physical network: retry primary UDP/4500 endpoint first.
+                    st.endpoint_idx = 0;
+                }
+                st.endpoint_fails = 0;
+                st.endpoint_idx
+            };
+            TUNNEL_PAUSED.store(false, Ordering::Release);
+            reset_health_counters();
 
-    let (mut creds, _) = load_creds();
-    let (ep_ip, ep_port) = WARP_ENDPOINTS[ep_idx % WARP_ENDPOINTS.len()];
-    creds.endpoint_v4 = ep_ip;
-    creds.endpoint_port = ep_port;
-    let _ = switch_wg_endpoint(&creds);
+            let (mut creds, _) = load_creds();
+            let (ep_ip, ep_port) = WARP_ENDPOINTS[ep_idx % WARP_ENDPOINTS.len()];
+            creds.endpoint_v4 = ep_ip;
+            creds.endpoint_port = ep_port;
+            let _ = switch_wg_endpoint(&creds);
+        });
 }
 
 /// Checks whether `wg_saring0` is healthy using delta TX/RX byte counters:
@@ -938,6 +948,13 @@ mod android_nl {
         fn socket(domain: i32, ty: i32, protocol: i32) -> i32;
         fn send(fd: i32, buf: *const u8, len: usize, flags: i32) -> isize;
         fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
+        fn setsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *const core::ffi::c_void,
+            optlen: u32,
+        ) -> i32;
         fn close(fd: i32) -> i32;
         fn if_nametoindex(ifname: *const u8) -> u32;
     }
@@ -945,6 +962,12 @@ mod android_nl {
     pub fn if_index() -> u32 {
         // SAFETY: IFNAME is NUL-terminated.
         unsafe { if_nametoindex(IFNAME.as_ptr()) }
+    }
+
+    #[repr(C)]
+    struct NlTimeval {
+        tv_sec: i64,
+        tv_usec: i64,
     }
 
     struct NlSocket(i32);
@@ -956,6 +979,20 @@ mod android_nl {
             if fd < 0 {
                 None
             } else {
+                // Bound netlink recv so a dropped ACK cannot hang netd binder/resolver threads.
+                let tv = NlTimeval {
+                    tv_sec: 0,
+                    tv_usec: 250_000,
+                };
+                unsafe {
+                    let _ = setsockopt(
+                        fd,
+                        1,  /* SOL_SOCKET */
+                        20, /* SO_RCVTIMEO */
+                        (&tv as *const NlTimeval).cast::<core::ffi::c_void>(),
+                        core::mem::size_of::<NlTimeval>() as u32,
+                    );
+                }
                 Some(Self(fd))
             }
         }

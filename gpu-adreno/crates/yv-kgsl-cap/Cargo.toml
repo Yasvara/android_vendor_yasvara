@@ -1,0 +1,10 @@
+[package]
+name = "yv-kgsl-cap"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "yv_kgsl_cap"
+crate-type = ["cdylib"]
+
+[dependencies]

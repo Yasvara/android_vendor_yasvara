@@ -63,8 +63,9 @@ static int getExternalNode(const char *type) {
                   "/sys/devices/virtual/graphics/fb%d/msm_fb_type", j);
         displayDeviceFP = fopen(msmFbTypePath, "r");
         if(displayDeviceFP) {
-            fread(fbType, sizeof(char), MAX_FRAME_BUFFER_NAME_SIZE,
+            size_t nread = fread(fbType, sizeof(char), MAX_FRAME_BUFFER_NAME_SIZE - 1,
                     displayDeviceFP);
+            fbType[nread] = '\0';
             if(strncmp(fbType, type, strlen(type)) == 0) {
                 ALOGD("%s: %s is at fb%d", __func__, type, j);
                 fclose(displayDeviceFP);
@@ -118,9 +119,7 @@ int getEdidRawData(char *buffer)
 bool isDPConnected() {
     char connectPath[MAX_FRAME_BUFFER_NAME_SIZE];
     FILE *connectFile = NULL;
-    size_t len = MAX_STRING_LENGTH;
     char stringBuffer[MAX_STRING_LENGTH];
-    char *line = stringBuffer;
 
     int nodeId = getExternalNode("dp panel");
     if (nodeId < 0) {
@@ -137,14 +136,14 @@ bool isDPConnected() {
         return false;
     }
 
-    if (getline(&line, &len, connectFile) < 0) {
+    if (fgets(stringBuffer, sizeof(stringBuffer), connectFile) == NULL) {
         fclose(connectFile);
         return false;
     }
 
     fclose(connectFile);
 
-    return atoi(line);
+    return atoi(stringBuffer);
 }
 
 int getDPTestConfig(uint32_t *panelBpp, uint32_t *patternType) {
@@ -157,9 +156,7 @@ int getDPTestConfig(uint32_t *panelBpp, uint32_t *patternType) {
     uint32_t tokenCount = 0;
     const uint32_t maxCount = 10;
     char *tokens[maxCount] = { NULL };
-    size_t len = MAX_STRING_LENGTH;
     char stringBuffer[MAX_STRING_LENGTH];
-    char *line = stringBuffer;
 
     int nodeId = getExternalNode("dp panel");
     if (nodeId < 0) {
@@ -176,9 +173,9 @@ int getDPTestConfig(uint32_t *panelBpp, uint32_t *patternType) {
         return -EINVAL;
     }
 
-    while (getline(&line, &len, configFile) != -1) {
-        if (!parseLine(line, tokens, maxCount, &tokenCount)) {
-            if (tokens[0] != NULL) {
+    while (fgets(stringBuffer, sizeof(stringBuffer), configFile) != NULL) {
+        if (!parseLine(stringBuffer, tokens, maxCount, &tokenCount)) {
+            if (tokens[0] != NULL && tokenCount >= 2 && tokens[1] != NULL) {
               if (!strncmp(tokens[0], "bpp", strlen("bpp"))) {
                 *panelBpp = static_cast<uint32_t>(atoi(tokens[1]));
               } else  if (!strncmp(tokens[0], "pattern", strlen("pattern"))) {

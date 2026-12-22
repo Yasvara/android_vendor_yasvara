@@ -16,8 +16,8 @@ use crate::abi::{ClusterSnap, SnapshotCopy, MAX_CLUSTERS, MAX_CORES};
 use crate::parse::{
     gpu_avg_mhz_from_trans, normalize_temp_deci_c, parse_cpu_mask, parse_gpu_busy_permille,
     parse_i64, parse_meminfo, parse_proc_stat, parse_psi, parse_trans_stat, parse_u64,
-    parse_vm_rss_kb, parse_zram_mm_stat, raw_gpu_freq_to_mhz, GpuTransRaw, MemInfoRaw,
-    ProcStatRaw, PsiRaw, ZramStatRaw,
+    parse_vm_rss_kb, parse_vmstat_io, parse_zram_mm_stat, raw_gpu_freq_to_mhz, GpuTransRaw,
+    MemInfoRaw, ProcStatRaw, PsiRaw, ZramStatRaw,
 };
 use crate::schema::mask;
 use crate::sys::{close_fd, open_ro, open_ro_cstr, pread_zero, thread_cpu_ns, RawFd};
@@ -78,6 +78,8 @@ pub struct Sampler {
     fd_psi_cpu: RawFd,
     fd_psi_mem: RawFd,
     fd_psi_io: RawFd,
+    /// Opened lazily ONLY when `mask::IO` is requested (-1 = unopened, -2 = unavailable).
+    fd_vmstat: RawFd,
 
     // Per-core cur freq fds
     core_cur_fds: [RawFd; MAX_CORES],
@@ -125,6 +127,10 @@ pub struct Sampler {
     prev_psi_cpu_us: u64,
     prev_psi_mem_us: u64,
     prev_psi_io_us: u64,
+    io_primed: bool,
+    prev_pgpgin: u64,
+    prev_pgpgout: u64,
+    prev_io_ns: u64,
 
     // Adaptive cgroup scanner & unified network sampler
     cgroups: CgroupScanner,
@@ -151,6 +157,7 @@ impl Sampler {
             fd_psi_cpu: open_ro_cstr(b"/proc/pressure/cpu\0"),
             fd_psi_mem: open_ro_cstr(b"/proc/pressure/memory\0"),
             fd_psi_io: open_ro_cstr(b"/proc/pressure/io\0"),
+            fd_vmstat: -1,
             core_cur_fds: [-1; MAX_CORES],
             num_cores: 0,
             clusters: [ClusterFds::default(); MAX_CLUSTERS],
@@ -186,6 +193,10 @@ impl Sampler {
             prev_psi_cpu_us: 0,
             prev_psi_mem_us: 0,
             prev_psi_io_us: 0,
+            io_primed: false,
+            prev_pgpgin: 0,
+            prev_pgpgout: 0,
+            prev_io_ns: 0,
             cgroups: CgroupScanner::new(),
             net: NetSampler::new(),
             tick_idx: 0,
@@ -269,6 +280,13 @@ impl Sampler {
         }
         if consumers & mask::PSI != 0 {
             self.sample_psi(scratch, snap);
+        }
+        if consumers & mask::IO != 0 {
+            self.sample_io(now_ns, scratch, snap);
+        } else if self.io_primed {
+            self.io_primed = false;
+            snap.io.read_kbps = 0;
+            snap.io.write_kbps = 0;
         }
         if consumers & mask::THREADS != 0 {
             if tick == 0 || tick % 2 == 1 || snap.procs.count == 0 {
@@ -670,6 +688,39 @@ impl Sampler {
         }
     }
 
+    fn sample_io(&mut self, now_ns: u64, scratch: &mut Scratch, snap: &mut SnapshotCopy) {
+        if self.fd_vmstat == -1 {
+            let fd = open_ro_cstr(b"/proc/vmstat\0");
+            self.fd_vmstat = if fd >= 0 { fd } else { -2 };
+        }
+        if self.fd_vmstat < 0 {
+            return;
+        }
+        if let Some(raw) = pread_zero(self.fd_vmstat, &mut scratch.io_buf) {
+            if let Some((pgpgin, pgpgout)) = parse_vmstat_io(raw) {
+                if self.io_primed {
+                    let dt_ms = now_ns.saturating_sub(self.prev_io_ns) / 1_000_000;
+                    if dt_ms >= 50 {
+                        let d_in = pgpgin.saturating_sub(self.prev_pgpgin);
+                        let d_out = pgpgout.saturating_sub(self.prev_pgpgout);
+                        snap.io.read_kbps =
+                            ((d_in.saturating_mul(1000)) / dt_ms).min(u32::MAX as u64) as u32;
+                        snap.io.write_kbps =
+                            ((d_out.saturating_mul(1000)) / dt_ms).min(u32::MAX as u64) as u32;
+                        self.prev_pgpgin = pgpgin;
+                        self.prev_pgpgout = pgpgout;
+                        self.prev_io_ns = now_ns;
+                    }
+                } else {
+                    self.prev_pgpgin = pgpgin;
+                    self.prev_pgpgout = pgpgout;
+                    self.prev_io_ns = now_ns;
+                    self.io_primed = true;
+                }
+            }
+        }
+    }
+
     fn discover_cpu(&mut self, scratch: &mut Scratch) {
         let mut policies: Vec<(u32, String)> = Vec::new();
         if let Ok(rd) = fs::read_dir("/sys/devices/system/cpu/cpufreq") {
@@ -826,6 +877,7 @@ impl Drop for Sampler {
         close_fd(self.fd_psi_cpu);
         close_fd(self.fd_psi_mem);
         close_fd(self.fd_psi_io);
+        close_fd(self.fd_vmstat);
         for fd in self.core_cur_fds {
             close_fd(fd);
         }

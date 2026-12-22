@@ -59,7 +59,7 @@ impl Default for Config {
         Self {
             ntp_servers: Vec::new(),
             xtra_servers: Vec::new(),
-            ca_path: "/usr/lib/ssl-1.1/certs".to_owned(),
+            ca_path: "/apex/com.android.conscrypt/cacerts".to_owned(),
             system_time_inject: true,
             throttle_enabled: true,
             download_interval_sec: DEFAULT_DOWNLOAD_INTERVAL_SEC,
@@ -124,9 +124,9 @@ pub fn load_gps_conf(path: &str) -> Config {
     }
     if cfg.ntp_servers.is_empty() {
         cfg.ntp_servers = vec![
-            "time.xtracloud.net".to_owned(),
+            "id.pool.ntp.org".to_owned(),
             "asia.pool.ntp.org".to_owned(),
-            "0.cn.pool.ntp.org".to_owned(),
+            "time.xtracloud.net".to_owned(),
         ];
     }
 
@@ -137,9 +137,9 @@ pub fn load_gps_conf(path: &str) -> Config {
     }
     if cfg.xtra_servers.is_empty() {
         cfg.xtra_servers = vec![
-            "https://xtrapath1.izatcloud.net/xtra3grc.bin".to_owned(),
-            "https://xtrapath2.izatcloud.net/xtra3grc.bin".to_owned(),
-            "https://xtrapath3.izatcloud.net/xtra3grc.bin".to_owned(),
+            "https://path1.xtracloud.net/xtra3Mgrbeji.bin".to_owned(),
+            "https://path2.xtracloud.net/xtra3Mgrbeji.bin".to_owned(),
+            "https://path3.xtracloud.net/xtra3Mgrbeji.bin".to_owned(),
         ];
     }
 

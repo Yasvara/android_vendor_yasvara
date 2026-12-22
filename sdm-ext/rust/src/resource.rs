@@ -424,6 +424,18 @@ pub fn resource_prepare(
     let mut total_ab_bps: u64 = 0;
     let mut max_pipe_ib_bps: u64 = 0;
     let mut rot_prefill_bw_bps: u64 = 0;
+    let v_tot = if input.v_total > 0 {
+        input.v_total as u64
+    } else {
+        (input.mixer_h as u64) + 76
+    };
+    let h_tot = if input.h_total > 0 {
+        input.h_total as u64
+    } else {
+        (input.mixer_w as u64) + 90
+    };
+    let raw_pclk = v_tot.saturating_mul(h_tot).saturating_mul(fps);
+    let mut max_pipe_clk_hz: u64 = 0;
 
     i = 0;
     while i < n {
@@ -563,11 +575,11 @@ pub fn resource_prepare(
                     || f32_abs(sub_span_y - clipped_src.height()) > 1e-4;
             }
         } else {
-            // Snap transformed RGB src_roi to exact integer pixels matching HWDeviceDRM::SetRect
+            // Snap transformed RGB src_roi to integer pixels without trimming the right/bottom edge
             clipped_src.left = floor_nonneg_f32(clipped_src.left);
             clipped_src.top = floor_nonneg_f32(clipped_src.top);
-            clipped_src.right = floor_nonneg_f32(clipped_src.right).min(fb_max_w);
-            clipped_src.bottom = floor_nonneg_f32(clipped_src.bottom).min(fb_max_h);
+            clipped_src.right = ceil_nonneg_f32(clipped_src.right).min(fb_max_w);
+            clipped_src.bottom = ceil_nonneg_f32(clipped_src.bottom).min(fb_max_h);
         }
         if !clipped_src.is_valid() {
             out.error = DisplayError_kErrorNotSupported;
@@ -764,7 +776,24 @@ pub fn resource_prepare(
             125u64
         };
         let pipe_ab = (raw_bps * overhead_x100) / 100;
-        let pipe_ib = (pipe_ab * fudge_x100) / 100;
+        let mut pipe_ib = (pipe_ab * fudge_x100) / 100;
+        if cur_sh > cur_dh && cur_dh > 0.0 {
+            let v_num = cur_sh as u64;
+            let v_den = (cur_dh as u64).max(1);
+            let pipe_clk = (raw_pclk.saturating_mul(v_num) / v_den).saturating_mul(105) / 100;
+            if pipe_clk > max_pipe_clk_hz {
+                max_pipe_clk_hz = pipe_clk;
+            }
+            pipe_ib = pipe_ib.saturating_mul(v_num) / v_den;
+        }
+        if cur_sw > cur_dw && cur_dw > 0.0 {
+            let h_num = cur_sw as u64;
+            let h_den = (cur_dw as u64).max(1);
+            let pipe_clk = (raw_pclk.saturating_mul(h_num) / h_den).saturating_mul(105) / 100;
+            if pipe_clk > max_pipe_clk_hz {
+                max_pipe_clk_hz = pipe_clk;
+            }
+        }
 
         total_ab_bps = total_ab_bps.saturating_add(pipe_ab);
         if pipe_ib > max_pipe_ib_bps {
@@ -796,19 +825,17 @@ pub fn resource_prepare(
         &fallback_default
     };
 
-    let v_tot = if input.v_total > 0 {
-        input.v_total as u64
-    } else {
-        (input.mixer_h as u64) + 76
-    };
-    let h_tot = if input.h_total > 0 {
-        input.h_total as u64
-    } else {
-        (input.mixer_w as u64) + 90
-    };
-    let raw_pclk = v_tot.saturating_mul(h_tot).saturating_mul(fps);
     let pclk_with_margin = raw_pclk.saturating_mul(105) / 100;
-    let mut clk_hz = pclk_with_margin.max(def_qos.clock_hz as u64);
+    // If a downscaled SSPP pipe requires a core clock exceeding the hardware CESTA cap,
+    // reject cleanly so strategy falls back to GPU composition instead of dropping the commit
+    // in kernel sde_cesta_clk_bw_check (-E2BIG / -7).
+    if input.max_sde_clk > 0 && max_pipe_clk_hz > input.max_sde_clk as u64 {
+        out.error = DisplayError_kErrorNotSupported;
+        return out.error;
+    }
+    let mut clk_hz = pclk_with_margin
+        .max(max_pipe_clk_hz)
+        .max(def_qos.clock_hz as u64);
     if input.max_sde_clk > 0 && clk_hz > input.max_sde_clk as u64 {
         clk_hz = input.max_sde_clk as u64;
     }

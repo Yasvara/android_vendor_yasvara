@@ -26,6 +26,11 @@ use strategy::{YasStrategyConfig, YasStrategyEngine, YasStrategyFrameIn, YasStra
 #[cfg(all(not(test), feature = "standalone"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!("brk #1", options(noreturn));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     loop {}
 }
 
@@ -107,14 +112,21 @@ pub unsafe extern "C" fn yas_sdm_pu_destroy(handle: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_pu_reconfigure(handle: i32, cfg: *const YasPuConfig) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES && !cfg.is_null() {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && !cfg.is_null()
+        && PU_POOL[handle as usize].in_use.load(Ordering::Acquire)
+    {
         (*PU_POOL[handle as usize].engine.get()).reconfigure(*cfg);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_pu_start(handle: i32, enable: u8) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && PU_POOL[handle as usize].in_use.load(Ordering::Acquire)
+    {
         (*PU_POOL[handle as usize].engine.get()).start(enable != 0);
     }
 }
@@ -125,7 +137,12 @@ pub unsafe extern "C" fn yas_sdm_pu_generate_roi(
     input: *const YasPuFrameIn,
     out: *mut YasPuOut,
 ) -> i32 {
-    if handle < 0 || (handle as usize) >= MAX_INSTANCES || input.is_null() || out.is_null() {
+    if handle < 0
+        || (handle as usize) >= MAX_INSTANCES
+        || input.is_null()
+        || out.is_null()
+        || !PU_POOL[handle as usize].in_use.load(Ordering::Acquire)
+    {
         return abi::DisplayError_kErrorParameters;
     }
     let res = (*PU_POOL[handle as usize].engine.get()).generate_roi(&*input);
@@ -164,7 +181,11 @@ pub unsafe extern "C" fn yas_sdm_strategy_destroy(handle: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_strategy_reconfigure(handle: i32, cfg: *const YasStrategyConfig) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES && !cfg.is_null() {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && !cfg.is_null()
+        && STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         let slots = &mut *STRAT_POOL.0.get();
         slots[handle as usize].assume_init_mut().reconfigure(*cfg);
     }
@@ -176,7 +197,12 @@ pub unsafe extern "C" fn yas_sdm_strategy_start(
     frame: *const YasStrategyFrameIn,
     max_attempts: *mut u32,
 ) -> i32 {
-    if handle < 0 || (handle as usize) >= MAX_INSTANCES || frame.is_null() || max_attempts.is_null() {
+    if handle < 0
+        || (handle as usize) >= MAX_INSTANCES
+        || frame.is_null()
+        || max_attempts.is_null()
+        || !STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         return abi::DisplayError_kErrorParameters;
     }
     let slots = &mut *STRAT_POOL.0.get();
@@ -189,7 +215,12 @@ pub unsafe extern "C" fn yas_sdm_strategy_next(
     frame: *const YasStrategyFrameIn,
     out: *mut YasStrategyPlanOut,
 ) -> i32 {
-    if handle < 0 || (handle as usize) >= MAX_INSTANCES || frame.is_null() || out.is_null() {
+    if handle < 0
+        || (handle as usize) >= MAX_INSTANCES
+        || frame.is_null()
+        || out.is_null()
+        || !STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         return abi::DisplayError_kErrorParameters;
     }
     let slots = &mut *STRAT_POOL.0.get();
@@ -204,7 +235,11 @@ pub unsafe extern "C" fn yas_sdm_strategy_stop(
     frame: *const YasStrategyFrameIn,
     cached_fbt_out: *mut u8,
 ) -> i32 {
-    if handle < 0 || (handle as usize) >= MAX_INSTANCES || frame.is_null() {
+    if handle < 0
+        || (handle as usize) >= MAX_INSTANCES
+        || frame.is_null()
+        || !STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         return abi::DisplayError_kErrorParameters;
     }
     let mut cached = 0u8;
@@ -218,7 +253,10 @@ pub unsafe extern "C" fn yas_sdm_strategy_stop(
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_strategy_purge(handle: i32) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         let slots = &mut *STRAT_POOL.0.get();
         slots[handle as usize].assume_init_mut().purge();
     }
@@ -226,7 +264,11 @@ pub unsafe extern "C" fn yas_sdm_strategy_purge(handle: i32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_strategy_reset(handle: i32, max_attempts: *mut u32) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES && !max_attempts.is_null() {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && !max_attempts.is_null()
+        && STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         let slots = &mut *STRAT_POOL.0.get();
         *max_attempts = slots[handle as usize].assume_init_mut().reset_strategy();
     }
@@ -238,7 +280,10 @@ pub unsafe extern "C" fn yas_sdm_strategy_set_comp_state(
     comp_type: i32,
     enable: u8,
 ) -> i32 {
-    if handle < 0 || (handle as usize) >= MAX_INSTANCES {
+    if handle < 0
+        || (handle as usize) >= MAX_INSTANCES
+        || !STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         return abi::DisplayError_kErrorParameters;
     }
     let slots = &mut *STRAT_POOL.0.get();
@@ -253,7 +298,10 @@ pub unsafe extern "C" fn yas_sdm_strategy_set_idle_timeout(
     active_ms: u32,
     inactive_ms: u32,
 ) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         let slots = &mut *STRAT_POOL.0.get();
         slots[handle as usize]
             .assume_init_mut()
@@ -263,7 +311,11 @@ pub unsafe extern "C" fn yas_sdm_strategy_set_idle_timeout(
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_strategy_get_stats(handle: i32, out: *mut YasStrategyStats) {
-    if handle >= 0 && (handle as usize) < MAX_INSTANCES && !out.is_null() {
+    if handle >= 0
+        && (handle as usize) < MAX_INSTANCES
+        && !out.is_null()
+        && STRAT_IN_USE[handle as usize].load(Ordering::Acquire)
+    {
         let slots = &*STRAT_POOL.0.get();
         *out = slots[handle as usize].assume_init_ref().stats;
     }
@@ -422,12 +474,31 @@ pub unsafe extern "C" fn yas_sdm_classify_color_pipeline(layer: *const tonemap::
 
 struct CwbSlot {
     in_use: AtomicBool,
+    lock: AtomicBool,
     engine: core::cell::UnsafeCell<cwb::YasCwbEngine>,
 }
 unsafe impl Sync for CwbSlot {}
 
+impl CwbSlot {
+    #[inline]
+    fn with_lock<R>(&self, f: impl FnOnce(&mut cwb::YasCwbEngine) -> R) -> R {
+        while self
+            .lock
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            core::hint::spin_loop();
+        }
+        // SAFETY: Exclusive access guaranteed by `self.lock`.
+        let res = f(unsafe { &mut *self.engine.get() });
+        self.lock.store(false, Ordering::Release);
+        res
+    }
+}
+
 static CWB_SLOT: CwbSlot = CwbSlot {
     in_use: AtomicBool::new(false),
+    lock: AtomicBool::new(false),
     engine: core::cell::UnsafeCell::new(cwb::YasCwbEngine::new()),
 };
 
@@ -442,7 +513,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_init(wb_ids: *const i32, count: u32) -> i32
             i += 1;
         }
     }
-    (*CWB_SLOT.engine.get()).init(&ids[..n]);
+    CWB_SLOT.with_lock(|eng| eng.init(&ids[..n]));
     CWB_SLOT.in_use.store(true, Ordering::Release);
     abi::DisplayError_kErrorNone
 }
@@ -452,7 +523,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_enqueue(req: *const cwb::YasCwbRequest) -> 
     if req.is_null() || !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return abi::DisplayError_kErrorParameters;
     }
-    (*CWB_SLOT.engine.get()).enqueue(&*req)
+    CWB_SLOT.with_lock(|eng| eng.enqueue(&*req))
 }
 
 #[no_mangle]
@@ -460,7 +531,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_has_pending(display_id: u32) -> u8 {
     if !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return 0;
     }
-    if (*CWB_SLOT.engine.get()).has_pending(display_id) { 1 } else { 0 }
+    if CWB_SLOT.with_lock(|eng| eng.has_pending(display_id)) { 1 } else { 0 }
 }
 
 #[no_mangle]
@@ -468,7 +539,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_teardown(display_id: u32) -> u8 {
     if !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return 0;
     }
-    if (*CWB_SLOT.engine.get()).teardown(display_id) { 1 } else { 0 }
+    if CWB_SLOT.with_lock(|eng| eng.teardown(display_id)) { 1 } else { 0 }
 }
 
 
@@ -645,7 +716,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_register_display(display_id: u32, display_t
     if !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return abi::DisplayError_kErrorNotSupported;
     }
-    (*CWB_SLOT.engine.get()).register_display(display_id, display_type)
+    CWB_SLOT.with_lock(|eng| eng.register_display(display_id, display_type))
 }
 
 #[no_mangle]
@@ -653,13 +724,13 @@ pub unsafe extern "C" fn yas_sdm_cwb_unregister_display(display_id: u32) -> i32 
     if !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return abi::DisplayError_kErrorNone;
     }
-    (*CWB_SLOT.engine.get()).unregister_display(display_id)
+    CWB_SLOT.with_lock(|eng| eng.unregister_display(display_id))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_cwb_set_secure_camera(display_id: u32, enabled: u8) {
     if CWB_SLOT.in_use.load(Ordering::Acquire) {
-        (*CWB_SLOT.engine.get()).set_secure_camera(display_id, enabled != 0);
+        CWB_SLOT.with_lock(|eng| eng.set_secure_camera(display_id, enabled != 0));
     }
 }
 
@@ -672,13 +743,13 @@ pub unsafe extern "C" fn yas_sdm_cwb_dequeue(
     if out_req.is_null() || out_wb_id.is_null() || !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return abi::DisplayError_kErrorParameters;
     }
-    (*CWB_SLOT.engine.get()).dequeue_for_commit(display_id, &mut *out_req, &mut *out_wb_id)
+    CWB_SLOT.with_lock(|eng| eng.dequeue_for_commit(display_id, &mut *out_req, &mut *out_wb_id))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn yas_sdm_cwb_release_wb(wb_id: i32) {
     if CWB_SLOT.in_use.load(Ordering::Acquire) {
-        (*CWB_SLOT.engine.get()).release_wb(wb_id);
+        CWB_SLOT.with_lock(|eng| eng.release_wb(wb_id));
     }
 }
 
@@ -687,7 +758,7 @@ pub unsafe extern "C" fn yas_sdm_cwb_get_wb_attached(display_id: u32) -> i32 {
     if !CWB_SLOT.in_use.load(Ordering::Acquire) {
         return -1;
     }
-    (*CWB_SLOT.engine.get()).attached_wb(display_id)
+    CWB_SLOT.with_lock(|eng| eng.attached_wb(display_id))
 }
 
 // =============================== Unit Tests ============================

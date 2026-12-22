@@ -733,9 +733,7 @@ pub fn inspect_answer(
                     if is_sinkhole_v4(ip, local_name) {
                         return AnswerVerdict::PoisonedSinkhole;
                     }
-                    if from_plaintext && ttl == 0 && rcode == RCODE_NOERROR {
-                        return AnswerVerdict::PoisonedSinkhole;
-                    }
+                    let _ = from_plaintext;
                 }
                 QTYPE_AAAA if rdlen == 16 => {
                     let mut ip = [0u8; 16];
@@ -860,9 +858,12 @@ mod tests {
             let ans = make_a_answer(&q, ip, 300);
             assert_eq!(inspect_answer(&ans, false, false, false), AnswerVerdict::PoisonedSinkhole);
         }
-        // Forged TTL=0 plaintext answer to arbitrary IP is flagged as sinkhole.
-        let forged = make_a_answer(&q, [203, 0, 113, 1], 0);
-        assert_eq!(inspect_answer(&forged, false, false, true), AnswerVerdict::PoisonedSinkhole);
+        // Legitimate TTL=0 plaintext answer (e.g. captive portal / GSLB / router) is NOT flagged as sinkhole.
+        let zero_ttl = make_a_answer(&q, [203, 0, 113, 1], 0);
+        assert_eq!(
+            inspect_answer(&zero_ttl, false, false, true),
+            AnswerVerdict::Clean { ttl: 0, rcode: 0, ancount: 1 }
+        );
         // Legitimate Cloudflare answer passes.
         let clean = make_a_answer(&q, [104, 26, 10, 39], 300);
         assert_eq!(

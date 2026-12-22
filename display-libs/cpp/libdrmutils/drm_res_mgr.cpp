@@ -58,6 +58,9 @@ static bool GetConnector(int dev_fd, drmModeRes *res, drmModeConnector **connect
       DRM_LOGI("Found connector %d", conn->connector_id);
       return true;
     }
+    if (conn) {
+      drmModeFreeConnector(conn);
+    }
   }
 
   return false;
@@ -72,6 +75,9 @@ static bool GetEncoder(int dev_fd, drmModeConnector *conn, drmModeEncoder **enco
       *encoder = enc;
       DRM_LOGI("Found encoder %d", enc->encoder_id);
       return true;
+    }
+    if (enc) {
+      drmModeFreeEncoder(enc);
     }
   }
   return false;
@@ -129,6 +135,7 @@ int DRMResMgr::Init() {
   drmModeConnector *conn = nullptr;
   if (!GetConnector(dev_fd, res, &conn)) {
     DRM_LOGE("Failed to find a connector");
+    drmModeFreeResources(res);
     return -ENODEV;
   }
 
@@ -136,6 +143,7 @@ int DRMResMgr::Init() {
   if (!GetEncoder(dev_fd, conn, &enc)) {
     DRM_LOGE("Failed to find an encoder");
     drmModeFreeConnector(conn);
+    drmModeFreeResources(res);
     return -ENODEV;
   }
 

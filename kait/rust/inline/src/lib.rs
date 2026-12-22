@@ -126,6 +126,18 @@ pub fn encode_arm64_load_imm64(rd: u32, imm: u64) -> [u32; 4] {
     ]
 }
 
+/// Encodes a single 4-byte PC-relative `b imm26` if `to_pc` is within ±128 MiB of `from_pc`
+/// and 4-byte aligned. Avoids the 16-byte `ldr x16; br x16; .quad` literal pool jump and only
+/// overwrites 1 instruction in the target prologue.
+pub fn encode_arm64_rel_branch(from_pc: u64, to_pc: u64) -> Option<u32> {
+    let delta = (to_pc as i64).wrapping_sub(from_pc as i64);
+    if (delta & 3) != 0 || !(-134_217_728..=134_217_724).contains(&delta) {
+        return None;
+    }
+    let imm26 = ((delta >> 2) as u32) & 0x03ff_ffff;
+    Some(0x1400_0000 | imm26)
+}
+
 fn sign_extend(val: u32, bits: u32) -> i64 {
     let shift = 64 - bits;
     ((val as u64) << shift) as i64 >> shift
@@ -447,6 +459,44 @@ unsafe fn hook_inline_arm64(
     if guard.hooks.contains_key(&addr) {
         return -1;
     }
+    if let Some(rel_b) = encode_arm64_rel_branch(addr as u64, replacement as u64) {
+        // Fast 4-byte single-instruction `b imm26` patch: relocate only 1 instruction.
+        let insn = unsafe { *(addr as *const u32) };
+        let orig_bytes = insn.to_le_bytes().to_vec();
+        // Max relocated trampoline: 1 * 6 + 4 = 10 u32 words = 40 bytes.
+        let mut tramp_bytes = [0u8; 10 * 4];
+        let mut tramp_len = 0usize;
+        for &w in relocate_arm64_insn(insn, addr as u64).as_slice() {
+            tramp_bytes[tramp_len..tramp_len + 4].copy_from_slice(&w.to_le_bytes());
+            tramp_len += 4;
+        }
+        for &w in &encode_arm64_abs_jump((addr as u64) + 4) {
+            tramp_bytes[tramp_len..tramp_len + 4].copy_from_slice(&w.to_le_bytes());
+            tramp_len += 4;
+        }
+        let Some(tramp_addr) =
+            (unsafe { alloc_trampoline(&mut guard, &tramp_bytes[..tramp_len]) })
+        else {
+            return -1;
+        };
+        if !unsafe { patch_code(addr, &rel_b.to_le_bytes()) } {
+            return -1;
+        }
+        guard.hooks.insert(
+            addr,
+            InstalledHook {
+                orig_bytes,
+                trampoline: tramp_addr,
+            },
+        );
+        if !backup.is_null() {
+            unsafe {
+                *backup = tramp_addr as *mut std::ffi::c_void;
+            }
+        }
+        return 0;
+    }
+
     let mut prologue = [0u32; 4];
     unsafe {
         std::ptr::copy_nonoverlapping(addr as *const u32, prologue.as_mut_ptr(), 4);
@@ -578,6 +628,24 @@ mod tests {
         let hw2 = ((words[2] >> 5) & 0xffff) as u64;
         let hw3 = ((words[3] >> 5) & 0xffff) as u64;
         (rd, hw0 | (hw1 << 16) | (hw2 << 32) | (hw3 << 48))
+    }
+
+    #[test]
+    fn test_encode_arm64_rel_branch() {
+        // Forward +0x100 -> imm26 = 0x40
+        assert_eq!(encode_arm64_rel_branch(0x1000, 0x1100), Some(0x1400_0040));
+        // Backward -0x20 -> imm26 = -8
+        assert_eq!(
+            encode_arm64_rel_branch(0x2000, 0x1fe0),
+            Some(0x1400_0000 | ((-8i32 as u32) & 0x03ff_ffff))
+        );
+        // Boundary ±128 MiB
+        assert!(encode_arm64_rel_branch(0x1000_0000, 0x1000_0000 + 134_217_724).is_some());
+        assert!(encode_arm64_rel_branch(0x1000_0000, 0x1000_0000 + 134_217_728).is_none());
+        assert!(encode_arm64_rel_branch(0x1000_0000, 0x1000_0000 - 134_217_728).is_some());
+        assert!(encode_arm64_rel_branch(0x1000_0000, 0x1000_0000 - 134_217_732).is_none());
+        // Unaligned
+        assert!(encode_arm64_rel_branch(0x1000, 0x1002).is_none());
     }
 
     #[test]

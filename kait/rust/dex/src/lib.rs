@@ -7,8 +7,7 @@
 //! 1. Per-method hook trampoline classes calling `hooker.callback(Object thisObj, Object[] args)`
 //!    directly (eliminating `sliceArray` copies and allocating zero arrays for 0-arg methods).
 //! 2. Dynamic `xposed.dummy.XResourcesSuperClass` and `XTypedArraySuperClass` classes.
-
-use std::collections::BTreeSet;
+//! 3. Handwritten AArch64 NEON byte-pattern scanner for fast DEX/APK fingerprinting.
 
 const DEX_MAGIC: &[u8; 8] = b"dex\n035\0";
 const HEADER_SIZE: u32 = 0x70;
@@ -204,33 +203,39 @@ struct ClassDefInput {
 }
 
 struct DexBuilder {
-    strings: BTreeSet<String>,
-    types: BTreeSet<String>,
-    protos: BTreeSet<ProtoKey>,
-    fields: BTreeSet<FieldKey>,
-    methods: BTreeSet<MethodKey>,
+    strings: Vec<String>,
+    types: Vec<String>,
+    protos: Vec<ProtoKey>,
+    fields: Vec<FieldKey>,
+    methods: Vec<MethodKey>,
     classes: Vec<ClassDefInput>,
 }
 
 impl DexBuilder {
     fn new() -> Self {
         Self {
-            strings: BTreeSet::new(),
-            types: BTreeSet::new(),
-            protos: BTreeSet::new(),
-            fields: BTreeSet::new(),
-            methods: BTreeSet::new(),
-            classes: Vec::new(),
+            strings: Vec::with_capacity(32),
+            types: Vec::with_capacity(16),
+            protos: Vec::with_capacity(12),
+            fields: Vec::with_capacity(2),
+            methods: Vec::with_capacity(12),
+            classes: Vec::with_capacity(2),
         }
     }
 
+    #[inline]
     fn add_string(&mut self, s: &str) {
-        self.strings.insert(s.to_owned());
+        if !self.strings.iter().any(|existing| existing == s) {
+            self.strings.push(s.to_owned());
+        }
     }
 
+    #[inline]
     fn add_type(&mut self, desc: &str) {
         self.add_string(desc);
-        self.types.insert(desc.to_owned());
+        if !self.types.iter().any(|existing| existing == desc) {
+            self.types.push(desc.to_owned());
+        }
     }
 
     fn add_proto(&mut self, shorty: &str, ret_desc: &str, params: &[&str]) -> ProtoKey {
@@ -246,7 +251,9 @@ impl DexBuilder {
             params: pvec,
             shorty: shorty.to_owned(),
         };
-        self.protos.insert(key.clone());
+        if !self.protos.iter().any(|existing| existing == &key) {
+            self.protos.push(key.clone());
+        }
         key
     }
 
@@ -259,7 +266,9 @@ impl DexBuilder {
             name: name.to_owned(),
             type_desc: type_desc.to_owned(),
         };
-        self.fields.insert(key.clone());
+        if !self.fields.iter().any(|existing| existing == &key) {
+            self.fields.push(key.clone());
+        }
         key
     }
 
@@ -271,47 +280,60 @@ impl DexBuilder {
             name: name.to_owned(),
             proto,
         };
-        self.methods.insert(key.clone());
+        if !self.methods.iter().any(|existing| existing == &key) {
+            self.methods.push(key.clone());
+        }
         key
     }
 
-    fn finalize_tables(&self) -> DexTables {
-        let strings: Vec<String> = self.strings.iter().cloned().collect();
-        let types: Vec<String> = self.types.iter().cloned().collect();
+    fn finalize_tables(&mut self) -> DexTables {
+        let mut strings = std::mem::take(&mut self.strings);
+        strings.sort_unstable();
 
-        // Sort protos by (return_type_idx, param_type_indices) per DEX specification.
-        let mut protos: Vec<ProtoKey> = self.protos.iter().cloned().collect();
-        protos.sort_by(|a, b| {
-            let ra = types.binary_search(&a.return_type).unwrap();
-            let rb = types.binary_search(&b.return_type).unwrap();
-            ra.cmp(&rb).then_with(|| {
-                let pa = a.params.iter().map(|p| types.binary_search(p).unwrap());
-                let pb = b.params.iter().map(|p| types.binary_search(p).unwrap());
-                pa.cmp(pb)
+        let mut types = std::mem::take(&mut self.types);
+        types.sort_unstable();
+
+        // Pre-resolve type indices for protos so sorting avoids repeated binary searches.
+        let mut proto_keyed: Vec<(u32, Vec<u32>, ProtoKey)> = std::mem::take(&mut self.protos)
+            .into_iter()
+            .map(|p| {
+                let r = types.binary_search(&p.return_type).unwrap() as u32;
+                let ps: Vec<u32> = p
+                    .params
+                    .iter()
+                    .map(|param| types.binary_search(param).unwrap() as u32)
+                    .collect();
+                (r, ps, p)
             })
-        });
+            .collect();
+        proto_keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let protos: Vec<ProtoKey> = proto_keyed.into_iter().map(|(_, _, p)| p).collect();
 
-        let mut fields: Vec<FieldKey> = self.fields.iter().cloned().collect();
-        fields.sort_by(|a, b| {
-            let ca = types.binary_search(&a.class_desc).unwrap();
-            let cb = types.binary_search(&b.class_desc).unwrap();
-            let na = strings.binary_search(&a.name).unwrap();
-            let nb = strings.binary_search(&b.name).unwrap();
-            let ta = types.binary_search(&a.type_desc).unwrap();
-            let tb = types.binary_search(&b.type_desc).unwrap();
-            (ca, na, ta).cmp(&(cb, nb, tb))
-        });
+        // Pre-resolve (class_idx, name_idx, type_idx) for fields.
+        let mut field_keyed: Vec<((u32, u32, u32), FieldKey)> = std::mem::take(&mut self.fields)
+            .into_iter()
+            .map(|f| {
+                let c = types.binary_search(&f.class_desc).unwrap() as u32;
+                let n = strings.binary_search(&f.name).unwrap() as u32;
+                let t = types.binary_search(&f.type_desc).unwrap() as u32;
+                ((c, n, t), f)
+            })
+            .collect();
+        field_keyed.sort_unstable_by_key(|(k, _)| *k);
+        let fields: Vec<FieldKey> = field_keyed.into_iter().map(|(_, f)| f).collect();
 
-        let mut methods: Vec<MethodKey> = self.methods.iter().cloned().collect();
-        methods.sort_by(|a, b| {
-            let ca = types.binary_search(&a.class_desc).unwrap();
-            let cb = types.binary_search(&b.class_desc).unwrap();
-            let na = strings.binary_search(&a.name).unwrap();
-            let nb = strings.binary_search(&b.name).unwrap();
-            let pa = protos.iter().position(|p| p == &a.proto).unwrap();
-            let pb = protos.iter().position(|p| p == &b.proto).unwrap();
-            (ca, na, pa).cmp(&(cb, nb, pb))
-        });
+        // Pre-resolve (class_idx, name_idx, proto_idx) for methods.
+        let mut method_keyed: Vec<((u32, u32, u32), MethodKey)> = std::mem::take(&mut self.methods)
+            .into_iter()
+            .map(|m| {
+                let c = types.binary_search(&m.class_desc).unwrap() as u32;
+                let n = strings.binary_search(&m.name).unwrap() as u32;
+                let p = protos.iter().position(|pr| pr == &m.proto).unwrap() as u32;
+                ((c, n, p), m)
+            })
+            .collect();
+        method_keyed.sort_unstable_by_key(|(k, _)| *k);
+        let methods: Vec<MethodKey> = method_keyed.into_iter().map(|(_, m)| m).collect();
 
         DexTables {
             strings,
@@ -331,9 +353,10 @@ impl DexBuilder {
         let class_defs_off = method_ids_off + (tables.methods.len() as u32) * 8;
         let data_off = class_defs_off + (self.classes.len() as u32) * 32;
 
-        let mut buf = vec![0u8; data_off as usize];
+        let mut buf = Vec::with_capacity(data_off as usize + 1024);
+        buf.resize(data_off as usize, 0u8);
 
-        let mut map_items: Vec<(u16, u32, u32)> = Vec::new();
+        let mut map_items: Vec<(u16, u32, u32)> = Vec::with_capacity(12);
         map_items.push((TYPE_HEADER_ITEM, 1, 0));
         if !tables.strings.is_empty() {
             map_items.push((TYPE_STRING_ID_ITEM, tables.strings.len() as u32, string_ids_off));
@@ -665,9 +688,15 @@ pub fn build_hook_dex(spec: &HookDexSpec<'_>) -> Result<HookDexImage, DexError> 
     jni_sig.push(')');
     jni_sig.push_str(ret_desc);
 
+    let use_fast_arity = spec.callback_name == "callback"
+        && spec.hooker_class_descriptor == "Lorg/yasvara/kait/impl/hooks/KaitNativeHooker;"
+        && (actual_params.len() == 1 || actual_params.len() == 2);
+
     let mut builder = DexBuilder::new();
     builder.add_type("Ljava/lang/Object;");
-    builder.add_type("[Ljava/lang/Object;");
+    if !use_fast_arity {
+        builder.add_type("[Ljava/lang/Object;");
+    }
     builder.add_type(spec.class_descriptor);
     builder.add_type(spec.hooker_class_descriptor);
     if !spec.source_file.is_empty() {
@@ -684,13 +713,29 @@ pub fn build_hook_dex(spec: &HookDexSpec<'_>) -> Result<HookDexImage, DexError> 
     let hook_method = builder.add_method(spec.class_descriptor, spec.hook_method_name, target_proto.clone());
     let backup_method = builder.add_method(spec.class_descriptor, spec.backup_method_name, target_proto);
 
-    // callback(Object thisObj, Object[] args): Object
-    let cb_proto = builder.add_proto(
-        "LLL",
-        "Ljava/lang/Object;",
-        &["Ljava/lang/Object;", "[Ljava/lang/Object;"],
-    );
-    let cb_method = builder.add_method(spec.hooker_class_descriptor, spec.callback_name, cb_proto);
+    // callback(Object, Object[]) OR zero-Object[] callback1(Object, Object) / callback2(Object, Object, Object)
+    let cb_method = if use_fast_arity && actual_params.len() == 1 {
+        let p = builder.add_proto(
+            "LLL",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;", "Ljava/lang/Object;"],
+        );
+        builder.add_method(spec.hooker_class_descriptor, "callback1", p)
+    } else if use_fast_arity && actual_params.len() == 2 {
+        let p = builder.add_proto(
+            "LLLL",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;", "Ljava/lang/Object;", "Ljava/lang/Object;"],
+        );
+        builder.add_method(spec.hooker_class_descriptor, "callback2", p)
+    } else {
+        let p = builder.add_proto(
+            "LLL",
+            "Ljava/lang/Object;",
+            &["Ljava/lang/Object;", "[Ljava/lang/Object;"],
+        );
+        builder.add_method(spec.hooker_class_descriptor, spec.callback_name, p)
+    };
 
     // Register boxing valueOf methods for any primitive parameters.
     let mut box_methods: Vec<Option<MethodKey>> = Vec::with_capacity(actual_params.len());
@@ -737,38 +782,94 @@ pub fn build_hook_dex(spec: &HookDexSpec<'_>) -> Result<HookDexImage, DexError> 
         emit_const4(&mut insns, 1, 0);
     }
 
-    // 3. v2 = Object[] args (null when 0 actual args -> zero allocation!)
-    if actual_params.is_empty() {
-        emit_const4(&mut insns, 2, 0);
-    } else {
-        emit_const16(&mut insns, 3, actual_params.len() as i16);
-        let obj_arr_type = tables.type_idx("[Ljava/lang/Object;") as u16;
-        emit_new_array(&mut insns, 2, 3, obj_arr_type);
-
-        for (idx, &ch) in actual_params.iter().enumerate() {
-            if let Some(ref box_m) = box_methods[idx] {
-                let mid = tables.method_idx(box_m) as u16;
-                if is_wide(ch) {
-                    emit_move_wide_from16(&mut insns, 3, next_param_reg);
-                    emit_invoke_static_2(&mut insns, mid, 3, 4);
-                    next_param_reg += 2;
-                } else {
-                    emit_move_from16(&mut insns, 3, next_param_reg);
-                    emit_invoke_static_1(&mut insns, mid, 3);
-                    next_param_reg += 1;
-                }
-                emit_move_result_object(&mut insns, 3);
+    // 3 & 4. Marshal arguments and invoke hooker callback.
+    let outs_size: u16;
+    if use_fast_arity && actual_params.len() == 1 {
+        // Zero-Object[] fast path: v2 = boxed/object arg0 -> hooker.callback1(v1, v2)
+        let ch0 = actual_params[0];
+        if let Some(ref box_m) = box_methods[0] {
+            let mid = tables.method_idx(box_m) as u16;
+            if is_wide(ch0) {
+                emit_move_wide_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_2(&mut insns, mid, 3, 4);
             } else {
-                emit_move_object_from16(&mut insns, 3, next_param_reg);
+                emit_move_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_1(&mut insns, mid, 3);
+            }
+            emit_move_result_object(&mut insns, 2);
+        } else {
+            emit_move_object_from16(&mut insns, 2, next_param_reg);
+        }
+        emit_invoke_virtual_3(&mut insns, tables.method_idx(&cb_method) as u16, 0, 1, 2);
+        outs_size = 3;
+    } else if use_fast_arity && actual_params.len() == 2 {
+        // Zero-Object[] fast path: v2 = arg0, v3 = arg1 -> hooker.callback2(v1, v2, v3)
+        let ch0 = actual_params[0];
+        if let Some(ref box_m) = box_methods[0] {
+            let mid = tables.method_idx(box_m) as u16;
+            if is_wide(ch0) {
+                emit_move_wide_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_2(&mut insns, mid, 3, 4);
+                next_param_reg += 2;
+            } else {
+                emit_move_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_1(&mut insns, mid, 3);
                 next_param_reg += 1;
             }
-            emit_const16(&mut insns, 4, idx as i16);
-            emit_aput_object(&mut insns, 3, 2, 4);
+            emit_move_result_object(&mut insns, 2);
+        } else {
+            emit_move_object_from16(&mut insns, 2, next_param_reg);
+            next_param_reg += 1;
         }
-    }
+        let ch1 = actual_params[1];
+        if let Some(ref box_m) = box_methods[1] {
+            let mid = tables.method_idx(box_m) as u16;
+            if is_wide(ch1) {
+                emit_move_wide_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_2(&mut insns, mid, 3, 4);
+            } else {
+                emit_move_from16(&mut insns, 3, next_param_reg);
+                emit_invoke_static_1(&mut insns, mid, 3);
+            }
+            emit_move_result_object(&mut insns, 3);
+        } else {
+            emit_move_object_from16(&mut insns, 3, next_param_reg);
+        }
+        emit_invoke_virtual_4(&mut insns, tables.method_idx(&cb_method) as u16, 0, 1, 2, 3);
+        outs_size = 4;
+    } else {
+        // General path: v2 = Object[] args (null when 0 actual args -> zero allocation!)
+        if actual_params.is_empty() {
+            emit_const4(&mut insns, 2, 0);
+        } else {
+            emit_const16(&mut insns, 3, actual_params.len() as i16);
+            let obj_arr_type = tables.type_idx("[Ljava/lang/Object;") as u16;
+            emit_new_array(&mut insns, 2, 3, obj_arr_type);
 
-    // 4. v0 = hooker.callback(v1, v2)
-    emit_invoke_virtual_3(&mut insns, tables.method_idx(&cb_method) as u16, 0, 1, 2);
+            for (idx, &ch) in actual_params.iter().enumerate() {
+                if let Some(ref box_m) = box_methods[idx] {
+                    let mid = tables.method_idx(box_m) as u16;
+                    if is_wide(ch) {
+                        emit_move_wide_from16(&mut insns, 3, next_param_reg);
+                        emit_invoke_static_2(&mut insns, mid, 3, 4);
+                        next_param_reg += 2;
+                    } else {
+                        emit_move_from16(&mut insns, 3, next_param_reg);
+                        emit_invoke_static_1(&mut insns, mid, 3);
+                        next_param_reg += 1;
+                    }
+                    emit_move_result_object(&mut insns, 3);
+                } else {
+                    emit_move_object_from16(&mut insns, 3, next_param_reg);
+                    next_param_reg += 1;
+                }
+                emit_const16(&mut insns, 4, idx as i16);
+                emit_aput_object(&mut insns, 3, 2, 4);
+            }
+        }
+        emit_invoke_virtual_3(&mut insns, tables.method_idx(&cb_method) as u16, 0, 1, 2);
+        outs_size = 3;
+    }
 
     // 5. Unbox / return.
     if ret_char == 'V' {
@@ -821,7 +922,7 @@ pub fn build_hook_dex(spec: &HookDexSpec<'_>) -> Result<HookDexImage, DexError> 
                 CodeDef {
                     registers_size,
                     ins_size,
-                    outs_size: 3,
+                    outs_size,
                     insns,
                 },
             ),
@@ -973,6 +1074,17 @@ fn emit_invoke_virtual_3(out: &mut Vec<u16>, method_idx: u16, r0: u8, r1: u8, r2
     out.push(((r0 as u16) & 0x0f) | (((r1 as u16) & 0x0f) << 4) | (((r2 as u16) & 0x0f) << 8));
 }
 
+fn emit_invoke_virtual_4(out: &mut Vec<u16>, method_idx: u16, r0: u8, r1: u8, r2: u8, r3: u8) {
+    out.push(0x6e | (4u16 << 12));
+    out.push(method_idx);
+    out.push(
+        ((r0 as u16) & 0x0f)
+            | (((r1 as u16) & 0x0f) << 4)
+            | (((r2 as u16) & 0x0f) << 8)
+            | (((r3 as u16) & 0x0f) << 12),
+    );
+}
+
 fn emit_invoke_static_1(out: &mut Vec<u16>, method_idx: u16, r0: u8) {
     out.push(0x71 | (1u16 << 12));
     out.push(method_idx);
@@ -1021,6 +1133,188 @@ fn push_uleb128(buf: &mut Vec<u8>, mut v: u32) {
             break;
         }
     }
+}
+
+/// Handwritten AArch64 NEON 64-byte unrolled two-byte-filtered byte-pattern scanner
+/// (strictly 128-bit NEON, zero SVE/SVE2) for high-throughput DEX/APK fingerprinting.
+/// Falls back to a safe two-byte-filtered scalar loop on non-AArch64 hosts.
+#[inline]
+pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is mandatory on AArch64; all loads stay strictly within `haystack`.
+        unsafe { find_bytes_neon(haystack, needle) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        find_bytes_scalar(haystack, needle)
+    }
+}
+
+/// Returns `true` iff every pattern in `needles` occurs anywhere inside `haystack`.
+#[inline]
+pub fn contains_all_bytes(haystack: &[u8], needles: &[&[u8]]) -> bool {
+    needles.iter().all(|n| find_bytes(haystack, n).is_some())
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn find_bytes_scalar(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 1 {
+        let b0 = needle[0];
+        return haystack.iter().position(|&b| b == b0);
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let last_off = nlen - 1;
+    let end = haystack.len() - nlen + 1;
+    for i in 0..end {
+        if haystack[i] == first
+            && haystack[i + last_off] == last
+            && &haystack[i..i + nlen] == needle
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn find_bytes_neon(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    use core::arch::aarch64::{
+        vandq_u8, vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u32, vorrq_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vreinterpretq_u32_u8, vshrn_n_u16,
+    };
+
+    #[inline(always)]
+    unsafe fn movemask_4bit(mask: core::arch::aarch64::uint8x16_t) -> u64 {
+        // Pack each 8-bit lane's top 4 bits into 64 bits (4 bits per byte lane).
+        let narrowed = unsafe { vshrn_n_u16(vreinterpretq_u16_u8(mask), 4) };
+        unsafe { vget_lane_u64(vreinterpret_u64_u8(narrowed), 0) }
+    }
+
+    let nlen = needle.len();
+    let hlen = haystack.len();
+    let ptr = haystack.as_ptr();
+
+    if nlen == 1 {
+        let target = unsafe { vdupq_n_u8(needle[0]) };
+        let mut i = 0usize;
+        while i + 64 <= hlen {
+            let m0 = unsafe { vceqq_u8(vld1q_u8(ptr.add(i)), target) };
+            let m1 = unsafe { vceqq_u8(vld1q_u8(ptr.add(i + 16)), target) };
+            let m2 = unsafe { vceqq_u8(vld1q_u8(ptr.add(i + 32)), target) };
+            let m3 = unsafe { vceqq_u8(vld1q_u8(ptr.add(i + 48)), target) };
+            let any = unsafe { vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3)) };
+            if unsafe { vmaxvq_u32(vreinterpretq_u32_u8(any)) } != 0 {
+                for (chunk_idx, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                    let bits = unsafe { movemask_4bit(m) };
+                    if bits != 0 {
+                        return Some(i + chunk_idx * 16 + (bits.trailing_zeros() as usize >> 2));
+                    }
+                }
+            }
+            i += 64;
+        }
+        while i + 16 <= hlen {
+            let m = unsafe { vceqq_u8(vld1q_u8(ptr.add(i)), target) };
+            let bits = unsafe { movemask_4bit(m) };
+            if bits != 0 {
+                return Some(i + (bits.trailing_zeros() as usize >> 2));
+            }
+            i += 16;
+        }
+        while i < hlen {
+            if unsafe { *ptr.add(i) } == needle[0] {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    let first_b = needle[0];
+    let last_b = needle[nlen - 1];
+    let last_off = nlen - 1;
+    let first_v = unsafe { vdupq_n_u8(first_b) };
+    let last_v = unsafe { vdupq_n_u8(last_b) };
+    let search_end = hlen - nlen + 1;
+    let mut i = 0usize;
+
+    // 4x unrolled 64-byte SIMD filter loop: checks first & last byte simultaneously.
+    while i + 64 <= search_end {
+        let p0 = unsafe { ptr.add(i) };
+        let q0 = unsafe { p0.add(last_off) };
+        let m0 = unsafe { vandq_u8(vceqq_u8(vld1q_u8(p0), first_v), vceqq_u8(vld1q_u8(q0), last_v)) };
+        let m1 = unsafe {
+            vandq_u8(
+                vceqq_u8(vld1q_u8(p0.add(16)), first_v),
+                vceqq_u8(vld1q_u8(q0.add(16)), last_v),
+            )
+        };
+        let m2 = unsafe {
+            vandq_u8(
+                vceqq_u8(vld1q_u8(p0.add(32)), first_v),
+                vceqq_u8(vld1q_u8(q0.add(32)), last_v),
+            )
+        };
+        let m3 = unsafe {
+            vandq_u8(
+                vceqq_u8(vld1q_u8(p0.add(48)), first_v),
+                vceqq_u8(vld1q_u8(q0.add(48)), last_v),
+            )
+        };
+        let any = unsafe { vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3)) };
+        if unsafe { vmaxvq_u32(vreinterpretq_u32_u8(any)) } != 0 {
+            for (chunk_idx, m) in [m0, m1, m2, m3].into_iter().enumerate() {
+                let mut bits = unsafe { movemask_4bit(m) };
+                while bits != 0 {
+                    let lane = (bits.trailing_zeros() as usize) >> 2;
+                    let pos = i + chunk_idx * 16 + lane;
+                    if unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) } == needle {
+                        return Some(pos);
+                    }
+                    bits &= !(0xfu64 << (lane * 4));
+                }
+            }
+        }
+        i += 64;
+    }
+
+    // 16-byte SIMD tail.
+    while i + 16 <= search_end {
+        let p0 = unsafe { ptr.add(i) };
+        let q0 = unsafe { p0.add(last_off) };
+        let m = unsafe { vandq_u8(vceqq_u8(vld1q_u8(p0), first_v), vceqq_u8(vld1q_u8(q0), last_v)) };
+        let mut bits = unsafe { movemask_4bit(m) };
+        while bits != 0 {
+            let lane = (bits.trailing_zeros() as usize) >> 2;
+            let pos = i + lane;
+            if unsafe { core::slice::from_raw_parts(ptr.add(pos), nlen) } == needle {
+                return Some(pos);
+            }
+            bits &= !(0xfu64 << (lane * 4));
+        }
+        i += 16;
+    }
+
+    // Scalar tail (< 16 bytes remaining).
+    while i < search_end {
+        if unsafe { *ptr.add(i) } == first_b
+            && unsafe { *ptr.add(i + last_off) } == last_b
+            && unsafe { core::slice::from_raw_parts(ptr.add(i), nlen) } == needle
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Fast check that every byte is non-NUL 7-bit ASCII (`0x01..=0x7f`), where MUTF-8 == UTF-8
@@ -1693,5 +1987,59 @@ mod tests {
                 0x4a, 0xa1, 0xf9, 0x51, 0x29, 0xe5, 0xe5, 0x46, 0x70, 0xf1,
             ]
         );
+    }
+
+    #[test]
+    fn test_find_bytes_edge_cases() {
+        let mut buf = vec![b'A'; 300];
+        buf[0] = b'Z';
+        buf[63] = b'X';
+        buf[64..80].copy_from_slice(b"KaitNativeHooker");
+        buf[285..300].copy_from_slice(b"TAIL_MARKER_END");
+
+        assert_eq!(find_bytes(&buf, b""), Some(0));
+        assert_eq!(find_bytes(&buf, b"Z"), Some(0));
+        assert_eq!(find_bytes(&buf, b"X"), Some(63));
+        assert_eq!(find_bytes(&buf, b"KaitNativeHooker"), Some(64));
+        assert_eq!(find_bytes(&buf, b"TAIL_MARKER_END"), Some(285));
+        assert_eq!(find_bytes(&buf, b"NOT_PRESENT_ANYWHERE"), None);
+        assert_eq!(find_bytes(b"short", b"longer_than_haystack"), None);
+        assert!(contains_all_bytes(&buf, &[b"KaitNativeHooker", b"TAIL_MARKER_END"]));
+        assert!(!contains_all_bytes(&buf, &[b"KaitNativeHooker", b"MISSING"]));
+    }
+
+    #[test]
+    fn test_fast_arity_callback1_and_callback2_zero_array() {
+        let img1 = build_hook_dex(&HookDexSpec {
+            class_descriptor: "LKait_fast1;",
+            source_file: "Kait",
+            hooker_field_name: "hooker",
+            hooker_class_descriptor: "Lorg/yasvara/kait/impl/hooks/KaitNativeHooker;",
+            callback_name: "callback",
+            hook_method_name: "greet",
+            backup_method_name: "backup",
+            shorty: "LL",
+            is_static: false,
+        })
+        .unwrap();
+        verify_dex_structure(&img1.bytes);
+        assert!(find_bytes(&img1.bytes, b"callback1").is_some());
+        assert!(find_bytes(&img1.bytes, b"[Ljava/lang/Object;").is_none());
+
+        let img2 = build_hook_dex(&HookDexSpec {
+            class_descriptor: "LKait_fast2;",
+            source_file: "Kait",
+            hooker_field_name: "hooker",
+            hooker_class_descriptor: "Lorg/yasvara/kait/impl/hooks/KaitNativeHooker;",
+            callback_name: "callback",
+            hook_method_name: "add",
+            backup_method_name: "backup",
+            shorty: "IJI",
+            is_static: false,
+        })
+        .unwrap();
+        verify_dex_structure(&img2.bytes);
+        assert!(find_bytes(&img2.bytes, b"callback2").is_some());
+        assert!(find_bytes(&img2.bytes, b"[Ljava/lang/Object;").is_none());
     }
 }

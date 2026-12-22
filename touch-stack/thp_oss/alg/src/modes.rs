@@ -22,7 +22,13 @@ pub const MODE_PANEL_ORIENTATION: i32 = 8;
 pub const MODE_FOD_ENABLE: i32 = 10;
 pub const MODE_SUPER_REPORT: i32 = 202; // 0xca
 pub const MODE_GAME_PERF_MODE: i32 = 203; // 0xcb
+pub const MODE_MOVE_JITTER: i32 = 206; // 0xce
 pub const MODE_REPORT_RATE_HZ: i32 = 1011; // 0x3f3
+pub const MODE_FINE_UP_THRESHOLD: i32 = 1051; // 0x41b
+pub const MODE_FINE_TOLERANCE: i32 = 1052; // 0x41c
+pub const MODE_FINE_AIM_SENSITIVITY: i32 = 1053; // 0x41d
+pub const MODE_FINE_TAP_STABILITY: i32 = 1054; // 0x41e
+pub const MODE_FINE_EDGE_FILTER: i32 = 1055; // 0x41f
 pub const MODE_VSYNC_REPORT: i32 = 1085; // 0x43d
 pub const MODE_EDGE_FILTER_ALIAS: i32 = 10004; // 0x2714
 pub const MODE_HONOR_OF_KINGS: i32 = 10100; // 0x2774
@@ -96,6 +102,60 @@ fn update_idle_timers(cfg: &mut AlgConfig, active: bool) {
     }
 }
 
+/// Returns `true` when `mode` is owned by the userspace THP ALG module so
+/// `alg_mod_receive_common_data` can explicitly clear `*fwd_kernel = 0` when
+/// `validate_and_forward` returns `Ok(false)` (preventing kernel `dmesg` errors
+/// for THP-only modes such as `6`, `206`, `1011`, `1051..=1055`, `1085`).
+#[inline]
+pub const fn is_alg_handled_mode(mode: i32) -> bool {
+    matches!(
+        mode,
+        MODE_GAME_MODE
+            | MODE_UP_THRESHOLD
+            | MODE_TOLERANCE
+            | MODE_AIM_SENSITIVITY
+            | MODE_TAP_STABILITY
+            | MODE_EXPERT_MODE
+            | MODE_EDGE_FILTER
+            | MODE_PANEL_ORIENTATION
+            | MODE_FOD_ENABLE
+            | MODE_SUPER_REPORT
+            | MODE_GAME_PERF_MODE
+            | MODE_MOVE_JITTER
+            | MODE_REPORT_RATE_HZ
+            | MODE_FINE_UP_THRESHOLD..=MODE_FINE_EDGE_FILTER
+            | MODE_VSYNC_REPORT
+            | MODE_EDGE_FILTER_ALIAS
+            | MODE_HONOR_OF_KINGS
+            | MODE_YAS_INTERP_TARGET_HZ
+            | MODE_YAS_PRED_DAMPING
+            | MODE_YAS_TOUCH_PROFILE
+    )
+}
+
+/// Returns `true` when a `GET_CUR_VALUE` / `GET_MAX_VALUE` query for `mode` must
+/// be answered directly by ALG (`*fwd_kernel = 0`) instead of forwarding to the
+/// kernel ioctl (which only supports `mode < Touch_Mode_NUM` and logs errors for
+/// THP-only modes like `1011`).
+#[inline]
+pub const fn is_alg_get_only_mode(mode: i32) -> bool {
+    matches!(
+        mode,
+        MODE_UP_THRESHOLD
+            | MODE_EXPERT_MODE
+            | MODE_EDGE_FILTER
+            | MODE_MOVE_JITTER
+            | MODE_REPORT_RATE_HZ
+            | MODE_FINE_UP_THRESHOLD..=MODE_FINE_EDGE_FILTER
+            | MODE_VSYNC_REPORT
+            | MODE_EDGE_FILTER_ALIAS
+            | MODE_HONOR_OF_KINGS
+            | MODE_YAS_INTERP_TARGET_HZ
+            | MODE_YAS_PRED_DAMPING
+            | MODE_YAS_TOUCH_PROFILE
+    )
+}
+
 /// Validates `(mode, value)` and returns `Ok(forward_to_ic)` or `Err(-22)` (`-EINVAL`)
 /// without requiring mutable access to `AlgConfig`.
 #[inline]
@@ -130,6 +190,8 @@ pub fn alg_receive_common_data(
             cfg.game_mode = on;
             if !on {
                 cfg.expert_mode = false;
+                cfg.expert_preset = 0;
+                cfg.move_jitter_mode = 0;
                 cfg.super_report_mode = false;
                 if cfg.interp_target_hz != 240 {
                     cfg.interp_target_hz = 240;
@@ -146,12 +208,15 @@ pub fn alg_receive_common_data(
             update_idle_timers(cfg, value != 0);
             ModeResult::ok(false)
         }
-        MODE_UP_THRESHOLD => {
-            // Stock `alg_receive_common_data` SET intentionally falls through as a no-op
-            // because `touch_up_threshold` is dynamically managed by film/water state machines.
+        MODE_UP_THRESHOLD | MODE_FINE_UP_THRESHOLD => {
+            // Map 0..=4 sensitivity step into `[touch_up_threshold_min, touch_up_threshold_max]`.
+            let v = value.clamp(0, 4);
+            let step = ((cfg.touch_up_threshold_max - cfg.touch_up_threshold_min) >> 2).max(1);
+            cfg.touch_up_threshold = (cfg.touch_up_threshold_max - step * v)
+                .clamp(cfg.touch_up_threshold_min, cfg.touch_up_threshold_max);
             ModeResult::ok(false)
         }
-        MODE_TOLERANCE => {
+        MODE_TOLERANCE | MODE_FINE_TOLERANCE => {
             let v = value.max(0);
             let alpha_step = (cfg.alpha_angle_max - cfg.alpha_angle_min) / step_div;
             let move_step = (cfg.move_jitter_max - cfg.move_jitter_min) / step_div;
@@ -162,14 +227,14 @@ pub fn alg_receive_common_data(
                 .max(0);
             ModeResult::ok(false)
         }
-        MODE_AIM_SENSITIVITY => {
+        MODE_AIM_SENSITIVITY | MODE_FINE_AIM_SENSITIVITY => {
             let v = value.max(0);
             let move_step = (cfg.move_jitter_max - cfg.move_jitter_min) / step_div;
             cfg.move_jitter_lock_dis =
                 (cfg.move_jitter_max - move_step * v).max(cfg.move_jitter_min);
             ModeResult::ok(false)
         }
-        MODE_TAP_STABILITY => {
+        MODE_TAP_STABILITY | MODE_FINE_TAP_STABILITY => {
             let v = value.max(0);
             let first_step = (cfg.first_jitter_max - cfg.first_jitter_min) / step_div;
             cfg.first_jitter_lock_dis_game =
@@ -177,10 +242,12 @@ pub fn alg_receive_common_data(
             ModeResult::ok(false)
         }
         MODE_EXPERT_MODE => {
-            cfg.expert_mode = value != 0;
+            let preset = value.clamp(0, 3) as u8;
+            cfg.expert_preset = preset;
+            cfg.expert_mode = preset != 0;
             ModeResult::ok(false)
         }
-        MODE_EDGE_FILTER | MODE_EDGE_FILTER_ALIAS => {
+        MODE_EDGE_FILTER | MODE_EDGE_FILTER_ALIAS | MODE_FINE_EDGE_FILTER => {
             cfg.edge_filter_level = value.clamp(0, 3) as u8;
             edge.rebuild_zones(cfg);
             ModeResult::ok(false)
@@ -212,14 +279,24 @@ pub fn alg_receive_common_data(
             }
             ModeResult::ok(false)
         }
+        MODE_MOVE_JITTER => {
+            let on = value != 0;
+            cfg.move_jitter_mode = u8::from(on);
+            if on {
+                cfg.move_jitter_lock_dis = cfg.move_jitter_max.max(6);
+                cfg.stable_jitter_lock_dis_game = cfg.stable_jitter_lock_dis.max(10);
+            } else {
+                cfg.move_jitter_lock_dis = cfg.move_jitter_min.max(3).min(cfg.move_jitter_max);
+                cfg.stable_jitter_lock_dis_game = (cfg.stable_jitter_lock_dis / 2).max(5);
+            }
+            ModeResult::ok(false)
+        }
         MODE_REPORT_RATE_HZ => {
             if value > 0 {
                 cfg.ic_report_rate_hz = value;
             }
             ModeResult::ok(true)
         }
-        // Explicitly verified stock no-op slots (`0x41b..=0x41f`)
-        1051..=1055 => ModeResult::ok(false),
         MODE_VSYNC_REPORT => {
             let en = value != 0;
             cfg.vsync_report_enable = en;
@@ -272,14 +349,23 @@ pub fn alg_receive_common_data(
 pub fn alg_get_common_data(cfg: &AlgConfig, mode: i32) -> i32 {
     match mode {
         MODE_GAME_MODE => i32::from(cfg.game_mode),
-        MODE_UP_THRESHOLD => {
+        MODE_UP_THRESHOLD | MODE_FINE_UP_THRESHOLD => {
             let step = ((cfg.touch_up_threshold_max - cfg.touch_up_threshold_min) >> 2).max(1);
-            (cfg.touch_up_threshold_max - cfg.touch_up_threshold) / step
+            ((cfg.touch_up_threshold_max - cfg.touch_up_threshold) / step).clamp(0, 4)
         }
-        MODE_EXPERT_MODE => i32::from(cfg.expert_mode),
-        MODE_EDGE_FILTER | MODE_EDGE_FILTER_ALIAS => cfg.edge_filter_level as i32,
+        MODE_EXPERT_MODE => {
+            if cfg.expert_preset != 0 {
+                cfg.expert_preset as i32
+            } else {
+                i32::from(cfg.expert_mode)
+            }
+        }
+        MODE_EDGE_FILTER | MODE_EDGE_FILTER_ALIAS | MODE_FINE_EDGE_FILTER => {
+            cfg.edge_filter_level as i32
+        }
         MODE_PANEL_ORIENTATION => cfg.panel_orientation as i32,
         MODE_FOD_ENABLE => cfg.fod_mode as i32,
+        MODE_MOVE_JITTER => cfg.move_jitter_mode as i32,
         MODE_REPORT_RATE_HZ => cfg.ic_report_rate_hz,
         MODE_VSYNC_REPORT => i32::from(cfg.vsync_report_enable),
         MODE_HONOR_OF_KINGS => i32::from(cfg.hok_mode),
@@ -294,8 +380,14 @@ pub fn alg_get_common_data(cfg: &AlgConfig, mode: i32) -> i32 {
 #[inline]
 pub const fn alg_get_max_value(mode: i32) -> i32 {
     match mode {
-        MODE_GAME_MODE | MODE_EXPERT_MODE | MODE_VSYNC_REPORT | MODE_HONOR_OF_KINGS => 1,
-        MODE_EDGE_FILTER | MODE_EDGE_FILTER_ALIAS | MODE_PANEL_ORIENTATION | MODE_FOD_ENABLE => 3,
+        MODE_GAME_MODE | MODE_MOVE_JITTER | MODE_VSYNC_REPORT | MODE_HONOR_OF_KINGS => 1,
+        MODE_UP_THRESHOLD | MODE_FINE_UP_THRESHOLD => 4,
+        MODE_EXPERT_MODE
+        | MODE_EDGE_FILTER
+        | MODE_EDGE_FILTER_ALIAS
+        | MODE_FINE_EDGE_FILTER
+        | MODE_PANEL_ORIENTATION
+        | MODE_FOD_ENABLE => 3,
         MODE_YAS_INTERP_TARGET_HZ => 15360,
         MODE_YAS_PRED_DAMPING => 100,
         MODE_YAS_TOUCH_PROFILE => TOUCH_PROFILE_MAX,

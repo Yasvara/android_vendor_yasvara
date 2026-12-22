@@ -1,0 +1,8 @@
+[package]
+name = "a825-kgsl"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-dependency Rust /dev/kgsl-3d0 UAPI backend for SM8735 Adreno 825"
+
+[dependencies]
+a825-hw = { path = "../a825-hw" }

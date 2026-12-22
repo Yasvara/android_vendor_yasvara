@@ -144,6 +144,9 @@ int DRMDppsManagerImp::GetDrmResources(drmModeRes* res) {
     crtc_id_ = -1;
     return -EINVAL;
   }
+  drmModeFreeCrtc(crtc);
+  drmModeFreeEncoder(enc);
+  drmModeFreeConnector(conn);
   return 0;
 }
 
@@ -398,8 +401,10 @@ void DRMDppsManagerImp::CommitDppsFeatures(drmModeAtomicReq *req, const DRMDispl
   // Set Dpps events
   if (!dpps_dirty_event_.empty()) {
     for (auto it = dpps_dirty_event_.begin(); it != dpps_dirty_event_.end();) {
-      if (!it->value)
+      if (!it->value) {
+        it++;
         continue;
+      }
 
       struct DRMDppsEventInfo info = *(struct DRMDppsEventInfo*)it->value;
       struct drm_msm_event_req event_req = {};
@@ -540,6 +545,9 @@ int DRMDppsManagerImp::InitLtmBuffers(struct DRMDppsFeatureInfo *info) {
     if (ret) {
       ret = -errno;
       DRM_LOGE("return value from addFB2: %d", ret);
+      std::memset(&gem_close, 0, sizeof(gem_close));
+      gem_close.handle = prime_req.handle;
+      (void)drmIoctl(drm_fd_, DRM_IOCTL_GEM_CLOSE, &gem_close);
       break;
     }
     ltm_buffers.drm_fb_id[i] = buffers->drm_fb_id[i] = fb_obj.fb_id;
@@ -574,6 +582,18 @@ int DRMDppsManagerImp::InitLtmBuffers(struct DRMDppsFeatureInfo *info) {
     ltm_buffers_ctrl.num_of_buffers = ltm_buffers.num_of_buffers;
     DRM_LOGV("InitLtmBuffers return successful");
   } else {
+    for (uint32_t j = 0; j < ltm_buffers.num_of_buffers; j++) {
+      if (ltm_buffers.uva[j] && ltm_buffers.uva[j] != MAP_FAILED) {
+        drm_munmap(ltm_buffers.uva[j], buffers->buffer_size);
+        ltm_buffers.uva[j] = NULL;
+      }
+      if (ltm_buffers.drm_fb_id[j] >= 0) {
+#ifdef DRM_IOCTL_MSM_RMFB2
+        (void)drmIoctl(drm_fd_, DRM_IOCTL_MSM_RMFB2, &ltm_buffers.drm_fb_id[j]);
+#endif
+        ltm_buffers.drm_fb_id[j] = -1;
+      }
+    }
     DeInitLtmBuffers();
     buffers->status = ret;
     return ret;

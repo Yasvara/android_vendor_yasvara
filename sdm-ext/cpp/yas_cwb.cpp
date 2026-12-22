@@ -80,6 +80,7 @@ sdm::DisplayError YasCwbManager::CaptureCwb(uint32_t display_id, sdm::CwbClient 
   }
 
   if (DisplayRing *ring = FindOrAllocRingLocked(display_id)) {
+    bool placed = false;
     for (auto &s : ring->slots) {
       if (!s.active) {
         s.req_id = req_id;
@@ -87,8 +88,25 @@ sdm::DisplayError YasCwbManager::CaptureCwb(uint32_t display_id, sdm::CwbClient 
         s.config = cwb_config;
         s.cb = callback ? callback : default_cb_;
         s.active = true;
+        placed = true;
         break;
       }
+    }
+    if (!placed) {
+      // Evict the oldest slot (lowest req_id) so the ring cannot permanently saturate.
+      size_t oldest = 0;
+      const size_t n_slots = sizeof(ring->slots) / sizeof(ring->slots[0]);
+      for (size_t i = 1; i < n_slots; ++i) {
+        if (ring->slots[i].req_id < ring->slots[oldest].req_id) {
+          oldest = i;
+        }
+      }
+      auto &s = ring->slots[oldest];
+      s.req_id = req_id;
+      s.buffer = output_buffer;
+      s.config = cwb_config;
+      s.cb = callback ? callback : default_cb_;
+      s.active = true;
     }
   }
 

@@ -870,7 +870,7 @@ impl YasStrategyEngine {
                 continue;
             }
             // Transparent solid fill at bottom (no layers below) is invisible
-            if (l.flags & LFLAG_SOLID_FILL) != 0 && (l.solid_fill_color & 0x00ff_ffff) == 0 && i == 0 {
+            if (l.flags & LFLAG_SOLID_FILL) != 0 && (l.solid_fill_color & 0xff00_0000) == 0 && i == 0 {
                 // Keep bottom black solid fill if it's the only layer so display still has 1 HW layer
                 if n > 1 {
                     visible[i] = false;

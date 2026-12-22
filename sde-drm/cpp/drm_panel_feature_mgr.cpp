@@ -351,11 +351,13 @@ void DRMPanelFeatureMgr::ParsePanelId(uint32_t blob_id, DRMPanelFeatureInfo *inf
   }
 
   if (!blob->data) {
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
   if (blob->length != sizeof(uint64_t)) {
     DRM_LOGE("Expecting %zu bytes but got %u", sizeof(uint64_t), blob->length);
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
@@ -414,12 +416,14 @@ void DRMPanelFeatureMgr::ParseDsppCapabilities(uint32_t blob_id, std::vector<int
 
   if (!blob->data) {
     DRM_LOGW("Invalid blob - no data for for blob-id %d", blob_id);
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
   char *fmt_str = new char[blob->length + 1];
   std::memcpy(fmt_str, blob->data, blob->length);
   fmt_str[blob->length] = '\0';
+  drmModeFreePropertyBlob(blob);
   std::stringstream stream(fmt_str);
   std::string line = {};
   // Search for panel feature property pattern. Which is defined as rc0=1, rc1=1
@@ -449,12 +453,14 @@ void DRMPanelFeatureMgr::ParseCapabilities(uint32_t blob_id, char* value, uint32
 
   if (!blob->data) {
     DRM_LOGW("Invalid blob - no data for for blob-id %d", blob_id);
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
   char *fmt_str = new char[blob->length + 1];
   std::memcpy(fmt_str, blob->data, blob->length);
   fmt_str[blob->length] = '\0';
+  drmModeFreePropertyBlob(blob);
   std::stringstream stream(fmt_str);
   std::string line = {};
   std::string val = {};
@@ -467,6 +473,7 @@ void DRMPanelFeatureMgr::ParseCapabilities(uint32_t blob_id, char* value, uint32
 
   if (max_len <= val.size()) {
     DRM_LOGW("Insufficient size max_len: %d actual size: %zu", max_len, val.size());
+    delete[] fmt_str;
     return;
   }
   std::copy(val.begin(), val.end(), value);
@@ -545,15 +552,23 @@ void DRMPanelFeatureMgr::GetPanelFeatureInfo(DRMPanelFeatureInfo *info) {
     } else if (drm_prop_type_map_[info->prop_id] == DRMPropType::kPropBlob) {
       drmModePropertyBlobRes *blob = drmModeGetPropertyBlob(dev_fd_, props->prop_values[j]);
       if (!blob || !blob->data || !blob->length) {
+        if (blob) {
+          drmModeFreePropertyBlob(blob);
+        }
+        drmModeFreeProperty(property);
+        drmModeFreeObjectProperties(props);
         return;
       }
       uint8_t *src_begin = reinterpret_cast<uint8_t *> (blob->data);
       uint8_t *src_end = src_begin + blob->length;
       uint8_t *dst = reinterpret_cast<uint8_t *> (info->prop_ptr);
       std::copy(src_begin, src_end, dst);
+      drmModeFreePropertyBlob(blob);
     } else {
-      uint8_t *src_begin = reinterpret_cast<uint8_t *> (props->prop_values[j]);
-      uint8_t *src_end = src_begin + info->prop_size;
+      uint64_t prop_val = props->prop_values[j];
+      const size_t copy_len = std::min<size_t>(info->prop_size, sizeof(prop_val));
+      uint8_t *src_begin = reinterpret_cast<uint8_t *>(&prop_val);
+      uint8_t *src_end = src_begin + copy_len;
       uint8_t *dst = reinterpret_cast<uint8_t *> (info->prop_ptr);
       std::copy(src_begin, src_end, dst);
     }

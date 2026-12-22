@@ -135,6 +135,7 @@ pub fn eval_monotone_hermite_1d(
 #[derive(Clone, Copy, Debug)]
 pub struct AdaptiveInterpolator {
     target_hz: u32,
+    ic_rate_hz: u32,
     multiplier: u32,
     effective_multiplier: u32,
     pred_damping: u8,
@@ -153,6 +154,7 @@ impl AdaptiveInterpolator {
     pub const fn new() -> Self {
         Self {
             target_hz: 240,
+            ic_rate_hz: 240,
             multiplier: 1,
             effective_multiplier: 1,
             pred_damping: 50,
@@ -180,20 +182,31 @@ impl AdaptiveInterpolator {
     }
 
     pub fn set_target_hz(&mut self, hz: u32) {
-        let (norm_hz, mult) = match hz {
-            0 | 240 => (240, 1),
-            480 => (480, 2),
-            720 => (720, 3),
-            960 => (960, 4),
-            1000 => (1000, 4),
-            1920 => (1920, 8),
-            3840 => (3840, 16),
-            7680 => (7680, 32),
-            15360 => (15360, 64),
-            _ => (240, 1),
+        let norm_hz = match hz {
+            0 | 240 => 240,
+            480 | 720 | 960 | 1000 | 1920 | 3840 | 7680 | 15360 => hz,
+            _ => 240,
         };
         self.target_hz = norm_hz;
-        self.multiplier = mult;
+        self.recompute_multiplier();
+    }
+
+    pub fn set_ic_rate_hz(&mut self, ic_hz: u32) {
+        let clamped = ic_hz.clamp(60, 480);
+        if self.ic_rate_hz != clamped {
+            self.ic_rate_hz = clamped;
+            self.recompute_multiplier();
+        }
+    }
+
+    #[inline]
+    fn recompute_multiplier(&mut self) {
+        let base = self.ic_rate_hz.max(60);
+        self.multiplier = if self.target_hz <= base || self.target_hz <= 240 {
+            1
+        } else {
+            (self.target_hz / base).clamp(1, 64)
+        };
         self.effective_multiplier = self.effective_multiplier_for(self.last_count);
     }
 
@@ -234,46 +247,38 @@ impl AdaptiveInterpolator {
         self.pred_damping
     }
 
-    /// Returns the configured sub-tick timer period in nanoseconds.
+    /// Returns the configured sub-tick timer period in nanoseconds based on actual `ic_rate_hz`.
     #[inline]
     pub const fn sub_tick_ns(&self) -> u64 {
-        match self.target_hz {
-            15360 => 65_104,
-            7680 => 130_208,
-            3840 => 260_417,
-            1920 => 520_833,
-            1000 => 1_000_000,
-            960 => 1_041_667,
-            720 => 1_388_889,
-            480 => 2_083_333,
-            _ => 4_166_667,
+        if self.target_hz == 1000 && self.ic_rate_hz == 240 {
+            return 1_000_000;
         }
+        let ic = if self.ic_rate_hz < 60 { 60 } else { self.ic_rate_hz } as u64;
+        let mult = if self.multiplier == 0 { 1 } else { self.multiplier } as u64;
+        let eff_hz = ic * mult;
+        (1_000_000_000u64 + eff_hz / 2) / eff_hz
     }
 
     /// Returns the effective sub-tick timer period in nanoseconds (honoring 3+-finger auto-downshift).
     #[inline]
     pub const fn effective_sub_tick_ns(&self) -> u64 {
-        if self.target_hz >= 7680 && self.effective_multiplier <= 16 {
-            260_417
-        } else {
-            self.sub_tick_ns()
+        if self.target_hz == 1000 && self.ic_rate_hz == 240 && self.effective_multiplier == 4 {
+            return 1_000_000;
         }
+        let ic = if self.ic_rate_hz < 60 { 60 } else { self.ic_rate_hz } as u64;
+        let mult = if self.effective_multiplier == 0 {
+            1
+        } else {
+            self.effective_multiplier
+        } as u64;
+        let eff_hz = ic * mult;
+        (1_000_000_000u64 + eff_hz / 2) / eff_hz
     }
 
     /// Returns the configured sub-tick timer period in microseconds.
     #[inline]
     pub const fn sub_tick_us(&self) -> u32 {
-        match self.target_hz {
-            15360 => 65,
-            7680 => 130,
-            3840 => 260,
-            1920 => 521,
-            1000 => 1000,
-            960 => 1042,
-            720 => 1389,
-            480 => 2083,
-            _ => 4167,
-        }
+        ((self.sub_tick_ns() + 500) / 1_000) as u32
     }
 
     /// Pushes a newly computed IC frame (`count <= MAX_FINGERS`) into per-slot history.
@@ -406,6 +411,88 @@ impl AdaptiveInterpolator {
         }
         written
     }
+
+    /// Forward-extrapolates sub-step `sub_step ∈ 1..effective_multiplier` ahead of the real
+    /// current frame `p2` (zero-lag mode: `p2` is already emitted immediately on the RT thread).
+    /// Applies deceleration damping and clamps `|Δ| <= |p2 - p1|`, returning exact `p2` on
+    /// direction reversal or stationary hold.
+    pub fn eval_predict(
+        &self,
+        sub_step: u32,
+        out: &mut [HalReportPoint; MAX_FINGERS],
+    ) -> usize {
+        let m = self.effective_multiplier.max(1);
+        let step = sub_step.clamp(1, m);
+        let t = (step as f32) / (m as f32);
+        let damp_factor = (self.pred_damping.min(100) as f32) * 0.01;
+        let mut written = 0usize;
+
+        for sid in 0..MAX_FINGERS {
+            let h = &self.slots[sid];
+            if !h.active || !h.cur_point.is_valid() {
+                continue;
+            }
+            let mut pt = h.cur_point;
+            if pt.point_action == ACTION_MOVE && !pt.fod_active() && m > 1 && h.sample_count >= 2 {
+                pt.x = eval_forward_predict_1d(
+                    h.x0,
+                    h.x1,
+                    h.x2,
+                    h.sample_count,
+                    t,
+                    damp_factor,
+                )
+                .clamp(0, MAX_X);
+                pt.y = eval_forward_predict_1d(
+                    h.y0,
+                    h.y1,
+                    h.y2,
+                    h.sample_count,
+                    t,
+                    damp_factor,
+                )
+                .clamp(0, MAX_Y);
+            }
+            out[written] = pt;
+            written += 1;
+        }
+        written
+    }
+}
+
+#[inline]
+fn eval_forward_predict_1d(
+    p0: i32,
+    p1: i32,
+    p2: i32,
+    sample_count: u8,
+    t: f32,
+    damp_factor: f32,
+) -> i32 {
+    if sample_count < 2 || p1 == p2 {
+        return p2;
+    }
+    let v1 = (p2 - p1) as f32;
+    let abs_v1 = abs_f32(v1);
+    let gain = if sample_count >= 3 {
+        let v0 = (p1 - p0) as f32;
+        if v0 * v1 <= 0.0 {
+            // Direction reversal: never overshoot past `p2`.
+            return p2;
+        }
+        let abs_v0 = abs_f32(v0);
+        if abs_v1 < abs_v0 && abs_v0 > 1e-3 {
+            let rho = abs_v1 / abs_v0;
+            rho * rho * (1.0 - 0.5 * damp_factor)
+        } else {
+            1.0 - 0.25 * damp_factor
+        }
+    } else {
+        0.5 * (1.0 - 0.25 * damp_factor)
+    };
+    let raw_delta = v1 * t * gain;
+    let clamped = copysign_f32(abs_f32(raw_delta).min(abs_v1), v1);
+    p2 + round_i32(clamped)
 }
 
 #[cfg(test)]
