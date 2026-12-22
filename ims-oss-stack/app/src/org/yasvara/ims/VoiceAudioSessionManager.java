@@ -300,6 +300,22 @@ final class VoiceAudioSessionManager {
         }
     }
 
+    /**
+     * Engineering self-test hook: explicitly activates or deactivates Qualcomm PAL VSID
+     * voice call state for {@code slotIndex} and returns the applied parameter string.
+     */
+    @NonNull
+    String setManualVsidState(int slotIndex, boolean active) {
+        int clamped = (slotIndex == 1) ? 1 : 0;
+        long vsid = vsidForSlot(clamped);
+        int callState = active ? CALL_STATE_ACTIVE : CALL_STATE_INACTIVE;
+        synchronized (mLock) {
+            mSlotActive[clamped] = active;
+        }
+        sendVsidCallState(clamped, callState);
+        return "vsid=" + vsid + ";call_state=" + callState;
+    }
+
     private static long vsidForSlot(int slotIndex) {
         return (slotIndex == 1) ? VSID_SLOT_1 : VSID_SLOT_0;
     }

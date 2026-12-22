@@ -51,5 +51,23 @@
             </intent-filter>
         </service>
 
+        <activity
+            android:name=".TelephonyEngineeringActivity"
+            android:exported="true"
+            android:label="Yasvara Telephony Engineering"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+
+        <receiver
+            android:name=".EngineeringCommandReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.yasvara.ims.ACTION_ENG_CMD" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.telephony.action.SECRET_CODE" />
+                <data android:scheme="android_secret_code" android:host="9278" />
+            </intent-filter>
+        </receiver>
+
     </application>
 </manifest>

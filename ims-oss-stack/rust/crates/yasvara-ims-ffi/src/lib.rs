@@ -84,6 +84,11 @@ pub const CMD_SIP_DELEGATE_SEND: u32 = 0x0603;
 pub const CMD_TTY_MODE: u32 = 0x0701;
 pub const CMD_TB_CALL_WAITING: u32 = 0x0702;
 
+// Engineering / Self-Test debug opcodes (TelephonyEngineeringActivity -> imsdaemon_yasvara)
+pub const CMD_DEBUG_INJECT_VOICE_IND: u32 = 0x0F01;
+pub const CMD_DEBUG_INJECT_SMS: u32 = 0x0F02;
+pub const CMD_DEBUG_DIAG_SNAPSHOT: u32 = 0x0F03;
+
 // Inbound event opcodes (native imsdaemon_yasvara -> Java YasvaraImsService)
 pub const EVT_REG_STATE_CHANGED: u32 = 0x8001;
 pub const EVT_REG_URI_CHANGED: u32 = 0x8002;
@@ -95,6 +100,7 @@ pub const EVT_SMS_RECEIVED: u32 = 0x8302;
 pub const EVT_SMS_STATUS_REPORT: u32 = 0x8303;
 pub const EVT_UT_RESPONSE: u32 = 0x8401;
 pub const EVT_SIP_DELEGATE_MESSAGE: u32 = 0x8601;
+pub const EVT_DEBUG_DIAG_SNAPSHOT: u32 = 0x8F03;
 
 // FFI status codes
 pub const YIMS_OK: i32 = 0;
@@ -3512,7 +3518,11 @@ impl EngineInner {
             }
             CMD_CALL_DTMF => {
                 let kv = parse_kv(payload);
-                let action = kv.get("action").copied().unwrap_or("burst");
+                let action = kv
+                    .get("mode")
+                    .or_else(|| kv.get("action"))
+                    .copied()
+                    .unwrap_or("burst");
                 let digit = kv
                     .get("digit")
                     .and_then(|s| s.chars().next())
@@ -3525,23 +3535,37 @@ impl EngineInner {
                             if action == "stop" {
                                 let txn = voice.alloc_txn_id();
                                 let req = encode_voice_stop_cont_dtmf(txn, cid);
-                                let _ = voice.rpc(
-                                    &req,
-                                    QMI_VOICE_STOP_CONT_DTMF,
-                                    txn,
-                                    QMI_RPC_TIMEOUT_MS,
-                                    &mut ignored,
-                                );
+                                let res = voice
+                                    .rpc(
+                                        &req,
+                                        QMI_VOICE_STOP_CONT_DTMF,
+                                        txn,
+                                        QMI_RPC_TIMEOUT_MS,
+                                        &mut ignored,
+                                    )
+                                    .ok()
+                                    .and_then(|p| parse_qmi_result(&p));
+                                ims_log(&format!(
+                                    "QMI_VOICE DTMF STOP slot={} cid={} res={:?}",
+                                    slot_id, cid, res
+                                ));
                             } else {
                                 let txn = voice.alloc_txn_id();
                                 let req = encode_voice_start_cont_dtmf(txn, cid, digit as u8);
-                                let _ = voice.rpc(
-                                    &req,
-                                    QMI_VOICE_START_CONT_DTMF,
-                                    txn,
-                                    QMI_RPC_TIMEOUT_MS,
-                                    &mut ignored,
-                                );
+                                let res = voice
+                                    .rpc(
+                                        &req,
+                                        QMI_VOICE_START_CONT_DTMF,
+                                        txn,
+                                        QMI_RPC_TIMEOUT_MS,
+                                        &mut ignored,
+                                    )
+                                    .ok()
+                                    .and_then(|p| parse_qmi_result(&p));
+                                ims_log(&format!(
+                                    "QMI_VOICE DTMF START slot={} cid={} mode={} digit='{}' res={:?}",
+                                    slot_id, cid, action, digit, res
+                                ));
                                 if action != "start" {
                                     let txn2 = voice.alloc_txn_id();
                                     let req2 = encode_voice_stop_cont_dtmf(txn2, cid);
@@ -3707,6 +3731,113 @@ impl EngineInner {
                 events.push(OutboundEvent {
                     slot_id,
                     opcode: EVT_UT_RESPONSE,
+                    token,
+                    payload: body.into_bytes(),
+                });
+            }
+            CMD_DEBUG_INJECT_VOICE_IND => {
+                // Engineering self-test: synthesize a real SM8735 QMI_VOICE_ALL_CALL_STATUS_IND
+                // (0x002E) wire payload and feed it through the exact production voice handler.
+                let kv = parse_kv(payload);
+                let cid = kv
+                    .get("modemCallId")
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .unwrap_or(99);
+                let state_str = kv.get("state").copied().unwrap_or("INCOMING");
+                let raw_state: u8 = match state_str {
+                    "CALLING" | "ORIGINATION" => 0x01,
+                    "INCOMING" => 0x02,
+                    "ESTABLISHED" | "ACTIVE" => 0x03,
+                    "ALERTING" => 0x05,
+                    "HOLDING" | "HOLD" => 0x06,
+                    "TERMINATED" | "END" => 0x09,
+                    _ => 0x02,
+                };
+                let is_video = kv.get("video").copied() == Some("true");
+                let is_mt = kv.get("mt").copied().unwrap_or("true") != "false";
+                let caller = kv.get("caller").copied().unwrap_or("+6281200000185");
+                let reason = kv
+                    .get("reason")
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+                let call_type = if is_video {
+                    VOICE_CALL_TYPE_VT
+                } else {
+                    VOICE_CALL_TYPE_VOICE_IP
+                };
+                let direction = if is_mt { 0x02 } else { 0x01 };
+
+                let mut ind_payload = Vec::with_capacity(64);
+                let call_info = [1u8, cid, raw_state, call_type, direction, 0x01, 0x00, 0x00];
+                push_tlv(&mut ind_payload, 0x01, &call_info);
+                if !caller.is_empty() && caller.len() <= 64 {
+                    let mut num_tlv = Vec::with_capacity(4 + caller.len());
+                    num_tlv.push(1u8);
+                    num_tlv.push(cid);
+                    num_tlv.push(0x00); // PI allowed
+                    num_tlv.push(caller.len() as u8);
+                    num_tlv.extend_from_slice(caller.as_bytes());
+                    push_tlv(&mut ind_payload, 0x10, &num_tlv);
+                }
+                if reason != 0 {
+                    let r = reason.to_le_bytes();
+                    push_tlv(&mut ind_payload, 0x20, &[1u8, cid, r[0], r[1]]);
+                }
+                ims_log(&format!(
+                    "ENG_TEST inject QMI_VOICE_ALL_CALL_STATUS_IND slot={} cid={} state={} video={} mt={} caller={}",
+                    slot_id, cid, state_str, is_video, is_mt, caller
+                ));
+                slot.handle_voice_indication(
+                    slot_id,
+                    QMI_VOICE_ALL_CALL_STATUS_IND,
+                    &ind_payload,
+                    &mut events,
+                );
+            }
+            CMD_DEBUG_INJECT_SMS => {
+                // Engineering self-test: inject a valid 3GPP TS 23.040 SMS-DELIVER PDU
+                // (Alphanumeric sender "Yasvara", body "VoLTE/SMSoIP OK") via EVT_SMS_RECEIVED.
+                let pdu: [u8; 34] = [
+                    0x06, 0x91, 0x26, 0x18, 0x16, 0x42, 0xF0, // SMSC +62816124
+                    0x04, // SMS-DELIVER
+                    0x0B, 0xD0, 0xD9, 0x70, 0x7C, 0x3E, 0x4F, 0x87, // OA alphanumeric
+                    0x00, // PID
+                    0x00, // DCS 7-bit GSM
+                    0x62, 0x21, 0x22, 0x91, 0x00, 0x00, 0x82, // SCTS
+                    0x0A, // UDL = 10 chars ("OTP:123456")
+                    0xCF, 0x2A, 0x94, 0xE6, 0x8A, 0xD1, 0x6A, 0x35,
+                ];
+                let txn_id = token.max(9001);
+                slot.last_mt_sms_txn_id = Some(txn_id);
+                let hdr = format!("txnId={};fmt=3gpp;ackNeeded=false;pduLen={}", txn_id, pdu.len());
+                let mut out = hdr.into_bytes();
+                out.push(0);
+                out.extend_from_slice(&pdu);
+                ims_log(&format!("ENG_TEST inject MT SMSoIP slot={} txn={}", slot_id, txn_id));
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_SMS_RECEIVED,
+                    token: txn_id,
+                    payload: out,
+                });
+            }
+            CMD_DEBUG_DIAG_SNAPSHOT => {
+                let body = format!(
+                    "slot={};reg={:?};rat={:?};caps=0x{:X};imsa={};imss={};wms={};voice={};calls={};rtp={}",
+                    slot_id,
+                    slot.modem_reg_status,
+                    slot.modem_reg_network,
+                    slot.capabilities_mask,
+                    slot.qmi.imsa.is_some(),
+                    slot.qmi.imss.is_some(),
+                    slot.qmi.wms.is_some(),
+                    slot.qmi.voice.is_some(),
+                    slot.calls.len(),
+                    slot.total_rtp_packets
+                );
+                events.push(OutboundEvent {
+                    slot_id,
+                    opcode: EVT_DEBUG_DIAG_SNAPSHOT,
                     token,
                     payload: body.into_bytes(),
                 });
@@ -4012,6 +4143,7 @@ pub unsafe extern "C" fn yasvara_ims_engine_rtp_packet_count(
 mod tests {
     use super::*;
 
+    #[derive(Debug)]
     struct CapturedEvent {
         slot_id: i32,
         opcode: u32,
@@ -4542,5 +4674,99 @@ fe8000000000000010d544fffe404986 1e 40 20 80 rmnet_data3
         assert_eq!(parsed[0].number, "185");
         assert!(!parsed[0].is_mt);
         assert!(!parsed[0].is_video);
+    }
+
+    #[test]
+    fn debug_engineering_opcodes_voice_sms_and_diag_snapshot() {
+        let mut events: Vec<CapturedEvent> = Vec::new();
+        let engine = yasvara_ims_engine_create();
+        unsafe {
+            yasvara_ims_engine_set_event_callback(
+                engine,
+                Some(test_callback),
+                &mut events as *mut Vec<CapturedEvent> as *mut c_void,
+            );
+
+            // 1. Diag snapshot query
+            let diag_frame = encode_frame(0, CMD_DEBUG_DIAG_SNAPSHOT, 100, b"query=diag").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, diag_frame.as_ptr(), diag_frame.len()),
+                YIMS_OK
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.opcode == EVT_DEBUG_DIAG_SNAPSHOT && e.payload.contains("slot=0")),
+                "expected EVT_DEBUG_DIAG_SNAPSHOT, got: {events:?}"
+            );
+
+            // 2. Wire-level MT VoLTE injection: INCOMING -> ESTABLISHED -> TERMINATED
+            let inc = encode_frame(
+                0,
+                CMD_DEBUG_INJECT_VOICE_IND,
+                101,
+                b"modemCallId=7;state=INCOMING;caller=+628111222333;video=false;mt=true;reason=0",
+            )
+            .unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, inc.as_ptr(), inc.len()),
+                YIMS_OK
+            );
+            assert!(
+                events.iter().any(|e| e.opcode == EVT_INCOMING_CALL
+                    && e.payload.contains("callId=mt-0-7")
+                    && e.payload.contains("caller=+628111222333")),
+                "expected EVT_INCOMING_CALL for mt-0-7, got: {events:?}"
+            );
+
+            let est = encode_frame(
+                0,
+                CMD_DEBUG_INJECT_VOICE_IND,
+                102,
+                b"modemCallId=7;state=ESTABLISHED;caller=+628111222333;video=false;mt=true;reason=0",
+            )
+            .unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, est.as_ptr(), est.len()),
+                YIMS_OK
+            );
+            assert!(
+                events.iter().any(|e| e.opcode == EVT_CALL_STATE_CHANGED
+                    && e.payload.contains("callId=mt-0-7")
+                    && e.payload.contains("state=ESTABLISHED")),
+                "expected ESTABLISHED event, got: {events:?}"
+            );
+
+            let term = encode_frame(
+                0,
+                CMD_DEBUG_INJECT_VOICE_IND,
+                103,
+                b"modemCallId=7;state=TERMINATED;caller=+628111222333;video=false;mt=true;reason=16",
+            )
+            .unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, term.as_ptr(), term.len()),
+                YIMS_OK
+            );
+            assert!(
+                events.iter().any(|e| e.opcode == EVT_CALL_STATE_CHANGED
+                    && e.payload.contains("callId=mt-0-7")
+                    && e.payload.contains("state=TERMINATED")),
+                "expected TERMINATED event, got: {events:?}"
+            );
+
+            // 3. MT SMSoIP injection
+            let sms = encode_frame(0, CMD_DEBUG_INJECT_SMS, 104, b"test=smsoip").unwrap();
+            assert_eq!(
+                yasvara_ims_engine_handle_frame(engine, sms.as_ptr(), sms.len()),
+                YIMS_OK
+            );
+            assert!(
+                events.iter().any(|e| e.opcode == EVT_SMS_RECEIVED),
+                "expected EVT_SMS_RECEIVED, got: {events:?}"
+            );
+
+            yasvara_ims_engine_destroy(engine);
+        }
     }
 }

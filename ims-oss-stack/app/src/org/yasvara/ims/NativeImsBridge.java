@@ -95,6 +95,11 @@ public final class NativeImsBridge implements AutoCloseable {
     public static final int CMD_TTY_MODE = 0x0701;
     public static final int CMD_TB_CALL_WAITING = 0x0702;
 
+    // Engineering / Self-Test debug opcodes
+    public static final int CMD_DEBUG_INJECT_VOICE_IND = 0x0F01;
+    public static final int CMD_DEBUG_INJECT_SMS = 0x0F02;
+    public static final int CMD_DEBUG_DIAG_SNAPSHOT = 0x0F03;
+
     // Inbound event opcodes (native imsdaemon_yasvara -> Java ImsService)
     public static final int EVT_REG_STATE_CHANGED = 0x8001;
     public static final int EVT_REG_URI_CHANGED = 0x8002;
@@ -106,6 +111,7 @@ public final class NativeImsBridge implements AutoCloseable {
     public static final int EVT_SMS_STATUS_REPORT = 0x8303;
     public static final int EVT_UT_RESPONSE = 0x8401;
     public static final int EVT_SIP_DELEGATE_MESSAGE = 0x8601;
+    public static final int EVT_DEBUG_DIAG_SNAPSHOT = 0x8F03;
 
     private static volatile boolean sJniLoaded = false;
 
@@ -308,6 +314,28 @@ public final class NativeImsBridge implements AutoCloseable {
     public boolean sendUssd(int slotId, @NonNull String callId, @NonNull String ussdMessage) {
         return sendUtf8Command(slotId, CMD_CALL_USSD, nextToken(),
                 "callId=" + callId + ";ussd=" + ussdMessage);
+    }
+
+    /** Engineering API: injects a wire-level QMI_VOICE_ALL_CALL_STATUS_IND into imsdaemon. */
+    public boolean debugInjectVoiceInd(int slotId, int modemCallId, @NonNull String state,
+            @NonNull String caller, boolean video, boolean isMt, int reason) {
+        String body = "modemCallId=" + modemCallId
+                + ";state=" + state
+                + ";caller=" + caller
+                + ";video=" + video
+                + ";mt=" + isMt
+                + ";reason=" + reason;
+        return sendUtf8Command(slotId, CMD_DEBUG_INJECT_VOICE_IND, nextToken(), body);
+    }
+
+    /** Engineering API: injects a 3GPP TS 23.040 MT SMSoIP PDU into imsdaemon. */
+    public boolean debugInjectSms(int slotId) {
+        return sendUtf8Command(slotId, CMD_DEBUG_INJECT_SMS, nextToken(), "test=smsoip");
+    }
+
+    /** Engineering API: queries live QMI/IMS/Voice diagnostic snapshot from imsdaemon. */
+    public boolean debugQueryDiagSnapshot(int slotId) {
+        return sendUtf8Command(slotId, CMD_DEBUG_DIAG_SNAPSHOT, nextToken(), "query=diag");
     }
 
     public boolean sendRttControl(int slotId, @NonNull String callId, @NonNull String action,

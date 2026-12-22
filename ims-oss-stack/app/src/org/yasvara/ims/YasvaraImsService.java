@@ -67,6 +67,7 @@ public class YasvaraImsService extends ImsService
         implements NativeImsBridge.NativeImsEventListener {
 
     private static final String TAG = "YasvaraImsService";
+    private static volatile YasvaraImsService sInstance;
 
     private final ExecutorService mExecutor = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "YasvaraImsService-Worker");
@@ -85,10 +86,59 @@ public class YasvaraImsService extends ImsService
             new SparseArray<>();
     private final SparseArray<Set<String>> mActiveImsCallIds = new SparseArray<>();
     private final SparseIntArray mSlotRegTech = new SparseIntArray();
+    private final SparseArray<String> mLastDiagSnapshot = new SparseArray<>();
+    private final List<String> mEventRing = new ArrayList<>();
+
+    public static @Nullable YasvaraImsService getInstance() {
+        return sInstance;
+    }
+
+    public @NonNull NativeImsBridge getBridge() {
+        return mBridge;
+    }
+
+    public @Nullable VoiceAudioSessionManager getVoiceAudioManager() {
+        return mVoiceAudioManager;
+    }
+
+    public @Nullable YasvaraMmTelFeature getMmTelFeature(int slotId) {
+        synchronized (mSlotLock) {
+            return mMmTelFeatures.get(slotId);
+        }
+    }
+
+    public @Nullable YasvaraImsRegistration getRegistration(int slotId) {
+        synchronized (mSlotLock) {
+            return mRegistrations.get(slotId);
+        }
+    }
+
+    public @NonNull String getLastDiagSnapshot(int slotId) {
+        synchronized (mSlotLock) {
+            String s = mLastDiagSnapshot.get(slotId);
+            return s != null ? s : "";
+        }
+    }
+
+    public @NonNull List<String> getRecentEvents() {
+        synchronized (mSlotLock) {
+            return new ArrayList<>(mEventRing);
+        }
+    }
+
+    void recordEngEvent(@NonNull String line) {
+        synchronized (mSlotLock) {
+            if (mEventRing.size() >= 64) {
+                mEventRing.remove(0);
+            }
+            mEventRing.add(line);
+        }
+    }
 
     @Override
     public void onCreate() {
         super.onCreate();
+        sInstance = this;
         Log.i(TAG, "onCreate: initializing YasvaraImsService");
         mVoiceAudioManager = new VoiceAudioSessionManager(this, mExecutor);
         mVoiceAudioManager.start();
@@ -99,6 +149,9 @@ public class YasvaraImsService extends ImsService
     @Override
     public void onDestroy() {
         Log.i(TAG, "onDestroy: shutting down YasvaraImsService");
+        if (sInstance == this) {
+            sInstance = null;
+        }
         if (mVoiceAudioManager != null) {
             mVoiceAudioManager.stop();
             mVoiceAudioManager = null;
@@ -431,6 +484,15 @@ public class YasvaraImsService extends ImsService
                 if (feature != null) {
                     feature.handleNativeCallStateChanged(callId, state, held, reason);
                 }
+                break;
+            }
+            case NativeImsBridge.EVT_DEBUG_DIAG_SNAPSHOT: {
+                String text = new String(payload, StandardCharsets.UTF_8);
+                synchronized (mSlotLock) {
+                    mLastDiagSnapshot.put(slotId, text);
+                }
+                recordEngEvent("DIAG[s" + slotId + "] " + text);
+                Log.i(TAG, "EVT_DEBUG_DIAG_SNAPSHOT slot=" + slotId + " " + text);
                 break;
             }
             default:
