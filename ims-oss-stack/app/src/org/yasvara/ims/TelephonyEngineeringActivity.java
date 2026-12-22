@@ -4,6 +4,10 @@
 package org.yasvara.ims;
 
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -24,10 +28,11 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.util.Iterator;
-import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Built-in Telephony & IMS Engineering Mode for Yasvara OS.
@@ -187,14 +192,16 @@ public class TelephonyEngineeringActivity extends Activity {
         row.setPadding(0, dp(8), 0, 0);
         row.addView(makePillButton("Query Diag", ACCENT, v -> queryNativeDiag()),
                 weightedParams(1, dp(4)));
-        row.addView(makePillButton("Force Re-Reg", ACCENT_AMBER, v -> withService(svc -> {
-            svc.getBridge().triggerFullNetworkRegistration(mSelectedSlot, 403, "eng_ui");
-            toast("Triggered IMS full re-registration");
-        })), weightedParams(1, dp(4)));
-        row.addView(makePillButton("Reset IMS", ACCENT_RED, v -> withService(svc -> {
-            svc.getBridge().resetIms(mSelectedSlot);
-            toast("Sent CMD_RESET_IMS");
-        })), weightedParams(1, 0));
+        row.addView(makePillButton("Force Re-Reg", ACCENT_AMBER, v -> sendEngCmd(
+                "ims_rereg",
+                i -> i.putExtra("mode", "full"),
+                r -> toast(r.optBoolean("ok") ? "Triggered IMS full re-registration" : "Re-reg failed")
+        )), weightedParams(1, dp(4)));
+        row.addView(makePillButton("Reset IMS", ACCENT_RED, v -> sendEngCmd(
+                "ims_rereg",
+                i -> i.putExtra("mode", "reset"),
+                r -> toast(r.optBoolean("ok") ? "Sent CMD_RESET_IMS" : "Reset failed")
+        )), weightedParams(1, 0));
         card.addView(row);
         return card;
     }
@@ -314,11 +321,14 @@ public class TelephonyEngineeringActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, 0, 0, dp(8));
-        row.addView(makePillButton("Inject MT SMSoIP", ACCENT_GREEN, v -> withService(svc -> {
-            boolean ok = svc.getBridge().debugInjectSms(mSelectedSlot);
-            toast(ok ? "Injected MT SMSoIP PDU" : "Bridge write failed");
-            mHandler.postDelayed(this::refreshAll, 250);
-        })), weightedParams(1, dp(4)));
+        row.addView(makePillButton("Inject MT SMSoIP", ACCENT_GREEN, v -> sendEngCmd(
+                "inject_sms",
+                null,
+                r -> {
+                    toast(r.optBoolean("ok") ? "Injected MT SMSoIP PDU" : "Bridge write failed");
+                    mHandler.postDelayed(this::refreshAll, 250);
+                }
+        )), weightedParams(1, dp(4)));
         row.addView(makePillButton("Refresh Now", ACCENT, v -> refreshAll()),
                 weightedParams(1, 0));
         card.addView(row);
@@ -330,19 +340,24 @@ public class TelephonyEngineeringActivity extends Activity {
     }
 
     private void injectVoice(String state, int reason) {
-        withService(svc -> {
-            int callId = 1;
-            try {
-                callId = Integer.parseInt(mEditModemCallId.getText().toString().trim());
-            } catch (NumberFormatException ignored) {
-            }
-            String caller = mEditCaller.getText().toString().trim();
-            boolean ok = svc.getBridge().debugInjectVoiceInd(
-                    mSelectedSlot, callId, state, caller,
-                    mCheckVideo.isChecked(), mCheckMt.isChecked(), reason);
-            svc.recordEngEvent("UI inject_voice slot=" + mSelectedSlot
-                    + " id=" + callId + " state=" + state);
-            toast(ok ? ("Injected " + state + " (id=" + callId + ")") : "Bridge write failed");
+        int callId = 1;
+        try {
+            callId = Integer.parseInt(mEditModemCallId.getText().toString().trim());
+        } catch (NumberFormatException ignored) {
+        }
+        final int finalCallId = callId;
+        final String caller = mEditCaller.getText().toString().trim();
+        final boolean video = mCheckVideo.isChecked();
+        final boolean isMt = mCheckMt.isChecked();
+        sendEngCmd("inject_voice", i -> {
+            i.putExtra("modem_call_id", finalCallId);
+            i.putExtra("state", state);
+            i.putExtra("caller", caller);
+            i.putExtra("video", video);
+            i.putExtra("mt", isMt);
+            i.putExtra("reason", reason);
+        }, r -> {
+            toast(r.optBoolean("ok") ? ("Injected " + state + " (id=" + finalCallId + ")") : "Bridge write failed");
             mHandler.postDelayed(this::refreshAll, 250);
         });
     }
@@ -355,38 +370,34 @@ public class TelephonyEngineeringActivity extends Activity {
     }
 
     private void sendDtmfDigit(char digit) {
-        withService(svc -> {
-            String callId = mEditDtmfCallId.getText().toString().trim();
-            if (callId.isEmpty()) {
-                callId = "qmi-call-1";
-            }
-            boolean ok = svc.getBridge().sendDtmf(mSelectedSlot, callId, digit, mDtmfMode);
-            svc.recordEngEvent("UI dtmf slot=" + mSelectedSlot
-                    + " callId=" + callId + " digit=" + digit + " mode=" + mDtmfMode);
-            toast(ok ? ("DTMF '" + digit + "' (" + mDtmfMode + ")") : "DTMF send failed");
+        String callId = mEditDtmfCallId.getText().toString().trim();
+        if (callId.isEmpty()) {
+            callId = "qmi-call-1";
+        }
+        final String finalCallId = callId;
+        sendEngCmd("dtmf", i -> {
+            i.putExtra("call_id", finalCallId);
+            i.putExtra("digit", String.valueOf(digit));
+            i.putExtra("mode", mDtmfMode);
+        }, r -> {
+            toast(r.optBoolean("ok") ? ("DTMF '" + digit + "' (" + mDtmfMode + ")") : "DTMF send failed");
             mHandler.postDelayed(this::refreshAll, 200);
         });
     }
 
     private void setVsid(boolean active) {
-        withService(svc -> {
-            VoiceAudioSessionManager vam = svc.getVoiceAudioManager();
-            if (vam == null) {
-                toast("VoiceAudioSessionManager unavailable");
-                return;
+        sendEngCmd("vsid", i -> i.putExtra("active", active), r -> {
+            if (r.optBoolean("ok")) {
+                toast("Applied: " + r.optString("appliedParams"));
+            } else {
+                toast("VSID failed: " + r.optString("error"));
             }
-            String applied = vam.setManualVsidState(mSelectedSlot, active);
-            svc.recordEngEvent("UI vsid slot=" + mSelectedSlot + " -> " + applied);
-            toast("Applied: " + applied);
             refreshAll();
         });
     }
 
     private void queryNativeDiag() {
-        withService(svc -> {
-            svc.getBridge().debugQueryDiagSnapshot(mSelectedSlot);
-            mHandler.postDelayed(this::refreshAll, 200);
-        });
+        refreshAll();
     }
 
     private void refreshAll() {
@@ -397,18 +408,20 @@ public class TelephonyEngineeringActivity extends Activity {
             mRadioText.setText("Radio error: " + e.getMessage());
         }
 
-        YasvaraImsService svc = YasvaraImsService.getInstance();
-        if (svc == null) {
-            mImsText.setText("YasvaraImsService not bound yet.");
-            mEventConsole.setText("Waiting for org.yasvara.ims service...");
-        } else {
-            svc.getBridge().debugQueryDiagSnapshot(mSelectedSlot);
-            YasvaraImsRegistration reg = svc.getRegistration(mSelectedSlot);
+        sendEngCmd("diag", i -> {
+            i.putExtra("wait", true);
+            i.putExtra("timeout_ms", 400);
+        }, r -> {
+            if (!r.optBoolean("ok")) {
+                mImsText.setText("YasvaraImsService not bound yet (" + r.optString("error") + ")");
+                return;
+            }
+            JSONObject ims = r.optJSONObject("ims");
             StringBuilder sb = new StringBuilder();
-            sb.append("Registered: ").append(reg != null && reg.isRegistered())
+            sb.append("Registered: ").append(ims != null && ims.optBoolean("registered"))
                     .append("  |  RegTech: ")
-                    .append(reg != null ? reg.getCurrentRegistrationTech() : -1).append('\n');
-            String snap = svc.getLastDiagSnapshot(mSelectedSlot);
+                    .append(ims != null ? ims.optInt("regTech", -1) : -1).append('\n');
+            String snap = r.optString("nativeDiagRaw", "");
             if (!snap.isEmpty()) {
                 for (String kv : snap.split(";")) {
                     sb.append("  ").append(kv).append('\n');
@@ -417,19 +430,20 @@ public class TelephonyEngineeringActivity extends Activity {
                 sb.append("  (awaiting EVT_DEBUG_DIAG_SNAPSHOT)");
             }
             mImsText.setText(sb.toString().trim());
+        });
 
-            List<String> events = svc.getRecentEvents();
-            if (events.isEmpty()) {
+        sendEngCmd("events", i -> i.putExtra("limit", 16), r -> {
+            JSONArray arr = r.optJSONArray("events");
+            if (arr == null || arr.length() == 0) {
                 mEventConsole.setText("(no engineering/IMS events recorded yet)");
-            } else {
-                StringBuilder ev = new StringBuilder();
-                int start = Math.max(0, events.size() - 16);
-                for (int i = events.size() - 1; i >= start; i--) {
-                    ev.append("• ").append(events.get(i)).append('\n');
-                }
-                mEventConsole.setText(ev.toString().trim());
+                return;
             }
-        }
+            StringBuilder ev = new StringBuilder();
+            for (int idx = arr.length() - 1; idx >= 0; idx--) {
+                ev.append("• ").append(arr.optString(idx)).append('\n');
+            }
+            mEventConsole.setText(ev.toString().trim());
+        });
 
         AudioManager am = getSystemService(AudioManager.class);
         if (am != null) {
@@ -446,17 +460,33 @@ public class TelephonyEngineeringActivity extends Activity {
         styleButton(mBtnSlot1, mSelectedSlot == 1 ? ACCENT : 0xFF21262D);
     }
 
-    private interface ServiceConsumer {
-        void accept(YasvaraImsService svc);
-    }
-
-    private void withService(ServiceConsumer fn) {
-        YasvaraImsService svc = YasvaraImsService.getInstance();
-        if (svc == null) {
-            toast("YasvaraImsService not active");
-            return;
+    private void sendEngCmd(String cmd, Consumer<Intent> extraBuilder, Consumer<JSONObject> onResult) {
+        Intent intent = new Intent(EngineeringCommandReceiver.ACTION_ENG_CMD);
+        intent.setComponent(new ComponentName(this, EngineeringCommandReceiver.class));
+        intent.putExtra("cmd", cmd);
+        intent.putExtra("slot", mSelectedSlot);
+        if (extraBuilder != null) {
+            extraBuilder.accept(intent);
         }
-        fn.accept(svc);
+        sendOrderedBroadcast(intent, null, new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent resultIntent) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
+                JSONObject obj = new JSONObject();
+                String raw = getResultData();
+                if (raw != null && !raw.isEmpty()) {
+                    try {
+                        obj = new JSONObject(raw);
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (onResult != null) {
+                    onResult.accept(obj);
+                }
+            }
+        }, mHandler, Activity.RESULT_CANCELED, null, null);
     }
 
     private LinearLayout makeCard(String titleText) {

@@ -63,6 +63,7 @@
             android:exported="true"
             android:label="Yasvara Telephony Engineering"
             android:permission="android.permission.DUMP"
+            android:process=":eng_ui"
             android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
 
         <receiver

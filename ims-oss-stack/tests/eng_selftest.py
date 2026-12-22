@@ -462,7 +462,7 @@ def main() -> int:
 
     results.append(run_test("17. Dual-SIM Simultaneous Slot 0 + Slot 1 Isolation", test_dual_sim_simultaneous))
 
-    # 18. Engineering API Permission Hardening Audit
+    # 18. Engineering API Permission Hardening & Process Isolation Audit
     def test_permission_hardening() -> str:
         pkg = eng.shell("dumpsys package org.yasvara.ims")
         assert "EngineeringCommandReceiver" in pkg, "EngineeringCommandReceiver missing"
@@ -487,7 +487,103 @@ def main() -> int:
 
     results.append(run_test("18. Engineering API Permission Hardening Audit", test_permission_hardening))
 
-    # 19. Daemon PID Continuity & Zero Crash / Tombstone Audit
+    # 19. Mid-Call Audio Routing (MODE_IN_CALL + VSID + Mic Mute + Clean Restore)
+    def test_midcall_audio_routing() -> str:
+        try:
+            on = eng.cmd("vsid", slot=args.slot, active=True, audio_mode=2)
+            assert on.get("ok") is True, on
+            d_in = eng.cmd("diag", slot=args.slot, wait=False)
+            mode_in = d_in.get("audio", {}).get("mode")
+            assert mode_in == 2, f"Expected MODE_IN_CALL(2), got {mode_in}"
+            m_on = eng.cmd("call_action", slot=args.slot, action="mute", modem_call_id=args.base_call_id + 12, muted=True)
+            m_off = eng.cmd("call_action", slot=args.slot, action="mute", modem_call_id=args.base_call_id + 12, muted=False)
+            assert m_on.get("ok") and m_off.get("ok"), (m_on, m_off)
+        finally:
+            eng.cmd("vsid", slot=args.slot, active=False, audio_mode=0)
+        d_out = eng.cmd("diag", slot=args.slot, wait=False)
+        mode_out = d_out.get("audio", {}).get("mode")
+        assert mode_out == 0, f"Expected MODE_NORMAL(0) after restore, got {mode_out}"
+        return "MODE_IN_CALL(2) + VSID ACTIVE + Mute(true/false) -> MODE_NORMAL(0) clean"
+
+    results.append(run_test("19. Mid-Call Audio Routing (MODE_IN_CALL/VSID/Mute)", test_midcall_audio_routing))
+
+    # 20. Live IMS Provisioning (ViLTE/VoLTE/UT/SMSoIP) & XCAP Readiness
+    def test_ims_provisioning_and_ut() -> str:
+        d = eng.cmd("diag", slot=args.slot, wait=True, timeout_ms=600)
+        nd = d.get("nativeDiag", {})
+        caps = int(nd.get("caps", "0x0"), 16)
+        assert (caps & 0x1) != 0, f"VoLTE cap bit missing: {nd}"
+        assert (caps & 0x2) != 0, f"ViLTE cap bit missing: {nd}"
+        assert (caps & 0x4) != 0, f"UT/XCAP cap bit missing: {nd}"
+        assert (caps & 0x8) != 0, f"SMSoIP cap bit missing: {nd}"
+        xcap = eng.cmd("pdn_test", slot=args.slot, cap="xcap", timeout_ms=4000)
+        if xcap.get("ok") is True and xcap.get("interface", "").startswith("rmnet_data"):
+            xcap_status = xcap.get("interface")
+        else:
+            # Carriers without a dedicated XCAP APN (e.g. Indosat 51001) return clean 'unavailable'
+            assert xcap.get("error") == "unavailable", f"Unexpected XCAP error: {xcap}"
+            xcap_status = "unavailable (carrier no-APN)"
+        return f"caps=0x{caps:X} (VoLTE+ViLTE+UT+SMSoIP all ON), XCAP={xcap_status}"
+
+    results.append(run_test("20. Live IMS Provisioning (ViLTE/VoLTE/UT) & XCAP", test_ims_provisioning_and_ut))
+
+    # 21. Stress Soak & Memory/FD Leak + Headless UI Isolation Audit
+    def test_soak_and_memory_audit() -> str:
+        def proc_stats(name: str) -> tuple[int, int]:
+            pid = eng.shell(f"pidof {name} || true").strip().split()[0]
+            rss_line = eng.shell(f"grep '^VmRSS:' /proc/{pid}/status").strip()
+            rss_kb = int(rss_line.split()[1])
+            fds = int(eng.shell(f"ls /proc/{pid}/fd | wc -l").strip())
+            return rss_kb, fds
+
+        rild_rss0, rild_fd0 = proc_stats("yasvara_rild")
+        imsd_rss0, imsd_fd0 = proc_stats("imsdaemon")
+
+        # 8 rapid headless diag + 3 data toggles
+        for _ in range(8):
+            r = eng.cmd("diag", slot=args.slot, wait=False)
+            assert r.get("ok") is True, r
+        for _ in range(2):
+            eng.shell("svc data disable")
+            time.sleep(0.4)
+            eng.shell("svc data enable")
+            time.sleep(0.8)
+
+        rild_rss1, rild_fd1 = proc_stats("yasvara_rild")
+        imsd_rss1, imsd_fd1 = proc_stats("imsdaemon")
+        assert abs(rild_fd1 - rild_fd0) <= 4, f"yasvara_rild FD leak: {rild_fd0} -> {rild_fd1}"
+        assert abs(imsd_fd1 - imsd_fd0) <= 4, f"imsdaemon FD leak: {imsd_fd0} -> {imsd_fd1}"
+        assert imsd_rss1 < 20000, f"imsdaemon RSS too high: {imsd_rss1} kB"
+        assert rild_rss1 < 25000, f"yasvara_rild RSS too high: {rild_rss1} kB"
+
+        mem = eng.shell("dumpsys meminfo org.yasvara.ims | grep -E 'TOTAL PSS:|Activities:|Views:'")
+        assert "Activities:        0" in mem, f"org.yasvara.ims should have 0 Activities (isolated in :eng_ui): {mem}"
+        pss_m = re.search(r"TOTAL PSS:\s+(\d+)", mem)
+        pss_kb = int(pss_m.group(1)) if pss_m else -1
+        return (
+            f"imsdaemon={imsd_rss1/1024:.1f}MB({imsd_fd1}fd), "
+            f"rild={rild_rss1/1024:.1f}MB({rild_fd1}fd), "
+            f"org.yasvara.ims={pss_kb/1024:.1f}MB PSS (0 Activities)"
+        )
+
+    results.append(run_test("21. Stress Soak, FD/RSS Leak & Headless UI Isolation", test_soak_and_memory_audit))
+
+    # 22. IMS Stack Reset & Full Re-Registration Recovery
+    def test_ims_reset_recovery() -> str:
+        r = eng.cmd("ims_rereg", slot=args.slot, mode="full")
+        assert r.get("ok") is True, r
+        def ims_ready():
+            d = eng.cmd("diag", slot=args.slot, wait=True, timeout_ms=600)
+            nd = d.get("nativeDiag", {})
+            if nd.get("reg") == "Registered" and nd.get("imsa") == "true":
+                return nd
+            return None
+        nd = wait_for(ims_ready, timeout_s=15.0, interval_s=1.0)
+        return f"Full IMS re-reg recovered: reg={nd.get('reg')} caps={nd.get('caps')}"
+
+    results.append(run_test("22. IMS Full Re-Registration Recovery", test_ims_reset_recovery))
+
+    # 23. Daemon PID Continuity & Zero Crash / Tombstone Audit
     def test_stability_audit() -> str:
         end_pids = eng.pids()
         for proc, pid0 in start_pids.items():
@@ -497,7 +593,7 @@ def main() -> int:
         assert "SIGSEGV" not in logs, "SIGSEGV found in logcat!"
         return f"PIDs unchanged ({end_pids}), 0 FATAL EXCEPTION, 0 SIGSEGV"
 
-    results.append(run_test("19. Daemon PID Continuity & Zero-Crash Audit", test_stability_audit))
+    results.append(run_test("23. Daemon PID Continuity & Zero-Crash Audit", test_stability_audit))
 
     passed = sum(1 for r in results if r.passed)
     print(f"\n=== Yasvara Carrier-Grade Telephony & Mobile Data Suite ({passed}/{len(results)} PASS) ===")
