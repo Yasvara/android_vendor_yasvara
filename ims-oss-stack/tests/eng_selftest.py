@@ -141,6 +141,7 @@ def main() -> int:
     ap.add_argument("--base-call-id", type=int, default=40, help="Base modemCallId for tests")
     ap.add_argument("--skip-airplane", action="store_true", help="Skip Airplane mode toggle test")
     ap.add_argument("--skip-wifi-failover", action="store_true", help="Skip Wi-Fi failover test")
+    ap.add_argument("--launch-ui", action="store_true", help="Also launch TelephonyEngineeringActivity in foreground")
     args = ap.parse_args()
 
     eng = EngClient(args.serial)
@@ -405,16 +406,18 @@ def main() -> int:
 
         results.append(run_test("14. Full Airplane Mode Off->On Recovery (Radio+Data+IMS)", test_airplane_recovery))
 
-    # 15. Event Ring Buffer + Engineering UI Launch
+    # 15. Event Ring Buffer (100% headless by default; pass --launch-ui to test foreground Activity)
     def test_events_and_ui() -> str:
         ev = eng.cmd("events", slot=args.slot, limit=32)
         assert ev.get("ok") is True and ev.get("count", 0) >= 8, ev
-        ui = eng.cmd("open_ui", slot=args.slot)
-        assert ui.get("ok") is True, ui
-        time.sleep(0.7)
-        return f"events={ev['count']}, TelephonyEngineeringActivity launched OK"
+        if args.launch_ui:
+            ui = eng.cmd("open_ui", slot=args.slot)
+            assert ui.get("ok") is True, ui
+            time.sleep(0.7)
+            return f"events={ev['count']}, TelephonyEngineeringActivity launched OK"
+        return f"events={ev['count']} (headless background mode, UI not opened)"
 
-    results.append(run_test("15. Event Ring Buffer & Engineering UI Launch", test_events_and_ui))
+    results.append(run_test("15. Event Ring Buffer (Headless Background)", test_events_and_ui))
 
     # 17. Dual-SIM Simultaneous Slot 0 + Slot 1 Isolation (Diag + VSID + VoLTE + SMSoIP)
     def test_dual_sim_simultaneous() -> str:
