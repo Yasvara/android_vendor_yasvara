@@ -1265,12 +1265,12 @@ fn format_proc_ipv6_hex(hex: &str) -> Option<String> {
 /// Parse `/proc/net/if_inet6` contents and select the best active global `rmnet_data*` IPv6 address.
 /// Priority:
 /// 1. Non-deprecated permanent (`(flags & 0x20) == 0 && (flags & 0x80) != 0` — WDS-assigned IPv6)
-/// 2. Non-deprecated dynamic (`(flags & 0x20) == 0` — SLAAC)
-/// 3. Any global `rmnet_data*` address
+///    on an interface with NO deprecated global addresses (avoids stale leftover `rmnet_data*`).
+/// 2. Non-deprecated dynamic (`(flags & 0x20) == 0` — SLAAC) on a clean interface.
+/// 3. Non-deprecated permanent/dynamic on any interface, then any global `rmnet_data*` address.
 pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
-    let mut best_perm: Option<(u32, String)> = None;
-    let mut best_non_dep: Option<(u32, String)> = None;
-    let mut best_any: Option<(u32, String)> = None;
+    let mut deprecated_ifaces: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut entries: Vec<(u32, u32, String)> = Vec::new();
 
     for line in content.lines() {
         let mut parts = line.split_whitespace();
@@ -1294,10 +1294,33 @@ pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
             continue;
         }
         let flags = u32::from_str_radix(flags_hex, 16).unwrap_or(0);
-        let Some(formatted) = format_proc_ipv6_hex(addr_hex) else {
-            continue;
-        };
+        if (flags & 0x20) != 0 {
+            deprecated_ifaces.insert(iface_num);
+        }
+        if let Some(formatted) = format_proc_ipv6_hex(addr_hex) {
+            entries.push((iface_num, flags, formatted));
+        }
+    }
+
+    let mut best_clean_perm: Option<(u32, String)> = None;
+    let mut best_clean_non_dep: Option<(u32, String)> = None;
+    let mut best_perm: Option<(u32, String)> = None;
+    let mut best_non_dep: Option<(u32, String)> = None;
+    let mut best_any: Option<(u32, String)> = None;
+
+    for (iface_num, flags, formatted) in entries {
+        let is_clean = !deprecated_ifaces.contains(&iface_num);
         if (flags & 0x20) == 0 {
+            if is_clean {
+                if (flags & 0x80) != 0
+                    && best_clean_perm.as_ref().is_none_or(|(n, _)| iface_num >= *n)
+                {
+                    best_clean_perm = Some((iface_num, formatted.clone()));
+                }
+                if best_clean_non_dep.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
+                    best_clean_non_dep = Some((iface_num, formatted.clone()));
+                }
+            }
             if (flags & 0x80) != 0 && best_perm.as_ref().is_none_or(|(n, _)| iface_num >= *n) {
                 best_perm = Some((iface_num, formatted.clone()));
             }
@@ -1310,7 +1333,12 @@ pub fn parse_proc_if_inet6_ims_ip(content: &str) -> Option<String> {
         }
     }
 
-    best_perm.or(best_non_dep).or(best_any).map(|(_, ip)| ip)
+    best_clean_perm
+        .or(best_clean_non_dep)
+        .or(best_perm)
+        .or(best_non_dep)
+        .or(best_any)
+        .map(|(_, ip)| ip)
 }
 
 #[cfg(target_os = "android")]
@@ -1618,6 +1646,8 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
     ));
 
     let mut rx_buf = [0u8; QMI_RX_BUF_SIZE];
+    let mut last_activated_v6: Option<String> = None;
+    let mut last_deactivated_v6: Option<String> = None;
     while !shutdown.load(Ordering::Acquire) {
         match poll_fd(fd, POLLIN, QMI_IND_POLL_TIMEOUT_MS) {
             Ok(true) => {}
@@ -1643,7 +1673,34 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
             continue;
         }
         let frame = &rx_buf[..n as usize];
-        let active_v6 = discover_active_ims_ipv6();
+        let msg_id = decode_qmi_frame(frame).map(|(h, _)| h.msg_id).unwrap_or(0);
+        if msg_id == QMI_IMS_DCM_PDP_DEACTIVATE {
+            last_deactivated_v6 = last_activated_v6.take().or_else(discover_active_ims_ipv6);
+        }
+        let active_v6 = if msg_id == QMI_IMS_DCM_PDP_ACTIVATE {
+            // MPSS often sends PDP_ACTIVATE 20-300ms before ConnectivityService/netd finishes
+            // assigning the new rmnet_data* IPv6 address after Airplane Mode / PDN bounce.
+            // Poll briefly until a fresh non-stale IPv6 address appears.
+            let mut found = None;
+            for _ in 0..50 {
+                let candidate = discover_active_ims_ipv6();
+                if let Some(ref ip) = candidate {
+                    if last_deactivated_v6.as_deref() != Some(ip.as_str()) {
+                        found = candidate;
+                        break;
+                    }
+                }
+                if shutdown.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let picked = found.or_else(discover_active_ims_ipv6);
+            last_activated_v6 = picked.clone();
+            picked
+        } else {
+            discover_active_ims_ipv6()
+        };
         let replies = handle_ims_dcm_request(frame, active_v6.as_deref(), None);
         for reply in replies {
             let _ = unsafe {

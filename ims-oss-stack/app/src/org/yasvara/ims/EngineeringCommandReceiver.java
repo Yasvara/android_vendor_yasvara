@@ -8,7 +8,17 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.TelephonyNetworkSpecifier;
 import android.os.Bundle;
+import android.telephony.CellInfo;
+import android.telephony.CellInfoLte;
+import android.telephony.CellInfoNr;
 import android.telephony.CellSignalStrength;
 import android.telephony.CellSignalStrengthLte;
 import android.telephony.CellSignalStrengthNr;
@@ -24,7 +34,11 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.net.InetAddress;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Parameterized Telephony Engineering automation receiver & secret-code launcher.
@@ -112,6 +126,12 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
                     break;
                 case "events":
                     handleEvents(svc, intent, resp);
+                    break;
+                case "pdn_test":
+                    handlePdnTest(context, svc, slot, intent, resp);
+                    break;
+                case "cell_info":
+                    handleCellInfo(context, slot, resp);
                     break;
                 default:
                     resp.put("ok", false);
@@ -382,6 +402,165 @@ public class EngineeringCommandReceiver extends BroadcastReceiver {
         resp.put("ok", true);
         resp.put("count", arr.length());
         resp.put("events", arr);
+    }
+
+    private void handlePdnTest(Context context, YasvaraImsService svc, int slot,
+            Intent intent, JSONObject resp) throws JSONException {
+        String capName = intent.getStringExtra("cap");
+        if (capName == null || capName.trim().isEmpty()) {
+            resp.put("ok", false);
+            resp.put("error", "missing_cap_extra");
+            return;
+        }
+        int cap;
+        switch (capName.trim().toLowerCase()) {
+            case "internet":
+                cap = NetworkCapabilities.NET_CAPABILITY_INTERNET;
+                break;
+            case "ims":
+                cap = NetworkCapabilities.NET_CAPABILITY_IMS;
+                break;
+            case "mms":
+                cap = NetworkCapabilities.NET_CAPABILITY_MMS;
+                break;
+            case "xcap":
+                cap = NetworkCapabilities.NET_CAPABILITY_XCAP;
+                break;
+            case "supl":
+                cap = NetworkCapabilities.NET_CAPABILITY_SUPL;
+                break;
+            case "dun":
+                cap = NetworkCapabilities.NET_CAPABILITY_DUN;
+                break;
+            default:
+                resp.put("ok", false);
+                resp.put("error", "unknown_cap:" + capName);
+                return;
+        }
+
+        ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        if (cm == null) {
+            resp.put("ok", false);
+            resp.put("error", "connectivity_manager_unavailable");
+            return;
+        }
+        int subId = resolveSubIdForSlot(context, slot);
+        int timeoutMs = Math.max(500, Math.min(10000, intent.getIntExtra("timeout_ms", 5000)));
+
+        NetworkRequest.Builder reqBuilder = new NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_CELLULAR)
+                .addCapability(cap);
+        if (subId >= 0) {
+            reqBuilder.setNetworkSpecifier(
+                    new TelephonyNetworkSpecifier.Builder().setSubscriptionId(subId).build());
+        }
+
+        CountDownLatch latch = new CountDownLatch(1);
+        AtomicReference<Network> netRef = new AtomicReference<>();
+        AtomicReference<String> errRef = new AtomicReference<>();
+
+        ConnectivityManager.NetworkCallback cb = new ConnectivityManager.NetworkCallback() {
+            @Override
+            public void onAvailable(Network network) {
+                netRef.compareAndSet(null, network);
+                latch.countDown();
+            }
+
+            @Override
+            public void onUnavailable() {
+                errRef.compareAndSet(null, "unavailable");
+                latch.countDown();
+            }
+        };
+
+        try {
+            cm.requestNetwork(reqBuilder.build(), cb, timeoutMs);
+            boolean signaled = latch.await(timeoutMs + 500L, TimeUnit.MILLISECONDS);
+            Network net = netRef.get();
+            resp.put("cap", capName.trim().toLowerCase());
+            resp.put("subId", subId);
+            if (net == null) {
+                resp.put("ok", false);
+                resp.put("error", signaled && errRef.get() != null ? errRef.get() : "timeout");
+                return;
+            }
+            LinkProperties lp = cm.getLinkProperties(net);
+            NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+            resp.put("ok", true);
+            resp.put("netId", net.toString());
+            if (lp != null) {
+                resp.put("interface", safeStr(lp.getInterfaceName()));
+                resp.put("mtu", lp.getMtu());
+                JSONArray addrs = new JSONArray();
+                for (LinkAddress la : lp.getLinkAddresses()) {
+                    addrs.put(la.toString());
+                }
+                resp.put("addresses", addrs);
+                JSONArray dns = new JSONArray();
+                for (InetAddress ia : lp.getDnsServers()) {
+                    dns.put(ia.getHostAddress());
+                }
+                resp.put("dns", dns);
+            }
+            if (nc != null) {
+                resp.put("validated",
+                        nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED));
+            }
+            svc.recordEngEvent("ENG_CMD pdn_test slot=" + slot + " cap=" + capName
+                    + " iface=" + resp.optString("interface", "?"));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            resp.put("ok", false);
+            resp.put("error", "interrupted");
+        } catch (RuntimeException e) {
+            resp.put("ok", false);
+            resp.put("error", e.getClass().getSimpleName() + ": " + e.getMessage());
+        } finally {
+            try {
+                cm.unregisterNetworkCallback(cb);
+            } catch (RuntimeException ignored) {
+            }
+        }
+    }
+
+    private void handleCellInfo(Context context, int slot, JSONObject resp) throws JSONException {
+        int subId = resolveSubIdForSlot(context, slot);
+        TelephonyManager baseTm = context.getSystemService(TelephonyManager.class);
+        if (baseTm == null) {
+            resp.put("ok", false);
+            resp.put("error", "telephony_manager_unavailable");
+            return;
+        }
+        TelephonyManager tm = (subId >= 0) ? baseTm.createForSubscriptionId(subId) : baseTm;
+        List<CellInfo> cells = tm.getAllCellInfo();
+        JSONArray arr = new JSONArray();
+        int registeredCount = 0;
+        if (cells != null) {
+            for (CellInfo ci : cells) {
+                if (ci.isRegistered()) {
+                    registeredCount++;
+                }
+                JSONObject item = new JSONObject();
+                item.put("type", ci.getClass().getSimpleName());
+                item.put("registered", ci.isRegistered());
+                if (ci instanceof CellInfoLte) {
+                    CellInfoLte lte = (CellInfoLte) ci;
+                    item.put("pci", lte.getCellIdentity().getPci());
+                    item.put("tac", lte.getCellIdentity().getTac());
+                    item.put("earfcn", lte.getCellIdentity().getEarfcn());
+                    item.put("rsrp", lte.getCellSignalStrength().getRsrp());
+                } else if (ci instanceof CellInfoNr) {
+                    CellInfoNr nr = (CellInfoNr) ci;
+                    item.put("ssRsrp", nr.getCellSignalStrength().getDbm());
+                }
+                arr.put(item);
+            }
+        }
+        resp.put("ok", true);
+        resp.put("subId", subId);
+        resp.put("totalCells", arr.length());
+        resp.put("registeredCells", registeredCount);
+        resp.put("cells", arr);
     }
 
     static JSONObject collectRadioJson(Context context, int slot) throws JSONException {
