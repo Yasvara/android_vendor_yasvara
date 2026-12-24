@@ -44,16 +44,20 @@ using ::aidl::android::hardware::radio::network::CellInfoWcdma;
 using ::aidl::android::hardware::radio::network::EmergencyMode;
 using ::aidl::android::hardware::radio::network::EmergencyNetworkScanTrigger;
 using ::aidl::android::hardware::radio::network::EmergencyRegResult;
+using ::aidl::android::hardware::radio::network::EutranBands;
 using ::aidl::android::hardware::radio::network::EutranRegistrationInfo;
 using ::aidl::android::hardware::radio::network::IRadioNetworkIndication;
 using ::aidl::android::hardware::radio::network::IRadioNetworkResponse;
 using ::aidl::android::hardware::radio::network::LteVopsInfo;
 using ::aidl::android::hardware::radio::network::NetworkScanRequest;
 using ::aidl::android::hardware::radio::network::NetworkScanResult;
+using ::aidl::android::hardware::radio::network::NgranBands;
 using ::aidl::android::hardware::radio::network::NrDualConnectivityState;
 using ::aidl::android::hardware::radio::network::NrIndicators;
 using ::aidl::android::hardware::radio::network::NrVopsInfo;
 using ::aidl::android::hardware::radio::network::OperatorInfo;
+using ::aidl::android::hardware::radio::network::PhysicalChannelConfig;
+using ::aidl::android::hardware::radio::network::PhysicalChannelConfigBand;
 using ::aidl::android::hardware::radio::network::RadioAccessSpecifier;
 using ::aidl::android::hardware::radio::network::RadioBandMode;
 using ::aidl::android::hardware::radio::network::RegState;
@@ -171,6 +175,92 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
         if (auto ind = getIndication()) {
             ind->networkStateChanged(RadioIndicationType::UNSOLICITED);
         }
+        notifyPhysicalChannelConfigs();
+    }
+
+    void notifyPhysicalChannelConfigs() {
+        auto ind = getIndication();
+        if (!ind) return;
+
+        int32_t voice = 0, data = 0, rat = 0;
+        if (yasvara_rild_get_reg_state(slot_, &voice, &data, &rat) != 0) {
+            return;
+        }
+        const auto v_state = static_cast<RegState>(voice);
+        const auto d_state = static_cast<RegState>(data);
+        const bool registered =
+            (v_state == RegState::REG_HOME || v_state == RegState::REG_ROAMING ||
+             d_state == RegState::REG_HOME || d_state == RegState::REG_ROAMING);
+
+        int32_t endc = 0, dcnr = 0;
+        std::array<char, 16> plmn_buf{};
+        int32_t tac = 0;
+        int64_t cid = 0;
+        if (registered) {
+            yasvara_rild_get_cell_identity(
+                slot_, plmn_buf.data(), static_cast<int32_t>(plmn_buf.size()),
+                &tac, &cid, &endc, &dcnr);
+        }
+
+        YasvaraRildSignal sig{};
+        const bool has_sig = (yasvara_rild_get_signal_ex(slot_, &sig) == 0);
+        const bool has_live_nr = has_sig && sig.nr5g_rsrp <= -44 && sig.nr5g_rsrp >= -140;
+
+        const auto radio_tech = static_cast<RadioTechnology>(rat);
+        const bool is_lte = (radio_tech == RadioTechnology::LTE || radio_tech == RadioTechnology::LTE_CA);
+        const bool is_nr_sa = (radio_tech == RadioTechnology::NR);
+        const bool nr_secondary = registered && is_lte && (dcnr == 0) && (endc != 0 || has_live_nr);
+        const int32_t state_rat = registered ? rat : 0;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (pcc_initialized_ && last_pcc_rat_ == state_rat && last_pcc_nr_sec_ == nr_secondary) {
+                return;
+            }
+            pcc_initialized_ = true;
+            last_pcc_rat_ = state_rat;
+            last_pcc_nr_sec_ = nr_secondary;
+        }
+
+        std::vector<PhysicalChannelConfig> configs;
+        if (registered && is_lte) {
+            PhysicalChannelConfig primary{};
+            primary.status = CellConnectionStatus::PRIMARY_SERVING;
+            primary.rat = RadioTechnology::LTE;
+            primary.downlinkChannelNumber = INT_MAX;
+            primary.uplinkChannelNumber = INT_MAX;
+            primary.cellBandwidthDownlinkKhz = 0;
+            primary.cellBandwidthUplinkKhz = 0;
+            primary.physicalCellId = -1;
+            primary.band.set<PhysicalChannelConfigBand::eutranBand>(EutranBands::BAND_3);
+            configs.push_back(std::move(primary));
+
+            if (nr_secondary) {
+                PhysicalChannelConfig secondary{};
+                secondary.status = CellConnectionStatus::SECONDARY_SERVING;
+                secondary.rat = RadioTechnology::NR;
+                secondary.downlinkChannelNumber = INT_MAX;
+                secondary.uplinkChannelNumber = INT_MAX;
+                secondary.cellBandwidthDownlinkKhz = 0;
+                secondary.cellBandwidthUplinkKhz = 0;
+                secondary.physicalCellId = -1;
+                secondary.band.set<PhysicalChannelConfigBand::ngranBand>(NgranBands::BAND_3);
+                configs.push_back(std::move(secondary));
+            }
+        } else if (registered && is_nr_sa) {
+            PhysicalChannelConfig primary{};
+            primary.status = CellConnectionStatus::PRIMARY_SERVING;
+            primary.rat = RadioTechnology::NR;
+            primary.downlinkChannelNumber = INT_MAX;
+            primary.uplinkChannelNumber = INT_MAX;
+            primary.cellBandwidthDownlinkKhz = 0;
+            primary.cellBandwidthUplinkKhz = 0;
+            primary.physicalCellId = -1;
+            primary.band.set<PhysicalChannelConfigBand::ngranBand>(NgranBands::BAND_78);
+            configs.push_back(std::move(primary));
+        }
+
+        ind->currentPhysicalChannelConfigs(RadioIndicationType::UNSOLICITED, configs);
     }
 
     SignalStrength buildFullSignalStrength(int32_t fallback_lte_rsrp,
@@ -196,6 +286,7 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
             ind->currentSignalStrength(RadioIndicationType::UNSOLICITED,
                                        buildFullSignalStrength(lte_rsrp, nr_rsrp));
         }
+        notifyPhysicalChannelConfigs();
     }
 
     static SignalStrength buildSignalStrength(int32_t lte_rsrp, int32_t nr_rsrp) {
@@ -221,6 +312,7 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
         std::lock_guard<std::mutex> lock(mutex_);
         response_ = in_resp;
         indication_ = in_ind;
+        pcc_initialized_ = false;
         return ScopedAStatus::ok();
     }
 
@@ -898,6 +990,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
     int32_t slot_;
     std::mutex mutex_;
     bool n1_mode_enabled_ = true;
+    bool pcc_initialized_ = false;
+    int32_t last_pcc_rat_ = 0;
+    bool last_pcc_nr_sec_ = false;
     std::shared_ptr<IRadioNetworkResponse> response_;
     std::shared_ptr<IRadioNetworkIndication> indication_;
 };

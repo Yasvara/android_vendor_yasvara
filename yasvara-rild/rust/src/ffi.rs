@@ -2009,7 +2009,9 @@ impl RildRuntime {
                                 || (s.lte_rsrq - prev.1).abs() >= 2
                                 || (s.nr5g_rsrp - prev.2).abs() >= 2
                                 || (s.gsm_rssi - prev.3).abs() >= 2;
-                            if changed {
+                            let prev_nr_active = (-140..=-44).contains(&prev.2);
+                            let curr_nr_active = (-140..=-44).contains(&s.nr5g_rsrp);
+                            if changed || prev_nr_active != curr_nr_active {
                                 self.last_emitted_signal[slot] =
                                     (s.lte_rsrp, s.lte_rsrq, s.nr5g_rsrp, s.gsm_rssi);
                                 self.indications.push(RildIndication::new(
@@ -2018,6 +2020,14 @@ impl RildRuntime {
                                     s.lte_rsrp,
                                     s.nr5g_rsrp,
                                 ));
+                                if prev_nr_active != curr_nr_active {
+                                    self.indications.push(RildIndication::new(
+                                        IndicationKind::NetworkStateChanged,
+                                        slot as i32,
+                                        0,
+                                        0,
+                                    ));
+                                }
                             }
                         }
                         QmiDispatchEvent::AllowedNetworkUpdated { slot, bitmap } => {
@@ -4704,7 +4714,8 @@ pub unsafe extern "C" fn yasvara_rild_get_cell_identity(
                 *out_cid = reg.cell_id as i64;
             }
             if !out_endc.is_null() {
-                *out_endc = i32::from(reg.endc_available);
+                let endc_effective = reg.endc_available || rt.modem_sim.is_nr5g_nsa_active(slot_idx);
+                *out_endc = i32::from(endc_effective);
             }
             if !out_dcnr.is_null() {
                 *out_dcnr = i32::from(reg.dcnr_restricted);

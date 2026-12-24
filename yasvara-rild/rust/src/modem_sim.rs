@@ -2021,7 +2021,9 @@ impl ModemSimEngine {
             }
             qmi_codecs::QMI_NAS_GET_SERVING_SYSTEM => self.parse_nas_serving_system(slot, payload),
             QMI_NAS_GET_PLMN_NAME => self.parse_nas_plmn_name(slot, payload),
-            QMI_NAS_GET_SIG_INFO | QMI_NAS_SIG_INFO_IND => self.parse_nas_sig_info(slot, payload),
+            QMI_NAS_GET_SIG_INFO | QMI_NAS_SIG_INFO_IND => {
+                self.parse_nas_sig_info(slot, msg_id, payload)
+            }
             QMI_NAS_GET_CELL_LOCATION_INFO => self.parse_nas_cell_location(slot, payload),
             QMI_NAS_GET_SYSTEM_SELECTION_PREFERENCE => self.parse_nas_sys_sel_pref(slot, payload),
             qmi_codecs::QMI_NAS_GET_ENDC_CONFIG => {
@@ -2563,7 +2565,30 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
         Some(QmiDispatchEvent::OperatorUpdated { slot })
     }
 
-    fn parse_nas_sig_info(&mut self, slot: usize, payload: &[u8]) -> Option<QmiDispatchEvent> {
+    /// Returns true when `slot` is registered on LTE with active 5G NR NSA (EN-DC),
+    /// either via explicit NAS `endc_available` or live modem NR5G RSRP measurement
+    /// (`QMI_NAS_GET_SIG_INFO` TLV `0x17`) when DCNR is not restricted.
+    pub fn is_nr5g_nsa_active(&self, slot: usize) -> bool {
+        if slot >= self.reg_states.len() {
+            return false;
+        }
+        let reg = &self.reg_states[slot];
+        let sig = &self.signals[slot];
+        let is_lte = reg.rat == 14 || reg.rat == 19;
+        let is_reg = reg.data_reg == 1
+            || reg.data_reg == 5
+            || reg.voice_reg == 1
+            || reg.voice_reg == 5;
+        let has_live_nr = (-140..=-44).contains(&sig.nr5g_rsrp);
+        is_lte && is_reg && !reg.dcnr_restricted && (reg.endc_available || has_live_nr)
+    }
+
+    fn parse_nas_sig_info(
+        &mut self,
+        slot: usize,
+        msg_id: u16,
+        payload: &[u8],
+    ) -> Option<QmiDispatchEvent> {
         let sig = &mut self.signals[slot];
         if let Some(v) = find_tlv(payload, 0x12) {
             if let Some(&b) = v.first() {
@@ -2590,22 +2615,35 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
                 }
             }
         }
+        let mut saw_valid_nr5g = false;
         if let Some(v) = find_tlv(payload, 0x17) {
             if v.len() >= 4 {
                 if let Some(rsrp) = read_i16_le(v, 0) {
-                    sig.nr5g_rsrp = i32::from(rsrp);
-                }
-                if let Some(snr) = read_i16_le(v, 2) {
-                    sig.nr5g_snr = i32::from(snr);
+                    let rsrp_i32 = i32::from(rsrp);
+                    if (-140..=-44).contains(&rsrp_i32) {
+                        sig.nr5g_rsrp = rsrp_i32;
+                        saw_valid_nr5g = true;
+                        if let Some(snr) = read_i16_le(v, 2) {
+                            sig.nr5g_snr = i32::from(snr);
+                        }
+                    }
                 }
             }
         }
-        if let Some(v) = find_tlv(payload, 0x18) {
-            if v.len() >= 2 {
-                if let Some(rsrq) = read_i16_le(v, 0) {
-                    sig.nr5g_rsrq = i32::from(rsrq);
+        if saw_valid_nr5g {
+            if let Some(v) = find_tlv(payload, 0x18) {
+                if v.len() >= 2 {
+                    if let Some(rsrq) = read_i16_le(v, 0) {
+                        sig.nr5g_rsrq = i32::from(rsrq);
+                    }
                 }
             }
+        } else if msg_id == QMI_NAS_GET_SIG_INFO {
+            // Full signal snapshot without valid NR5G TLV: clear stale NR5G values
+            // so leaving 5G NSA coverage cleanly transitions back to LTE.
+            sig.nr5g_rsrp = 0;
+            sig.nr5g_snr = 0;
+            sig.nr5g_rsrq = 0;
         }
         Some(QmiDispatchEvent::SignalUpdated { slot })
     }
