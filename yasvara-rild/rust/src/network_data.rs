@@ -2550,9 +2550,9 @@ impl NetworkDataEngine {
     ) -> ResolvedProfile {
         let eff_apn = apn_override.unwrap_or(params.apn);
 
-        // Bind subscription on the lookup socket before querying/creating profiles (0=PRIMARY, 1=SECONDARY).
+        // Bind subscription on the lookup socket before querying/creating profiles (1=PRIMARY, 2=SECONDARY).
         let t_sub = Self::alloc_txn_local(txn_counter);
-        let req_sub = qmi_codecs::encode_wds_bind_subscription(t_sub, slot as u32);
+        let req_sub = qmi_codecs::encode_wds_bind_subscription(t_sub, (slot as u32) + 1);
         let _ = Self::send_qmi_and_wait(
             sock,
             wds_ep,
@@ -2722,9 +2722,9 @@ impl NetworkDataEngine {
             return Err(DATA_CALL_FAIL_ERROR_UNSPECIFIED);
         }
 
-        // 2. 0x00AF BIND_SUBSCRIPTION (0=PRIMARY, 1=SECONDARY)
+        // 2. 0x00AF BIND_SUBSCRIPTION (1=PRIMARY, 2=SECONDARY)
         let txn_sub = Self::alloc_txn_local(txn_counter);
-        let req_sub = qmi_codecs::encode_wds_bind_subscription(txn_sub, slot as u32);
+        let req_sub = qmi_codecs::encode_wds_bind_subscription(txn_sub, (slot as u32) + 1);
         let resp_sub = Self::send_qmi_and_wait(
             sock,
             wds_ep,
@@ -3788,9 +3788,15 @@ impl NetworkDataEngine {
             }
         }
 
-        // Fallback: if carrier rejected explicit APN string, clean up any ephemeral profile
+        // Fallback: if carrier rejected explicit internet APN string, clean up any ephemeral profile
         // and retry default attach profile for BOTH IPv4 and IPv6 (supports IPv6-only carriers).
-        if v4_res.is_none() && v6_res.is_none() && !params.apn.is_empty() {
+        // Never fall back to the default internet attach profile for special APNs (ims/sos/emergency/xcap),
+        // or a transient IMS failure would hijack the internet PDN without P-CSCF and suppress IMS retry.
+        if v4_res.is_none()
+            && v6_res.is_none()
+            && !params.apn.is_empty()
+            && !is_special_non_fallback_apn(params.apn)
+        {
             if let Some(eph_idx) = resolved.ephemeral_profile_idx.take() {
                 Self::delete_ephemeral_profile_blocking(&mut txn_c, &mut sock_v4, wds_ep, eph_idx);
             }
@@ -4760,4 +4766,25 @@ mod tests {
         assert_eq!(rt.pcscf_v6[0][15], 0x77);
         assert_eq!(rt.mtu, Some(1420));
     }
+
+    #[test]
+    fn special_apns_never_fallback_to_default_internet_profile() {
+        assert!(is_special_non_fallback_apn("ims"));
+        assert!(is_special_non_fallback_apn("IMS"));
+        assert!(is_special_non_fallback_apn("sos"));
+        assert!(is_special_non_fallback_apn("emergency"));
+        assert!(is_special_non_fallback_apn("xcap"));
+        assert!(!is_special_non_fallback_apn("jionet"));
+        assert!(!is_special_non_fallback_apn("internet"));
+        assert!(!is_special_non_fallback_apn(""));
+    }
+}
+
+/// Returns `true` for special-purpose APNs that must NEVER silently fall back to the modem's
+/// default attach profile (`""`, typically the internet APN) on a transient setup failure.
+fn is_special_non_fallback_apn(apn: &str) -> bool {
+    apn.eq_ignore_ascii_case("ims")
+        || apn.eq_ignore_ascii_case("sos")
+        || apn.eq_ignore_ascii_case("emergency")
+        || apn.eq_ignore_ascii_case("xcap")
 }

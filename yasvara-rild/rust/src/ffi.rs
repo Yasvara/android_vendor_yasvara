@@ -101,7 +101,9 @@ fn encode_nas_bind_subscription(txn: u16, slot: usize) -> Vec<u8> {
 
 fn encode_wds_bind_subscription(txn: u16, slot: usize) -> Vec<u8> {
     let mut b = qmi_codecs::StackTlvBuilder::<16>::new_request(txn, QMI_WDS_BIND_SUBSCRIPTION);
-    b.push_u32(0x01, slot as u32);
+    // SM8735 WDS_BIND_SUBSCRIPTION (0x00AF) uses 1-based subs_id (1=PRIMARY/Slot 0, 2=SECONDARY/Slot 1),
+    // verified from libqcrilDataModule.so WDSModemEndPointModule::handleQmiBinding (add w8, w21, #0x1).
+    b.push_u32(0x01, (slot as u32) + 1);
     b.finish_vec()
 }
 
@@ -7114,10 +7116,12 @@ mod tests {
         assert_eq!(qmi_codecs::QmiHeader::decode(&dms1).unwrap().msg_id, 0x0054);
         assert_eq!(qmi_codecs::find_tlv(&dms1[7..], 0x01), Some(&2u32.to_le_bytes()[..]));
 
-        // WDS 0x00AF: TLV 0x01 u32 LE = slot (0=PRIMARY, 1=SECONDARY)
-        let wds1 = encode_wds_bind_subscription(4, 1);
-        assert_eq!(qmi_codecs::QmiHeader::decode(&wds1).unwrap().msg_id, 0x00AF);
-        assert_eq!(qmi_codecs::find_tlv(&wds1[7..], 0x01), Some(&1u32.to_le_bytes()[..]));
+        // WDS 0x00AF: TLV 0x01 u32 LE = slot + 1 (1=PRIMARY, 2=SECONDARY)
+        let wds0 = encode_wds_bind_subscription(4, 0);
+        let wds1 = encode_wds_bind_subscription(5, 1);
+        assert_eq!(qmi_codecs::QmiHeader::decode(&wds0).unwrap().msg_id, 0x00AF);
+        assert_eq!(qmi_codecs::find_tlv(&wds0[7..], 0x01), Some(&1u32.to_le_bytes()[..]));
+        assert_eq!(qmi_codecs::find_tlv(&wds1[7..], 0x01), Some(&2u32.to_le_bytes()[..]));
 
         // WMS 0x004C: TLV 0x01 u8 = slot
         let wms1 = encode_wms_bind_subscription(5, 1);

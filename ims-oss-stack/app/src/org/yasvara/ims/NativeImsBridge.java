@@ -62,6 +62,7 @@ public final class NativeImsBridge implements AutoCloseable {
     public static final int CMD_TRIGGER_DEREG = 0x0006;
     public static final int CMD_UPDATE_SIP_DELEGATE_REG = 0x0007;
     public static final int CMD_DEREG_SIP_DELEGATE = 0x0008;
+    public static final int CMD_UPDATE_IMS_PDN = 0x0009;
 
     public static final int CMD_CALL_START = 0x0101;
     public static final int CMD_CALL_START_CONF = 0x0102;
@@ -231,6 +232,14 @@ public final class NativeImsBridge implements AutoCloseable {
     public boolean updateCapability(int slotId, int capability, int radioTech, boolean enabled) {
         String body = "cap=" + capability + ";rat=" + radioTech + ";enabled=" + enabled;
         return sendUtf8Command(slotId, CMD_UPDATE_CAPABILITIES, nextToken(), body);
+    }
+
+    public boolean updateImsPdn(int slotId, @Nullable String iface, @Nullable String ipv4,
+            @Nullable String ipv6) {
+        String body = "iface=" + (iface != null ? iface : "")
+                + ";ipv4=" + (ipv4 != null ? ipv4 : "")
+                + ";ipv6=" + (ipv6 != null ? ipv6 : "");
+        return sendUtf8Command(slotId, CMD_UPDATE_IMS_PDN, nextToken(), body);
     }
 
     // -------------------------------------------------------------------------

@@ -51,6 +51,7 @@ pub const CMD_TRIGGER_FULL_REG: u32 = 0x0005;
 pub const CMD_TRIGGER_DEREG: u32 = 0x0006;
 pub const CMD_UPDATE_SIP_DELEGATE_REG: u32 = 0x0007;
 pub const CMD_DEREG_SIP_DELEGATE: u32 = 0x0008;
+pub const CMD_UPDATE_IMS_PDN: u32 = 0x0009;
 
 pub const CMD_CALL_START: u32 = 0x0101;
 pub const CMD_CALL_START_CONF: u32 = 0x0102;
@@ -1407,6 +1408,24 @@ fn discover_clean_ims_ipv6_list() -> Vec<String> {
     }
 }
 
+/// Per-slot IMS PDN addresses reported by Android `ConnectivityManager` (`NET_CAPABILITY_IMS`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SlotPdnAddresses {
+    pub iface: String,
+    pub ipv4: Option<String>,
+    pub ipv6: Option<String>,
+}
+
+/// Maps SM8735 `QMI_IMS_DCM` `eInstID` (`TLV 0x13`) to 0-based Android SIM slot index.
+/// Live SM8735 MPSS sends `1` for Slot 0 and `2` for Slot 1; `0` / omitted maps to Slot 0.
+pub fn dcm_inst_to_slot(inst_id: u32) -> i32 {
+    if inst_id == 0 {
+        0
+    } else {
+        (inst_id - 1) as i32
+    }
+}
+
 /// Tracks active `QMI_IMS_DCM` PDPs across Dual-SIM (simultaneous Slot 0 + Slot 1 IMS PDNs).
 #[derive(Debug, Default, Clone)]
 pub struct DcmPdpTable {
@@ -1420,6 +1439,7 @@ struct DcmPdpEntry {
     apn_name: String,
     profile_num: u16,
     ipv6: Option<String>,
+    ipv4: Option<String>,
 }
 
 impl DcmPdpTable {
@@ -1436,6 +1456,20 @@ impl DcmPdpTable {
         profile_num: u16,
         candidates: &[String],
     ) -> (u8, Option<String>) {
+        let (pdp_id, ipv6, _) =
+            self.activate_with_ipv4(inst_id, apn_name, profile_num, candidates, None);
+        (pdp_id, ipv6)
+    }
+
+    /// Allocate or reuse a `pdp_id` (`1..=16`) and store both IPv6 and IPv4 addresses for this PDP.
+    pub fn activate_with_ipv4(
+        &mut self,
+        inst_id: u32,
+        apn_name: &str,
+        profile_num: u16,
+        candidates: &[String],
+        active_ipv4: Option<&str>,
+    ) -> (u8, Option<String>, Option<String>) {
         // Reuse existing pdp_id if same modem instance + APN + profile re-activates.
         let existing_id = self
             .entries
@@ -1466,6 +1500,9 @@ impl DcmPdpTable {
             .or_else(|| candidates.iter().find(|ip| !other_ips.contains(ip.as_str())))
             .or_else(|| candidates.first())
             .cloned();
+        let picked_v4 = active_ipv4
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
 
         self.entries.insert(
             pdp_id,
@@ -1474,9 +1511,10 @@ impl DcmPdpTable {
                 apn_name: apn_name.to_string(),
                 profile_num,
                 ipv6: picked.clone(),
+                ipv4: picked_v4.clone(),
             },
         );
-        (pdp_id, picked)
+        (pdp_id, picked, picked_v4)
     }
 
     pub fn deactivate(&mut self, pdp_id: u8, fallback_inst: u32) {
@@ -1491,6 +1529,10 @@ impl DcmPdpTable {
 
     pub fn ip_for_pdp(&self, pdp_id: u8) -> Option<&str> {
         self.entries.get(&pdp_id).and_then(|e| e.ipv6.as_deref())
+    }
+
+    pub fn ipv4_for_pdp(&self, pdp_id: u8) -> Option<&str> {
+        self.entries.get(&pdp_id).and_then(|e| e.ipv4.as_deref())
     }
 
     pub fn last_deactivated_for_inst(&self, inst_id: u32) -> Option<&str> {
@@ -1591,15 +1633,16 @@ pub fn handle_ims_dcm_request_with_table(
                     None
                 }
             });
-            let (pdp_id, active_ipv6) = table.activate(
+            let (pdp_id, active_ipv6, active_ipv4_stored) = table.activate_with_ipv4(
                 inst_id.unwrap_or(0),
                 &apn_name,
                 profile_num,
                 active_ipv6_candidates,
+                active_ipv4,
             );
             ims_log(&format!(
-                "QMI_IMS_DCM PDP_ACTIVATE txn={} pdp_id={} apn='{}' apn_type={} rat={} fam={} prof={} cookie={:?} inst={:?} ipv6={:?}",
-                hdr.txn_id, pdp_id, apn_name, apn_type, rat_type, requested_family, profile_num, cookie, inst_id, active_ipv6
+                "QMI_IMS_DCM PDP_ACTIVATE txn={} pdp_id={} apn='{}' apn_type={} rat={} fam={} prof={} cookie={:?} inst={:?} ipv6={:?} ipv4={:?}",
+                hdr.txn_id, pdp_id, apn_name, apn_type, rat_type, requested_family, profile_num, cookie, inst_id, active_ipv6, active_ipv4_stored
             ));
 
             // Wire-exact RESP 0x0020 (verified against lib-imscommon.so imsQmiDcmPdpActivateHandler):
@@ -1618,8 +1661,9 @@ pub fn handle_ims_dcm_request_with_table(
             }
 
             let active_v6_ref = active_ipv6.as_deref();
+            let active_v4_ref = active_ipv4_stored.as_deref();
             let (fam, ip_opt) = if requested_family == 0 {
-                if let Some(v4) = active_ipv4 {
+                if let Some(v4) = active_v4_ref {
                     (0u32, Some(v4))
                 } else {
                     (1u32, active_v6_ref)
@@ -1627,7 +1671,7 @@ pub fn handle_ims_dcm_request_with_table(
             } else if let Some(v6) = active_v6_ref {
                 (1u32, Some(v6))
             } else {
-                (0u32, active_ipv4)
+                (0u32, active_v4_ref)
             };
 
             // Wire-exact IND 0x0020 (verified against lib-imscommon.so onServiceStatusChange):
@@ -1697,12 +1741,19 @@ pub fn handle_ims_dcm_request_with_table(
                     None
                 }
             });
-            let active_ipv6 = table
-                .ip_for_pdp(pdp_id)
-                .or_else(|| active_ipv6_candidates.first().map(String::as_str));
+            let pdp_v6 = table.ip_for_pdp(pdp_id);
+            let pdp_v4 = table.ipv4_for_pdp(pdp_id);
+            let resolved_v6 = pdp_v6.or_else(|| {
+                if pdp_v4.is_none() {
+                    active_ipv6_candidates.first().map(String::as_str)
+                } else {
+                    None
+                }
+            });
+            let resolved_v4 = pdp_v4.or(active_ipv4);
             ims_log(&format!(
-                "QMI_IMS_DCM GET_IP_ADDRESS txn={} pdp_id={} inst={:?} ipv6={:?}",
-                hdr.txn_id, pdp_id, inst_id, active_ipv6
+                "QMI_IMS_DCM GET_IP_ADDRESS txn={} pdp_id={} inst={:?} ipv6={:?} ipv4={:?}",
+                hdr.txn_id, pdp_id, inst_id, resolved_v6, resolved_v4
             ));
             let mut rsp =
                 TlvBuilder::new(QMI_CTRL_RESP, hdr.txn_id, QMI_IMS_DCM_GET_IP_ADDRESS, 20);
@@ -1713,8 +1764,8 @@ pub fn handle_ims_dcm_request_with_table(
             }
 
             let mut out = vec![rsp.finish()];
-            if let Some(ip) = active_ipv6.or(active_ipv4) {
-                let fam = if active_ipv6.is_some() { 1u32 } else { 0u32 };
+            if let Some(ip) = resolved_v6.or(resolved_v4) {
+                let fam = if resolved_v6.is_some() { 1u32 } else { 0u32 };
                 let mut ind =
                     TlvBuilder::new(QMI_CTRL_IND, 0, QMI_IMS_DCM_GET_IP_ADDRESS, 72);
                 ind.push_u8(0x01, pdp_id);
@@ -1761,7 +1812,10 @@ pub fn handle_ims_dcm_request(
 /// Register and run the `QMI_IMS_DCM (0x0302)` AP CSI server over `AF_QIPCRTR` so MPSS
 /// can activate the IMS PDN and receive the live `rmnet_data*` IPv6 address.
 #[cfg(target_os = "android")]
-fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
+fn ims_dcm_server_loop(
+    shutdown: Arc<AtomicBool>,
+    slot_pdns: Arc<Mutex<BTreeMap<i32, SlotPdnAddresses>>>,
+) {
     let fd = unsafe { socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
     if fd < 0 {
         ims_log(&format!("QMI_IMS_DCM socket(AF_QIPCRTR) failed errno={}", last_errno()));
@@ -1864,24 +1918,46 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
             })
             .unwrap_or(0);
 
-        let candidates = if msg_id == QMI_IMS_DCM_PDP_ACTIVATE {
+        let slot_id = dcm_inst_to_slot(req_inst_id);
+        let lookup_slot_pdn = || -> Option<SlotPdnAddresses> {
+            slot_pdns.lock().ok().and_then(|m| m.get(&slot_id).cloned())
+        };
+
+        let (candidates, active_ipv4) = if msg_id == QMI_IMS_DCM_PDP_ACTIVATE {
             // MPSS often sends PDP_ACTIVATE 20-300ms before ConnectivityService/netd finishes
-            // assigning the new rmnet_data* IPv6 address after Airplane Mode / PDN bounce.
-            // Poll briefly until a fresh, unbound, non-stale IPv6 address appears for this inst.
+            // assigning the new rmnet_data* IP address after Airplane Mode / PDN bounce.
+            // Prefer exact slot-scoped IMS LinkProperties from ConnectivityManager (prevents
+            // picking internet PDNs like jionet or the other SIM's IP on Dual-SIM, and supports
+            // IPv4-only IMS carriers), falling back to /proc/net/if_inet6 only if absent.
             let stale_ip = pdp_table
                 .last_deactivated_for_inst(req_inst_id)
                 .map(str::to_string);
-            let mut picked_list = Vec::new();
+            let mut picked_v6 = Vec::new();
+            let mut picked_v4: Option<String> = None;
+            let mut from_slot_map = false;
             for _ in 0..50 {
-                // Wait strictly for a CLEAN (non-deprecated interface) unbound, non-stale IPv6
-                // so leftover deprecated rmnet_data* from earlier Airplane Mode cycles are never picked.
+                if let Some(pdn) = lookup_slot_pdn() {
+                    let v6_fresh = pdn
+                        .ipv6
+                        .as_deref()
+                        .filter(|ip| stale_ip.as_deref() != Some(*ip));
+                    let v4_fresh = pdn.ipv4.as_deref().filter(|ip| !ip.is_empty());
+                    if v6_fresh.is_some() || v4_fresh.is_some() {
+                        if let Some(v6) = v6_fresh {
+                            picked_v6.push(v6.to_string());
+                        }
+                        picked_v4 = v4_fresh.map(str::to_string);
+                        from_slot_map = true;
+                        break;
+                    }
+                }
                 let list = discover_clean_ims_ipv6_list();
                 let has_fresh = list.iter().any(|ip| {
                     stale_ip.as_deref() != Some(ip.as_str())
                         && !pdp_table.is_ip_bound_to_other_inst(req_inst_id, ip)
                 });
                 if has_fresh {
-                    picked_list = list;
+                    picked_v6 = list;
                     break;
                 }
                 if shutdown.load(Ordering::Acquire) {
@@ -1889,15 +1965,29 @@ fn ims_dcm_server_loop(shutdown: Arc<AtomicBool>) {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
-            if picked_list.is_empty() {
-                discover_active_ims_ipv6_list()
-            } else {
-                picked_list
+            if !from_slot_map && picked_v6.is_empty() && picked_v4.is_none() {
+                if let Some(pdn) = lookup_slot_pdn() {
+                    if let Some(v6) = pdn.ipv6 {
+                        picked_v6.push(v6);
+                    }
+                    picked_v4 = pdn.ipv4;
+                } else {
+                    picked_v6 = discover_active_ims_ipv6_list();
+                }
             }
+            (picked_v6, picked_v4)
+        } else if let Some(pdn) = lookup_slot_pdn() {
+            let v6 = pdn.ipv6.into_iter().collect::<Vec<_>>();
+            (v6, pdn.ipv4)
         } else {
-            discover_active_ims_ipv6_list()
+            (discover_active_ims_ipv6_list(), None)
         };
-        let replies = handle_ims_dcm_request_with_table(frame, &mut pdp_table, &candidates, None);
+        let replies = handle_ims_dcm_request_with_table(
+            frame,
+            &mut pdp_table,
+            &candidates,
+            active_ipv4.as_deref(),
+        );
         for reply in replies {
             let _ = unsafe {
                 sendto(
@@ -2923,6 +3013,7 @@ impl SlotState {
 struct EngineInner {
     callback: CallbackBinding,
     slots: BTreeMap<i32, SlotState>,
+    slot_pdns: Arc<Mutex<BTreeMap<i32, SlotPdnAddresses>>>,
 }
 
 /// Opaque C-ABI handle for the Yasvara OSS IMS engine.
@@ -4121,6 +4212,36 @@ impl EngineInner {
                 let kv = parse_kv(payload);
                 slot.tb_call_waiting = kv.get("enabled").copied() == Some("true");
             }
+            CMD_UPDATE_IMS_PDN => {
+                let kv = parse_kv(payload);
+                let iface = kv.get("iface").copied().unwrap_or("").trim().to_string();
+                let ipv4 = kv
+                    .get("ipv4")
+                    .copied()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let ipv6 = kv
+                    .get("ipv6")
+                    .copied()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                if let Ok(mut pdns) = self.slot_pdns.lock() {
+                    if iface.is_empty() && ipv4.is_none() && ipv6.is_none() {
+                        pdns.remove(&slot_id);
+                        ims_log(&format!("IMS PDN cleared slot={slot_id}"));
+                    } else {
+                        ims_log(&format!(
+                            "IMS PDN updated slot={slot_id} iface='{iface}' ipv4={ipv4:?} ipv6={ipv6:?}"
+                        ));
+                        pdns.insert(
+                            slot_id,
+                            SlotPdnAddresses { iface, ipv4, ipv6 },
+                        );
+                    }
+                }
+            }
             _ => {
                 return (YIMS_ERR_UNKNOWN_OPCODE, events);
             }
@@ -4136,6 +4257,7 @@ impl EngineInner {
 
 #[no_mangle]
 pub extern "C" fn yasvara_ims_engine_create() -> *mut YasvaraImsEngine {
+    let slot_pdns = Arc::new(Mutex::new(BTreeMap::new()));
     let engine = Box::new(YasvaraImsEngine {
         inner: Arc::new(Mutex::new(EngineInner {
             callback: CallbackBinding {
@@ -4143,6 +4265,7 @@ pub extern "C" fn yasvara_ims_engine_create() -> *mut YasvaraImsEngine {
                 user_ctx: core::ptr::null_mut(),
             },
             slots: BTreeMap::new(),
+            slot_pdns: Arc::clone(&slot_pdns),
         })),
         shutdown: Arc::new(AtomicBool::new(false)),
         ind_thread: Mutex::new(None),
@@ -4153,7 +4276,7 @@ pub extern "C" fn yasvara_ims_engine_create() -> *mut YasvaraImsEngine {
         let shutdown = Arc::clone(&engine.shutdown);
         if let Ok(handle) = thread::Builder::new()
             .name("yasvara-ims-dcm".to_string())
-            .spawn(move || ims_dcm_server_loop(shutdown))
+            .spawn(move || ims_dcm_server_loop(shutdown, slot_pdns))
         {
             if let Ok(mut g) = engine.dcm_thread.lock() {
                 *g = Some(handle);
@@ -4825,6 +4948,113 @@ fe8000000000000010d544fffe404986 1e 40 20 80 rmnet_data3
         let _ = handle_ims_dcm_request_with_table(&deact0.finish(), &mut table, &candidates, None);
         assert_eq!(table.ip_for_pdp(1), None);
         assert_eq!(table.ip_for_pdp(2), Some(ip1_str));
+    }
+
+    #[test]
+    fn qmi_ims_dcm_ipv4_only_carrier_activate_and_get_ip() {
+        let mut table = DcmPdpTable::new();
+        let mut req = TlvBuilder::new_request(11, QMI_IMS_DCM_PDP_ACTIVATE, 48);
+        let mut t01 = Vec::new();
+        t01.push(3u8);
+        t01.extend_from_slice(b"ims");
+        t01.extend_from_slice(&0u32.to_le_bytes()); // apn_type = IMS
+        t01.extend_from_slice(&2u32.to_le_bytes()); // rat_type = LTE
+        t01.extend_from_slice(&0u32.to_le_bytes()); // family_type = IPv4 (0)
+        t01.extend_from_slice(&2u16.to_le_bytes()); // profile_num = 2
+        req.push_raw(0x01, &t01);
+        req.push_u32(0x10, 42);
+        req.push_u32(0x13, 2); // Slot 1 (eInstID = 2)
+
+        let replies =
+            handle_ims_dcm_request_with_table(&req.finish(), &mut table, &[], Some("10.42.8.19"));
+        assert_eq!(replies.len(), 2);
+        let (_, ind_pay) = decode_qmi_frame(&replies[1]).unwrap();
+        assert_eq!(parse_qmi_result(ind_pay), Some((0, 0)));
+        let addr_tlv = find_tlv(ind_pay, 0x11).unwrap();
+        assert_eq!(u32::from_le_bytes(addr_tlv[0..4].try_into().unwrap()), 0);
+        assert_eq!(&addr_tlv[5..5 + addr_tlv[4] as usize], b"10.42.8.19");
+
+        // GET_IP_ADDRESS must also return stored IPv4 even if fallback candidates are empty.
+        let mut gip = TlvBuilder::new_request(12, QMI_IMS_DCM_GET_IP_ADDRESS, 8);
+        gip.push_u8(0x01, 1);
+        gip.push_u32(0x10, 2);
+        let gip_replies = handle_ims_dcm_request_with_table(&gip.finish(), &mut table, &[], None);
+        assert_eq!(gip_replies.len(), 2);
+        let (_, gip_ind) = decode_qmi_frame(&gip_replies[1]).unwrap();
+        let gaddr = find_tlv(gip_ind, 0x10).unwrap();
+        assert_eq!(u32::from_le_bytes(gaddr[0..4].try_into().unwrap()), 0);
+        assert_eq!(&gaddr[5..5 + gaddr[4] as usize], b"10.42.8.19");
+    }
+
+    #[test]
+    fn cmd_update_ims_pdn_tracks_per_slot_dual_sim_addresses_and_clears_on_lost() {
+        assert_eq!(dcm_inst_to_slot(0), 0);
+        assert_eq!(dcm_inst_to_slot(1), 0);
+        assert_eq!(dcm_inst_to_slot(2), 1);
+
+        let engine = yasvara_ims_engine_create();
+        unsafe {
+            let p0 = b"iface=rmnet_data2;ipv4=;ipv6=2409:4134:32:a592::1";
+            assert_eq!(
+                yasvara_ims_engine_handle_command(
+                    engine,
+                    0,
+                    CMD_UPDATE_IMS_PDN,
+                    1,
+                    p0.as_ptr(),
+                    p0.len()
+                ),
+                YIMS_OK
+            );
+            let p1 = b"iface=rmnet_data0;ipv4=10.64.2.5;ipv6=2401:4900:10::2";
+            assert_eq!(
+                yasvara_ims_engine_handle_command(
+                    engine,
+                    1,
+                    CMD_UPDATE_IMS_PDN,
+                    2,
+                    p1.as_ptr(),
+                    p1.len()
+                ),
+                YIMS_OK
+            );
+            {
+                let inner = (*engine).inner.lock().unwrap();
+                let pdns = inner.slot_pdns.lock().unwrap();
+                assert_eq!(pdns.get(&0).unwrap().iface, "rmnet_data2");
+                assert_eq!(pdns.get(&0).unwrap().ipv4, None);
+                assert_eq!(
+                    pdns.get(&0).unwrap().ipv6.as_deref(),
+                    Some("2409:4134:32:a592::1")
+                );
+                assert_eq!(pdns.get(&1).unwrap().iface, "rmnet_data0");
+                assert_eq!(pdns.get(&1).unwrap().ipv4.as_deref(), Some("10.64.2.5"));
+                assert_eq!(
+                    pdns.get(&1).unwrap().ipv6.as_deref(),
+                    Some("2401:4900:10::2")
+                );
+            }
+            // Simulate onLost on Slot 1 -> clears Slot 1 without touching Slot 0
+            let clear = b"iface=;ipv4=;ipv6=";
+            assert_eq!(
+                yasvara_ims_engine_handle_command(
+                    engine,
+                    1,
+                    CMD_UPDATE_IMS_PDN,
+                    3,
+                    clear.as_ptr(),
+                    clear.len()
+                ),
+                YIMS_OK
+            );
+            {
+                let inner = (*engine).inner.lock().unwrap();
+                let pdns = inner.slot_pdns.lock().unwrap();
+                assert!(pdns.contains_key(&0));
+                assert!(!pdns.contains_key(&1));
+            }
+            yasvara_ims_engine_destroy(engine);
+        }
     }
 
     #[test]

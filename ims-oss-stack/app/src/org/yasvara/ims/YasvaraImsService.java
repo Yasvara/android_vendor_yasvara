@@ -8,11 +8,16 @@ import android.annotation.Nullable;
 import android.content.Context;
 import android.media.AudioManager;
 import android.net.ConnectivityManager;
+import android.net.LinkAddress;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.TelephonyNetworkSpecifier;
 import android.net.Uri;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
 import android.os.Bundle;
 import android.telephony.PreciseCallState;
 import android.telephony.SmsManager;
@@ -230,12 +235,20 @@ public class YasvaraImsService extends ImsService
             public void onAvailable(@NonNull Network network) {
                 Log.i(TAG, "IMS PDN available: slot=" + slotId + " sub=" + subscriptionId
                         + " net=" + network);
+                pushImsLinkProperties(slotId, cm.getLinkProperties(network));
                 mBridge.enableIms(slotId, subscriptionId);
+            }
+
+            @Override
+            public void onLinkPropertiesChanged(@NonNull Network network,
+                    @NonNull LinkProperties linkProperties) {
+                pushImsLinkProperties(slotId, linkProperties);
             }
 
             @Override
             public void onLost(@NonNull Network network) {
                 Log.w(TAG, "IMS PDN lost: slot=" + slotId + " net=" + network);
+                mBridge.updateImsPdn(slotId, "", "", "");
             }
         };
         try {
@@ -250,6 +263,39 @@ public class YasvaraImsService extends ImsService
         }
     }
 
+    private void pushImsLinkProperties(int slotId, @Nullable LinkProperties lp) {
+        if (lp == null) {
+            return;
+        }
+        String iface = lp.getInterfaceName();
+        String ipv4 = "";
+        String ipv6 = "";
+        for (LinkAddress la : lp.getLinkAddresses()) {
+            InetAddress addr = la.getAddress();
+            if (addr == null || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
+                    || addr.isMulticastAddress() || addr.isAnyLocalAddress()) {
+                continue;
+            }
+            if (addr instanceof Inet4Address && ipv4.isEmpty()) {
+                String host = addr.getHostAddress();
+                if (host != null) {
+                    ipv4 = host;
+                }
+            } else if (addr instanceof Inet6Address && ipv6.isEmpty()) {
+                String host = addr.getHostAddress();
+                if (host != null) {
+                    int pct = host.indexOf('%');
+                    ipv6 = (pct >= 0) ? host.substring(0, pct) : host;
+                }
+            }
+        }
+        if ((iface != null && !iface.isEmpty()) || !ipv4.isEmpty() || !ipv6.isEmpty()) {
+            Log.i(TAG, "IMS PDN LinkProperties: slot=" + slotId + " iface=" + iface
+                    + " ipv4=" + ipv4 + " ipv6=" + ipv6);
+            mBridge.updateImsPdn(slotId, iface, ipv4, ipv6);
+        }
+    }
+
     private void releaseImsPdn(int slotId) {
         ConnectivityManager.NetworkCallback oldCb;
         synchronized (mSlotLock) {
@@ -258,6 +304,7 @@ public class YasvaraImsService extends ImsService
                 mImsPdnCallbacks.remove(slotId);
             }
         }
+        mBridge.updateImsPdn(slotId, "", "", "");
         if (oldCb != null) {
             ConnectivityManager cm = getSystemService(ConnectivityManager.class);
             if (cm != null) {
