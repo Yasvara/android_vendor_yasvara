@@ -222,11 +222,8 @@ allow yasvara_rootd sysfs_yasvara_hide:file rw_file_perms;
 allow system_server sysfs_yasvara_hide:dir search;
 allow system_server sysfs_yasvara_hide:file rw_file_perms;
 
-# One-shot RKP v2 TA helper: kernel auto-transitions /vendor/bin/rkp_ta into `yasvara_rkp_ta`
-# (eliminates `u:r:su:s0` and works on enforcing `user` builds).
-typeattribute yasvara_rootd system_executes_vendor_violators;
-domain_auto_trans(yasvara_rootd, yasvara_rkp_ta_exec, yasvara_rkp_ta)
-allow yasvara_rootd yasvara_rkp_ta:process { sigchld signal sigkill };
-allow yasvara_rkp_ta yasvara_rootd:fd use;
-allow yasvara_rkp_ta yasvara_rootd:fifo_file { write getattr };
-allow yasvara_rkp_ta yasvara_rootd:process sigchld;
+# One-shot RKP v2 TA helper (`/dev/socket/yasvara_rkp_ta`): started on demand by
+# system_server via ctl.start (ctl_default_prop) and exits immediately after 1 request
+# (0 MB idle RAM, works with Akar Root off and on both user and userdebug builds).
+typeattribute yasvara_rkp_ta socket_between_core_and_vendor_violators;
+unix_socket_connect(system_server, yasvara_rkp_ta, yasvara_rkp_ta)

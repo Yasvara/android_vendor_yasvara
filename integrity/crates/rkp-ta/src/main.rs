@@ -3,7 +3,15 @@
 
 //! `rkp_ta` - thin Qualcomm KeyMint TA exchange for RKP CSR v2.
 
-use std::process::ExitCode;
+use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::{
+        io::{AsRawFd, FromRawFd, RawFd},
+        net::UnixListener,
+    },
+    process::ExitCode,
+    time::Duration,
+};
 
 mod cbor;
 mod protocol;
@@ -11,10 +19,23 @@ mod ta;
 
 const DEFAULT_LIBRARY: &str = "/vendor/lib64/libkeymasterdeviceutils.so";
 const ALLOWED_LIB_PREFIX: &str = "/vendor/lib64/";
-const USAGE: &str = "usage: rkp_ta --challenge HEX --x HEX --y HEX [--library /vendor/lib64/...]";
+const ANDROID_SOCKET_ENV: &str = "ANDROID_SOCKET_yasvara_rkp_ta";
+const SERVE_ACCEPT_TIMEOUT_MS: i32 = 15_000;
+const USAGE: &str =
+    "usage: rkp_ta --serve-once | rkp_ta --challenge HEX --x HEX --y HEX [--library /vendor/lib64/...]";
 
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.len() == 1 && args[0] == "--serve-once" {
+        return match serve_once_from_init() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.to_json());
+                ExitCode::from(1)
+            }
+        };
+    }
+    match run_cli(args.into_iter()) {
         Ok(line) => {
             println!("{line}");
             ExitCode::SUCCESS
@@ -78,8 +99,12 @@ impl Failure {
     }
 }
 
-fn run() -> Result<String, Failure> {
-    let options = parse_args(std::env::args().skip(1))?;
+fn run_cli(args: impl Iterator<Item = String>) -> Result<String, Failure> {
+    let options = parse_args(args)?;
+    execute_exchange(&options)
+}
+
+fn execute_exchange(options: &Options) -> Result<String, Failure> {
     let mut request = protocol::build_request(&options.challenge, &options.x, &options.y)?;
     let payload = ta::exchange(&options.library, &mut request)?;
     let unwrapped = protocol::unwrap_payload(&payload)?;
@@ -87,6 +112,111 @@ fn run() -> Result<String, Failure> {
         "{{\"ok\":true,\"payload_hex\":\"{}\"}}",
         hex_encode(&unwrapped)
     ))
+}
+
+fn parse_socket_line(line: &str) -> Result<Options, Failure> {
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    if parts.len() != 3 {
+        return Err(Failure::Usage(
+            "expected '<challenge_hex> <x_hex> <y_hex>'".into(),
+        ));
+    }
+    let challenge = hex_decode(parts[0])?;
+    if challenge.is_empty() || challenge.len() > 64 {
+        return Err(Failure::Usage("challenge must be 1..64 bytes".into()));
+    }
+    let x = hex_decode(parts[1])?;
+    let y = hex_decode(parts[2])?;
+    if x.len() != 32 || y.len() != 32 {
+        return Err(Failure::Usage("--x and --y must each be 32 bytes".into()));
+    }
+    Ok(Options {
+        challenge,
+        x,
+        y,
+        library: DEFAULT_LIBRARY.to_string(),
+    })
+}
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+const POLLIN: i16 = 0x0001;
+
+extern "C" {
+    fn listen(sockfd: i32, backlog: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+}
+
+fn wait_for_client(fd: RawFd, timeout_ms: i32) -> Result<(), Failure> {
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { poll(&mut pfd as *mut PollFd, 1, timeout_ms) };
+    if rc > 0 {
+        Ok(())
+    } else if rc == 0 {
+        Err(Failure::Transport("timed out waiting for client".into()))
+    } else {
+        Err(Failure::Transport(format!(
+            "poll failed: {}",
+            std::io::Error::last_os_error()
+        )))
+    }
+}
+
+fn serve_once_from_init() -> Result<(), Failure> {
+    let raw = std::env::var(ANDROID_SOCKET_ENV)
+        .map_err(|_| Failure::Transport(format!("missing {ANDROID_SOCKET_ENV}")))?;
+    let fd: RawFd = raw
+        .parse()
+        .map_err(|_| Failure::Transport(format!("invalid {ANDROID_SOCKET_ENV}: {raw}")))?;
+    // Android init's CreateSocket() only calls socket() + bind(); the service must call listen().
+    if unsafe { listen(fd, 4) } != 0 {
+        return Err(Failure::Transport(format!(
+            "listen failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let listener = unsafe { UnixListener::from_raw_fd(fd) };
+    serve_once_listener(&listener, SERVE_ACCEPT_TIMEOUT_MS, execute_exchange)
+}
+
+fn serve_once_listener<F>(
+    listener: &UnixListener,
+    timeout_ms: i32,
+    handler: F,
+) -> Result<(), Failure>
+where
+    F: FnOnce(&Options) -> Result<String, Failure>,
+{
+    wait_for_client(listener.as_raw_fd(), timeout_ms)?;
+    let (mut stream, _) = listener
+        .accept()
+        .map_err(|e| Failure::Transport(format!("accept failed: {e}")))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let mut line = String::new();
+    let read_res = BufReader::new(&stream).read_line(&mut line);
+    let response = match read_res {
+        Ok(0) => Failure::Usage("empty request".into()).to_json(),
+        Ok(_) => match parse_socket_line(&line).and_then(|opts| handler(&opts)) {
+            Ok(json) => json,
+            Err(err) => err.to_json(),
+        },
+        Err(e) => Failure::Transport(format!("read failed: {e}")).to_json(),
+    };
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.write_all(b"\n");
+    let _ = stream.flush();
+    Ok(())
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options, Failure> {
@@ -249,5 +379,39 @@ mod tests {
         assert_eq!(hex_encode(&hex_decode("00AaFf").unwrap()), "00aaff");
         assert!(hex_decode("abc").is_err());
         assert!(hex_decode("zz").is_err());
+    }
+
+    #[test]
+    fn serve_once_round_trips_request_and_exits() {
+        use std::os::unix::net::UnixStream;
+        let path = std::env::temp_dir().join(format!(
+            "rkp_ta_test_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client_path = path.clone();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&client_path).unwrap();
+            let req = format!("{} {} {}\n", "aa".repeat(16), "11".repeat(32), "22".repeat(32));
+            stream.write_all(req.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut resp = String::new();
+            BufReader::new(stream).read_line(&mut resp).unwrap();
+            resp
+        });
+
+        serve_once_listener(&listener, 5_000, |opts| {
+            assert_eq!(opts.challenge.len(), 16);
+            assert_eq!(opts.x.len(), 32);
+            assert_eq!(opts.y.len(), 32);
+            Ok("{\"ok\":true,\"payload_hex\":\"deadbeef\"}".into())
+        })
+        .unwrap();
+
+        let resp = client.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(resp.trim(), "{\"ok\":true,\"payload_hex\":\"deadbeef\"}");
     }
 }

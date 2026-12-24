@@ -2,8 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Least-privilege one-shot domain for `/vendor/bin/rkp_ta`.
-# Talks only to Qualcomm TEE (`/dev/smcinvoke`, `/dev/tee*`) via
-# `/vendor/lib64/libkeymasterdeviceutils.so`. No network, no /data writes, no arbitrary exec.
+# Started on-demand by init (`ctl.start yasvara_rkp_ta`), serves one request over
+# `/dev/socket/yasvara_rkp_ta` (passed from init), talks only to Qualcomm TEE
+# (`/dev/smcinvoke`, `/dev/tee*`) via `/vendor/lib64/libkeymasterdeviceutils.so`,
+# then exits immediately (0 MB idle RAM). No network, no /data writes, no arbitrary exec.
+
+init_daemon_domain(yasvara_rkp_ta)
+typeattribute yasvara_rkp_ta socket_between_core_and_vendor_violators;
+allow yasvara_rkp_ta self:unix_stream_socket { accept listen read write getattr getopt setopt shutdown };
 
 # TEE / SMCInvoke transport
 allow yasvara_rkp_ta tee_device:chr_file rw_file_perms;

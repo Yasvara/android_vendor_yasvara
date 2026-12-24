@@ -25,6 +25,10 @@ rust_library_rlib {
     srcs: ["crates/integrity-core/src/lib.rs"],
     edition: "2021",
     no_stdlibs: true,
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
     apex_available: [
         "//apex_available:platform",
         "//apex_available:anyapex",
@@ -37,6 +41,12 @@ rust_library_rlib {
     native_bridge_supported: true,
     sdk_version: "minimum",
     target: {
+        android_arm64: {
+            flags: [
+                "-C", "target-cpu=cortex-a720",
+                "-C", "target-feature=+neon,+crc,+lse,+dotprod,+fp16,+i8mm,+bf16,+aes,+sha2,+sha3,-sve,-sve2",
+            ],
+        },
         linux_bionic: {
             enabled: true,
         },
@@ -72,6 +82,10 @@ rust_library_rlib {
     srcs: ["crates/integrity-bionic/src/lib.rs"],
     edition: "2021",
     no_stdlibs: true,
+    flags: [
+        "-C", "opt-level=3",
+        "-C", "codegen-units=1",
+    ],
     rustlibs: [
         "libyasvara_integrity_core_nostd",
     ],
@@ -87,6 +101,12 @@ rust_library_rlib {
     native_bridge_supported: true,
     sdk_version: "minimum",
     target: {
+        android_arm64: {
+            flags: [
+                "-C", "target-cpu=cortex-a720",
+                "-C", "target-feature=+neon,+crc,+lse,+dotprod,+fp16,+i8mm,+bf16,+aes,+sha2,+sha3,-sve,-sve2",
+            ],
+        },
         linux_bionic: {
             enabled: true,
         },
@@ -197,6 +217,7 @@ rust_binary {
     name: "rkp_ta",
     crate_name: "rkp_ta",
     srcs: ["crates/rkp-ta/src/main.rs"],
+    init_rc: ["crates/rkp-ta/yasvara_rkp_ta.rc"],
     edition: "2021",
     vendor: true,
     lto: {

@@ -1,0 +1,13 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+
+# Zero-idle-RAM on-demand KeyMint TA helper for RKP CSR v2.
+# Started by system_server via ctl.start, serves one request over
+# /dev/socket/yasvara_rkp_ta, and exits immediately (oneshot).
+service yasvara_rkp_ta /vendor/bin/rkp_ta --serve-once
+    user system
+    group drmrpc
+    seclabel u:r:yasvara_rkp_ta:s0
+    socket yasvara_rkp_ta stream 0660 system system
+    oneshot
+    disabled
