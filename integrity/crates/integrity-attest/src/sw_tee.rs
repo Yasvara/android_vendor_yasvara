@@ -10,14 +10,17 @@
 use log::info;
 
 use yasvara_integrity_core::contract::{
-    TAG_ATTESTATION_ID_BRAND, TAG_ATTESTATION_ID_DEVICE, TAG_ATTESTATION_ID_MANUFACTURER,
-    TAG_ATTESTATION_ID_MODEL, TAG_ATTESTATION_ID_PRODUCT, TAG_BOOT_PATCHLEVEL, TAG_OS_PATCHLEVEL,
-    TAG_OS_VERSION, TAG_ROOT_OF_TRUST, TAG_VENDOR_PATCHLEVEL,
+    KEYMINT_VERSION_3, KEYMINT_VERSION_4, TAG_ATTESTATION_ID_BRAND, TAG_ATTESTATION_ID_DEVICE,
+    TAG_ATTESTATION_ID_MANUFACTURER, TAG_ATTESTATION_ID_MODEL, TAG_ATTESTATION_ID_PRODUCT,
+    TAG_BOOT_PATCHLEVEL, TAG_MODULE_HASH, TAG_OS_PATCHLEVEL, TAG_OS_VERSION, TAG_ROOT_OF_TRUST,
+    TAG_VENDOR_PATCHLEVEL,
 };
 use yasvara_integrity_core::der::{context_tag, der_uint, tlv, PatchConfig};
+use yasvara_integrity_core::digest::is_all_zero;
 use yasvara_integrity_core::x509::{TbsCert, X509Cert, X509Extension, OID_ATTESTATION_EXT};
 
 use crate::keybox::{KeyboxEntry, SigningKey};
+use crate::ZeroizingBytes;
 
 /// 8-byte prefix distinguishing Yasvara software-generated key blobs from hardware KeyMint blobs.
 pub const SW_KEY_BLOB_MAGIC: &[u8; 8] = b"YVSWKEY1";
@@ -136,7 +139,7 @@ pub struct SwKeySpec<'a> {
 pub struct SwGeneratedKey {
     pub key_blob: Vec<u8>,
     pub cert_chain: Vec<Vec<u8>>,
-    pub sw_attest_key: Option<Vec<u8>>,
+    pub sw_attest_key: Option<ZeroizingBytes>,
 }
 
 pub fn sw_sign(pkcs8: &[u8], digest: SwDigest, padding: SwPadding, data: &[u8]) -> Option<Vec<u8>> {
@@ -456,11 +459,20 @@ fn build_key_description(
             &tlv(&[0x02], &der_uint(b_pl)),
         ));
     }
+    let valid_module_hash = config.module_hash.filter(|h| h.len() == 32 && !is_all_zero(h));
+    if let Some(mh) = valid_module_hash {
+        hw.extend_from_slice(&tlv(&context_tag(TAG_MODULE_HASH), &tlv(&[0x04], mh)));
+    }
 
+    let km_version = if valid_module_hash.is_some() {
+        KEYMINT_VERSION_4
+    } else {
+        KEYMINT_VERSION_3
+    };
     let mut body = Vec::new();
-    body.extend_from_slice(&tlv(&[0x02], &der_uint(300))); // attestationVersion = KeyMint 3.0
+    body.extend_from_slice(&tlv(&[0x02], &der_uint(km_version))); // attestationVersion
     body.extend_from_slice(&[0x0a, 0x01, spec.security_level]);
-    body.extend_from_slice(&tlv(&[0x02], &der_uint(300))); // keymasterVersion = KeyMint 3.0
+    body.extend_from_slice(&tlv(&[0x02], &der_uint(km_version))); // keymasterVersion
     body.extend_from_slice(&[0x0a, 0x01, spec.security_level]);
     body.extend_from_slice(&tlv(&[0x04], challenge));
     body.extend_from_slice(&tlv(&[0x04], b"")); // uniqueId

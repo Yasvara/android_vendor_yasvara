@@ -28,7 +28,7 @@ use yasvara_integrity_core::x509::{
 };
 
 use crate::cache::FileCache;
-use crate::verify_x509_signature;
+use crate::{verify_x509_signature, ZeroizingBytes};
 
 /// Supported EC batch signing keys (NIST P-256 or P-384).
 #[derive(Clone)]
@@ -49,10 +49,10 @@ impl EcSigningKey {
             .map(Self::P384)
     }
 
-    pub fn to_pkcs8_der(&self) -> Vec<u8> {
+    pub fn to_pkcs8_der(&self) -> ZeroizingBytes {
         match self {
-            Self::P256(k) => k.to_der_private_key_info().as_ref().to_vec(),
-            Self::P384(k) => k.to_der_private_key_info().as_ref().to_vec(),
+            Self::P256(k) => ZeroizingBytes::new(k.to_der_private_key_info().as_ref().to_vec()),
+            Self::P384(k) => ZeroizingBytes::new(k.to_der_private_key_info().as_ref().to_vec()),
         }
     }
 
@@ -117,10 +117,10 @@ impl SigningKey {
             .or_else(|| RsaPrivateKey::from_der_private_key_info(der).map(Self::Rsa))
     }
 
-    pub fn to_pkcs8_der(&self) -> Vec<u8> {
+    pub fn to_pkcs8_der(&self) -> ZeroizingBytes {
         match self {
             Self::Ec(k) => k.to_pkcs8_der(),
-            Self::Rsa(k) => k.to_der_private_key_info().as_ref().to_vec(),
+            Self::Rsa(k) => ZeroizingBytes::new(k.to_der_private_key_info().as_ref().to_vec()),
         }
     }
 
@@ -465,7 +465,7 @@ fn parse_key_block(
         return Err(KEYBOX_ERR_INVALID_KEYBOX);
     }
 
-    let priv_der = (|| -> Option<Vec<u8>> {
+    let priv_der = (|| -> Option<ZeroizingBytes> {
         let p_start = block_lower.find("<privatekey")?;
         let p_open_end = block[p_start..].find('>')? + p_start + 1;
         let (p_close, _) = find_closing_tag(block_lower, p_open_end, "</privatekey")?;
@@ -473,7 +473,7 @@ fn parse_key_block(
         if body.is_empty() {
             return None;
         }
-        extract_pem_bytes(body)
+        extract_pem_bytes(body).map(ZeroizingBytes::new)
     })();
 
     let mut ec_key = None;

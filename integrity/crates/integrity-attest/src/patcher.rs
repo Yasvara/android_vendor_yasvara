@@ -424,6 +424,7 @@ mod tests {
             os_patchlevel: Some(202610),
             vendor_patchlevel: Some(20261005),
             boot_patchlevel: Some(20261005),
+            module_hash: None,
         };
 
         // 1. EC P-256 leaf signed by EC-only keybox (standard RKP path).
@@ -493,9 +494,100 @@ mod tests {
             os_patchlevel: Some(202610),
             vendor_patchlevel: None,
             boot_patchlevel: None,
+            module_hash: None,
         };
         let patched_child =
             patch_user_attested_leaf(&child_hw_leaf, &self_signed, &sw_issuer, &cfg, None).unwrap();
         assert!(verify_x509_signature(&patched_child, &self_signed));
+    }
+
+    #[test]
+    fn zeroizing_bytes_wipes_backing_buffer_on_drop() {
+        let mut raw = vec![0x5au8; 64];
+        crate::zeroize_slice(&mut raw);
+        assert!(raw.iter().all(|&b| b == 0));
+
+        let secret = crate::ZeroizingBytes::new(vec![0xa5u8; 32]);
+        assert_eq!(secret.len(), 32);
+        assert_eq!(format!("{secret:?}"), "ZeroizingBytes([REDACTED; 32])");
+    }
+
+    #[test]
+    fn sw_tee_keymint_v4_strongbox_and_tee_module_hash_parity() {
+        use crate::sw_tee::{generate_software_attested_key, SwKeyAlgorithm, SwKeySpec};
+        use yasvara_integrity_core::contract::{
+            KEYMINT_VERSION_3, KEYMINT_VERSION_4, TAG_MODULE_HASH,
+        };
+        use yasvara_integrity_core::der::{read_single, read_uint};
+
+        let (ec_xml, _, _) = make_ec_keybox_xml("ecdsa", false);
+        let ec_kb = parse_keybox_xml(&ec_xml).expect("valid EC keybox");
+        let boot_hash = [0x44u8; 32];
+        let mod_hash = [0x77u8; 32];
+        let tag_724 = context_tag(TAG_MODULE_HASH);
+
+        // 1. TEE (security_level=1) + valid module_hash -> KeyMint 4.0 (400) + Tag 724.
+        let cfg_v4 = PatchConfig {
+            canonical_boot_digest: &boot_hash,
+            boot_key: Some(&[0x22; 32]),
+            id_overrides: None,
+            os_version: Some(170_000),
+            os_patchlevel: Some(202610),
+            vendor_patchlevel: Some(20261005),
+            boot_patchlevel: Some(20261005),
+            module_hash: Some(&mod_hash),
+        };
+        for sec_level in [1u8, 2u8] {
+            let spec = SwKeySpec {
+                algorithm: SwKeyAlgorithm::EcP256,
+                purposes: &[2, 3],
+                digests: &[4],
+                paddings: &[],
+                challenge: Some(b"sw-tee-v4-challenge"),
+                aaid: None,
+                creation_ms: 1_760_000_000_000,
+                security_level: sec_level,
+                is_attest_key: false,
+            };
+            let gen = generate_software_attested_key(&spec, &ec_kb, None, &cfg_v4).unwrap();
+            let parsed = validate_and_parse_chain(&gen.cert_chain).expect("BoringSSL chain verify");
+            let ext = parsed[0].find_extension(OID_ATTESTATION_EXT).unwrap();
+            let top = read_single(&ext.value).unwrap();
+            let mut rest = top.value;
+            let att_ver = yasvara_integrity_core::der::read_elem(rest).unwrap();
+            assert_eq!(read_uint(&rest[..att_ver.total], 0x02).unwrap(), KEYMINT_VERSION_4);
+            rest = &rest[att_ver.total..];
+            let att_sec = yasvara_integrity_core::der::read_elem(rest).unwrap();
+            assert_eq!(read_uint(&rest[..att_sec.total], 0x0a).unwrap(), u32::from(sec_level));
+            rest = &rest[att_sec.total..];
+            let km_ver = yasvara_integrity_core::der::read_elem(rest).unwrap();
+            assert_eq!(read_uint(&rest[..km_ver.total], 0x02).unwrap(), KEYMINT_VERSION_4);
+            rest = &rest[km_ver.total..];
+            let km_sec = yasvara_integrity_core::der::read_elem(rest).unwrap();
+            assert_eq!(read_uint(&rest[..km_sec.total], 0x0a).unwrap(), u32::from(sec_level));
+            assert!(ext.value.windows(tag_724.len()).any(|w| w == tag_724.as_slice()));
+            assert!(ext.value.windows(mod_hash.len()).any(|w| w == mod_hash.as_slice()));
+        }
+
+        // 2. Without module_hash -> stays KeyMint 3.0 (300) without Tag 724.
+        let cfg_v3 = PatchConfig { module_hash: None, ..cfg_v4 };
+        let spec_v3 = SwKeySpec {
+            algorithm: SwKeyAlgorithm::EcP256,
+            purposes: &[2, 3],
+            digests: &[4],
+            paddings: &[],
+            challenge: Some(b"sw-tee-v3-challenge"),
+            aaid: None,
+            creation_ms: 1_760_000_000_000,
+            security_level: 1,
+            is_attest_key: false,
+        };
+        let gen_v3 = generate_software_attested_key(&spec_v3, &ec_kb, None, &cfg_v3).unwrap();
+        let parsed_v3 = validate_and_parse_chain(&gen_v3.cert_chain).expect("v3 chain verify");
+        let ext_v3 = parsed_v3[0].find_extension(OID_ATTESTATION_EXT).unwrap();
+        let top_v3 = read_single(&ext_v3.value).unwrap();
+        let att_ver_v3 = yasvara_integrity_core::der::read_elem(top_v3.value).unwrap();
+        assert_eq!(read_uint(&top_v3.value[..att_ver_v3.total], 0x02).unwrap(), KEYMINT_VERSION_3);
+        assert!(!ext_v3.value.windows(tag_724.len()).any(|w| w == tag_724.as_slice()));
     }
 }

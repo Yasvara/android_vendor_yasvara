@@ -108,6 +108,11 @@ pub const CAMERA_EXEMPT_PREFIXES: &[&str] = &[
 /// Exact packages exempt from RKP keybox manufacturer override (in addition to collectors & cameras).
 pub const RKP_MFG_EXEMPT_EXACT: &[&str] = &[PKG_RKPD, PKG_LARAS, PKG_PHOTOS, PKG_SNAPCHAT];
 
+/// Opt-in packages that receive the RKP keybox `ProvisioningInfo.manufacturer` override.
+/// Regular & banking apps keep the real stock manufacturer so `ro.product.manufacturer`
+/// stays consistent with `ro.product.brand` / `ro.product.model` / `ro.build.fingerprint`.
+pub const RKP_MFG_TARGETS_EXACT: &[&str] = &["io.github.vvb2060.keyattestation"];
+
 /// Staged subkeys under `persist.sys.yasvara.pif.<key>`.
 pub const NATIVE_PIF_STAGING_KEYS: &[&str] = &[
     "manufacturer",
@@ -199,6 +204,10 @@ pub const HIDDEN_EXACT: &[&str] = &[
     "dev.mnt.blk.mnt.scratch",
     "dev.mnt.dev.mnt.scratch",
     "dev.mnt.rootdisk.mnt.scratch",
+    "init.svc.vendor.bluetooth-aidl-yasvara",
+    "init.svc_debug_pid.vendor.bluetooth-aidl-yasvara",
+    "ro.boottime.vendor.bluetooth-aidl-yasvara",
+    "persist.log.tag.vendor.yasvara.vibrator",
 ];
 
 /// Custom-ROM prefixes stripped when normalizing `*.build.flavor`.
@@ -228,6 +237,11 @@ pub const TAG_ATTESTATION_ID_MODEL: u32 = 717;
 pub const TAG_VENDOR_PATCHLEVEL: u32 = 718;
 pub const TAG_BOOT_PATCHLEVEL: u32 = 719;
 pub const TAG_ATTESTATION_ID_SECOND_IMEI: u32 = 723;
+pub const TAG_MODULE_HASH: u32 = 724;
+
+/// KeyMint attestation / keymaster schema versions.
+pub const KEYMINT_VERSION_3: u32 = 300;
+pub const KEYMINT_VERSION_4: u32 = 400;
 
 /// Hard bounds shared across all parsers and Bionic buffers.
 pub const PROP_VALUE_MAX: usize = 92;

@@ -4,7 +4,7 @@
 //! `rkp_ta` - thin Qualcomm KeyMint TA exchange for RKP CSR v2.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::{
         io::{AsRawFd, FromRawFd, RawFd},
         net::UnixListener,
@@ -21,6 +21,13 @@ const DEFAULT_LIBRARY: &str = "/vendor/lib64/libkeymasterdeviceutils.so";
 const ALLOWED_LIB_PREFIX: &str = "/vendor/lib64/";
 const ANDROID_SOCKET_ENV: &str = "ANDROID_SOCKET_yasvara_rkp_ta";
 const SERVE_ACCEPT_TIMEOUT_MS: i32 = 15_000;
+const MAX_SOCKET_LINE_BYTES: usize = 512;
+#[cfg(target_os = "android")]
+const AID_SYSTEM: u32 = 1000;
+#[cfg(target_os = "android")]
+const SOL_SOCKET: i32 = 1;
+#[cfg(target_os = "android")]
+const SO_PEERCRED: i32 = 17;
 const USAGE: &str =
     "usage: rkp_ta --serve-once | rkp_ta --challenge HEX --x HEX --y HEX [--library /vendor/lib64/...]";
 
@@ -147,9 +154,55 @@ struct PollFd {
 
 const POLLIN: i16 = 0x0001;
 
+#[cfg(target_os = "android")]
+#[repr(C)]
+struct UCred {
+    pid: i32,
+    uid: u32,
+    gid: u32,
+}
+
 extern "C" {
     fn listen(sockfd: i32, backlog: i32) -> i32;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    #[cfg(target_os = "android")]
+    fn getsockopt(
+        sockfd: i32,
+        level: i32,
+        optname: i32,
+        optval: *mut core::ffi::c_void,
+        optlen: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "android")]
+fn verify_peer_uid(fd: RawFd) -> Result<(), Failure> {
+    let mut cred = UCred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+    let mut len = core::mem::size_of::<UCred>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_PEERCRED,
+            &mut cred as *mut UCred as *mut core::ffi::c_void,
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != core::mem::size_of::<UCred>() {
+        return Err(Failure::Transport("failed to query SO_PEERCRED".into()));
+    }
+    if cred.uid != AID_SYSTEM {
+        return Err(Failure::Usage(format!(
+            "unauthorized peer uid {}",
+            cred.uid
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "android"))]
+fn verify_peer_uid(_fd: RawFd) -> Result<(), Failure> {
+    Ok(())
 }
 
 fn wait_for_client(fd: RawFd, timeout_ms: i32) -> Result<(), Failure> {
@@ -203,15 +256,24 @@ where
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
-    let mut line = String::new();
-    let read_res = BufReader::new(&stream).read_line(&mut line);
-    let response = match read_res {
-        Ok(0) => Failure::Usage("empty request".into()).to_json(),
-        Ok(_) => match parse_socket_line(&line).and_then(|opts| handler(&opts)) {
-            Ok(json) => json,
-            Err(err) => err.to_json(),
-        },
-        Err(e) => Failure::Transport(format!("read failed: {e}")).to_json(),
+    let response = match verify_peer_uid(stream.as_raw_fd()) {
+        Err(err) => err.to_json(),
+        Ok(()) => {
+            let mut line = String::new();
+            let read_res = BufReader::new((&stream).take((MAX_SOCKET_LINE_BYTES + 1) as u64))
+                .read_line(&mut line);
+            match read_res {
+                Ok(0) => Failure::Usage("empty request".into()).to_json(),
+                Ok(n) if n > MAX_SOCKET_LINE_BYTES => {
+                    Failure::Usage("request line exceeds 512-byte limit".into()).to_json()
+                }
+                Ok(_) => match parse_socket_line(&line).and_then(|opts| handler(&opts)) {
+                    Ok(json) => json,
+                    Err(err) => err.to_json(),
+                },
+                Err(e) => Failure::Transport(format!("read failed: {e}")).to_json(),
+            }
+        }
     };
     let _ = stream.write_all(response.as_bytes());
     let _ = stream.write_all(b"\n");
@@ -413,5 +475,37 @@ mod tests {
         let resp = client.join().unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(resp.trim(), "{\"ok\":true,\"payload_hex\":\"deadbeef\"}");
+    }
+
+    #[test]
+    fn serve_once_rejects_oversized_socket_line() {
+        use std::os::unix::net::UnixStream;
+        let path = std::env::temp_dir().join(format!(
+            "rkp_ta_oversized_{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let client_path = path.clone();
+
+        let client = std::thread::spawn(move || {
+            let mut stream = UnixStream::connect(&client_path).unwrap();
+            let req = format!("{}\n", "a".repeat(MAX_SOCKET_LINE_BYTES + 64));
+            let _ = stream.write_all(req.as_bytes());
+            let _ = stream.flush();
+            let mut resp = String::new();
+            BufReader::new(stream).read_line(&mut resp).unwrap();
+            resp
+        });
+
+        serve_once_listener(&listener, 5_000, |_| {
+            panic!("handler must not run for oversized socket line");
+        })
+        .unwrap();
+
+        let resp = client.join().unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(resp.contains("\"ok\":false"));
+        assert!(resp.contains("512-byte limit"));
     }
 }

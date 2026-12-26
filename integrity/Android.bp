@@ -25,6 +25,9 @@ rust_library_rlib {
     srcs: ["crates/integrity-core/src/lib.rs"],
     edition: "2021",
     no_stdlibs: true,
+    lto: {
+        thin: true,
+    },
     flags: [
         "-C", "opt-level=3",
         "-C", "codegen-units=1",
@@ -82,6 +85,9 @@ rust_library_rlib {
     srcs: ["crates/integrity-bionic/src/lib.rs"],
     edition: "2021",
     no_stdlibs: true,
+    lto: {
+        thin: true,
+    },
     flags: [
         "-C", "opt-level=3",
         "-C", "codegen-units=1",
@@ -227,6 +233,14 @@ rust_binary {
         "-C", "opt-level=z",
         "-C", "codegen-units=1",
     ],
+    target: {
+        android_arm64: {
+            flags: [
+                "-C", "target-cpu=cortex-a720",
+                "-C", "target-feature=+neon,+crc,+lse,+dotprod,+fp16,+i8mm,+bf16,+aes,+sha2,+sha3,-sve,-sve2",
+            ],
+        },
+    },
 }
 
 rust_test_host {

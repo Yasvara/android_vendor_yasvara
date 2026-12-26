@@ -19,11 +19,11 @@ use crate::contract::{
 };
 #[cfg(feature = "alloc")]
 use crate::contract::{
-    PROP_BOOT_DIGEST, TAG_ATTESTATION_ID_BRAND, TAG_ATTESTATION_ID_DEVICE,
+    KEYMINT_VERSION_4, PROP_BOOT_DIGEST, TAG_ATTESTATION_ID_BRAND, TAG_ATTESTATION_ID_DEVICE,
     TAG_ATTESTATION_ID_IMEI, TAG_ATTESTATION_ID_MANUFACTURER, TAG_ATTESTATION_ID_MEID,
     TAG_ATTESTATION_ID_MODEL, TAG_ATTESTATION_ID_PRODUCT, TAG_ATTESTATION_ID_SECOND_IMEI,
-    TAG_ATTESTATION_ID_SERIAL, TAG_BOOT_PATCHLEVEL, TAG_OS_PATCHLEVEL, TAG_OS_VERSION,
-    TAG_VENDOR_PATCHLEVEL,
+    TAG_ATTESTATION_ID_SERIAL, TAG_BOOT_PATCHLEVEL, TAG_MODULE_HASH, TAG_OS_PATCHLEVEL,
+    TAG_OS_VERSION, TAG_VENDOR_PATCHLEVEL,
 };
 #[cfg(feature = "alloc")]
 use crate::digest::is_all_zero;
@@ -375,6 +375,10 @@ pub struct PatchConfig<'a> {
     pub os_patchlevel: Option<u32>,
     pub vendor_patchlevel: Option<u32>,
     pub boot_patchlevel: Option<u32>,
+    /// KeyMint 4.0+ Tag 724 (`moduleHash`): 32-byte SHA-256 of DER `ENCODED_MODULE_INFO`.
+    /// Preserved byte-as-is when hardware emits Tag 724; only injected when
+    /// `attestation_version >= 400` and hardware omitted Tag 724.
+    pub module_hash: Option<&'a [u8]>,
 }
 
 #[cfg(feature = "alloc")]
@@ -498,6 +502,17 @@ pub fn patch_key_description(
             }
         }
     }
+    // KeyMint 4.0+ Tag 724 (moduleHash): preserve hardware-emitted Tag 724 byte-as-is;
+    // inject only when attestationVersion >= 400, hardware omitted it, and a valid 32-byte
+    // SHA-256(ENCODED_MODULE_INFO) is available. Never inject into KeyMint <= 3.0 (300).
+    if attestation_version >= KEYMINT_VERSION_4 {
+        if let Some(mh) = config.module_hash.filter(|h| h.len() == 32 && !is_all_zero(h)) {
+            if !list_has_tag(&hw, TAG_MODULE_HASH)? {
+                let elem = explicit_octet_string(TAG_MODULE_HASH, mh);
+                hw = insert_in_order(hw, TAG_MODULE_HASH, &elem)?;
+            }
+        }
+    }
 
     let mut body = Vec::with_capacity(raw.len() + 64);
     for field in &fields[..6] {
@@ -559,6 +574,18 @@ fn replace_in_list(
         rest = &rest[e.total..];
     }
     Ok(out)
+}
+
+#[cfg(feature = "alloc")]
+fn list_has_tag(mut body: &[u8], target: u32) -> Result<bool, String> {
+    while !body.is_empty() {
+        let e = read_elem(body)?;
+        if context_tag_number(e.tag) == Some(target) {
+            return Ok(true);
+        }
+        body = &body[e.total..];
+    }
+    Ok(false)
 }
 
 #[cfg(feature = "alloc")]
@@ -689,6 +716,7 @@ mod tests {
             os_patchlevel: None,
             vendor_patchlevel: None,
             boot_patchlevel: None,
+            module_hash: None,
         }
     }
 
@@ -973,5 +1001,65 @@ mod tests {
             tlv(&[0x30], &[]), tlv(&[0x30], &root(&root_fields(&[0; 32], &[0x12; 32]))),
         ].concat());
         assert!(patch_key_description(&oversized, &config(&[0x12; 32])).is_err());
+    }
+
+    #[test]
+    fn keymint_v4_module_hash_invariants() {
+        let digest = [0x33; 32];
+        let mh = [0xab; 32];
+        let hw_mh = [0xcd; 32];
+
+        let desc_with_ver = |ver: u32, hw: &[u8]| {
+            tlv(
+                &[0x30],
+                &[
+                    tlv(&[0x02], &der_uint(ver)),
+                    vec![0x0a, 0x01, 1],
+                    tlv(&[0x02], &der_uint(ver)),
+                    vec![0x0a, 0x01, 1],
+                    tlv(&[0x04], b"chal"),
+                    tlv(&[0x04], b""),
+                    tlv(&[0x30], &[]),
+                    tlv(&[0x30], hw),
+                ]
+                .concat(),
+            )
+        };
+
+        // 1. KeyMint 3.0 (300): NEVER inject Tag 724 even when module_hash is provided.
+        let mut base_hw = root(&root_fields(&[0; 32], &digest));
+        base_hw.extend_from_slice(&explicit_integer(TAG_BOOT_PATCHLEVEL, 20261005));
+        let mut cfg = config(&digest);
+        cfg.module_hash = Some(&mh);
+        let v3_patched = patch_key_description(&desc_with_ver(300, &base_hw), &cfg).unwrap();
+        let v3_fields = description_fields(&v3_patched.der);
+        assert_eq!(authorization(v3_fields[7], TAG_MODULE_HASH), None);
+
+        // 2. KeyMint 4.0 (400) missing Tag 724: inject [724] in ascending order after 719.
+        let v4_patched = patch_key_description(&desc_with_ver(400, &base_hw), &cfg).unwrap();
+        let v4_fields = description_fields(&v4_patched.der);
+        assert_eq!(
+            authorization(v4_fields[7], TAG_MODULE_HASH),
+            Some(explicit_octet_string(TAG_MODULE_HASH, &mh).as_slice())
+        );
+
+        // 3. KeyMint 4.0 (400) already having hardware Tag 724: preserve byte-as-is.
+        let mut hw_with_724 = base_hw.clone();
+        hw_with_724.extend_from_slice(&explicit_octet_string(TAG_MODULE_HASH, &hw_mh));
+        let v4_preserved = patch_key_description(&desc_with_ver(400, &hw_with_724), &cfg).unwrap();
+        let v4_pres_fields = description_fields(&v4_preserved.der);
+        assert_eq!(
+            authorization(v4_pres_fields[7], TAG_MODULE_HASH),
+            Some(explicit_octet_string(TAG_MODULE_HASH, &hw_mh).as_slice())
+        );
+
+        // 4. Invalid length or all-zero module_hash must not be injected.
+        let zero = [0u8; 32];
+        cfg.module_hash = Some(&zero);
+        let v4_zero = patch_key_description(&desc_with_ver(400, &base_hw), &cfg).unwrap();
+        assert_eq!(authorization(description_fields(&v4_zero.der)[7], TAG_MODULE_HASH), None);
+        cfg.module_hash = Some(&[0x11; 16]);
+        let v4_short = patch_key_description(&desc_with_ver(400, &base_hw), &cfg).unwrap();
+        assert_eq!(authorization(description_fields(&v4_short.der)[7], TAG_MODULE_HASH), None);
     }
 }

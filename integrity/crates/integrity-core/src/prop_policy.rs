@@ -8,7 +8,7 @@
 use crate::contract::{
     BOOT_STORY, CAMERA_EXEMPT_PREFIXES, COLLECTOR_STORY, HIDDEN_EXACT, HIDDEN_PREFIXES,
     PROP_BOOT_VBMETA_DIGEST, PROP_PIF_PREFIX, PROP_RKP_EXEMPT_PREFIX, PROP_RKP_MANUFACTURER,
-    PUBLIC_YASVARA_PROPS, RKP_MFG_EXEMPT_EXACT, ROM_FLAVOR_PREFIXES,
+    PUBLIC_YASVARA_PROPS, RKP_MFG_EXEMPT_EXACT, RKP_MFG_TARGETS_EXACT, ROM_FLAVOR_PREFIXES,
 };
 
 /// Process role bitmask cached once per PID in Bionic.
@@ -20,6 +20,9 @@ pub const ROLE_RKP_MFG_EXEMPT: i32 = 1 << 2;
 /// `YasvaraSpoofEngine` `!isVending`) while preserving `android-build` user/host alignment
 /// and read access to PIF staging toggles.
 pub const ROLE_VENDING: i32 = 1 << 3;
+/// Opt-in RKP attestation verifier target that aligns `ro.product.manufacturer` with the
+/// installed RKP keybox `ProvisioningInfo.manufacturer`.
+pub const ROLE_RKP_MFG_TARGET: i32 = 1 << 4;
 
 /// One-pass resolution verdict for `__system_property_read_callback` / `__system_property_serial`.
 #[repr(u32)]
@@ -31,22 +34,17 @@ pub enum PropVerdict {
     Overridden = 3,
 }
 
-#[inline]
+#[inline(always)]
 fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a == b
 }
 
-#[inline]
+#[inline(always)]
 fn starts_with(s: &[u8], prefix: &[u8]) -> bool {
     s.len() >= prefix.len() && &s[..prefix.len()] == prefix
 }
 
-#[inline]
-fn ends_with(s: &[u8], suffix: &[u8]) -> bool {
-    s.len() >= suffix.len() && &s[s.len() - suffix.len()..] == suffix
-}
-
-#[inline]
+#[inline(always)]
 fn ends_with_strict(s: &[u8], suffix: &[u8]) -> bool {
     s.len() > suffix.len() && &s[s.len() - suffix.len()..] == suffix
 }
@@ -72,7 +70,7 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// Fast 3-byte prefix filter covering 100% of properties Yasvara ever hides, overrides,
 /// or normalizes (`ro.`, `per`, `ini`, `sys`, `ser`, `ven`, `dev`, `deb`, `yas`).
-#[inline]
+#[inline(always)]
 pub fn may_intercept(name: &[u8]) -> bool {
     if name.len() < 3 {
         return false;
@@ -95,7 +93,13 @@ pub fn cmdline_is_zygote(n: &[u8]) -> bool {
         || bytes_eq(n, b"usap32")
         || bytes_eq(n, b"usap64")
         || bytes_eq(n, b"<pre-initialized>")
-        || ends_with(n, b"_zygote")
+        || bytes_eq(n, b"webview_zygote")
+}
+
+/// Returns true when a `*.build.version.incremental` value is an unnumbered local `eng` build tag.
+#[inline]
+pub fn is_eng_incremental(v: &[u8]) -> bool {
+    bytes_eq(v, b"eng") || (v.len() > 4 && starts_with(v, b"eng."))
 }
 
 pub fn cmdline_is_placeholder(n: &[u8]) -> bool {
@@ -128,6 +132,15 @@ pub fn cmdline_is_rkp_mfg_exempt(n: &[u8]) -> bool {
     false
 }
 
+pub fn cmdline_is_rkp_mfg_target(n: &[u8]) -> bool {
+    for &exact in RKP_MFG_TARGETS_EXACT {
+        if bytes_eq(n, exact.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Classifies an app-UID process cmdline (already truncated at `':'`) into `ROLE_*` bits.
 pub fn classify_app_cmdline(name: &[u8]) -> i32 {
     if name.is_empty() || cmdline_is_zygote(name) || cmdline_is_placeholder(name) {
@@ -142,6 +155,9 @@ pub fn classify_app_cmdline(name: &[u8]) -> i32 {
     }
     if cmdline_is_rkp_mfg_exempt(name) {
         role |= ROLE_RKP_MFG_EXEMPT;
+    }
+    if cmdline_is_rkp_mfg_target(name) {
+        role |= ROLE_RKP_MFG_TARGET;
     }
     role
 }
@@ -181,43 +197,80 @@ pub fn csv_contains_token(csv: &[u8], token: &[u8]) -> bool {
     false
 }
 
+#[inline(always)]
+fn matches_prefix_indices(name: &[u8], indices: &[usize]) -> bool {
+    let mut i = 0;
+    while i < indices.len() {
+        if starts_with(name, HIDDEN_PREFIXES[indices[i]].as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline(always)]
+fn matches_exact_indices(name: &[u8], indices: &[usize]) -> bool {
+    let mut i = 0;
+    while i < indices.len() {
+        if bytes_eq(name, HIDDEN_EXACT[indices[i]].as_bytes()) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn is_hidden_marker(name: &[u8]) -> bool {
-    // O(1) prefix gate: reject ~90% of `ro.*` / `sys.*` / `persist.*` names before scanning tables.
+    // O(1) first-byte + ro.4th-byte bucket dispatch into HIDDEN_PREFIXES / HIDDEN_EXACT
+    // (cuts worst-case comparisons from 36 down to 1..6 on the Bionic hot path).
     if name.len() < 5 {
         return false;
     }
     match name[0] {
         b'r' => {
-            // Only ro.yasvara*, ro.lineage*, ro.cm*, ro.evolution*, ro.boottime.*, ro.modversion, ro.build.selinux
             if name[1] != b'o' || name[2] != b'.' {
                 return false;
             }
             match name[3] {
-                b'y' | b'l' | b'c' | b'e' | b'b' | b'm' => {}
-                _ => return false,
+                b'y' => {
+                    for &pub_prop in PUBLIC_YASVARA_PROPS {
+                        if bytes_eq(name, pub_prop.as_bytes()) {
+                            return false;
+                        }
+                    }
+                    starts_with(name, HIDDEN_PREFIXES[0].as_bytes())
+                }
+                b'l' => starts_with(name, HIDDEN_PREFIXES[1].as_bytes()),
+                b'c' => starts_with(name, HIDDEN_PREFIXES[2].as_bytes()),
+                b'e' => starts_with(name, HIDDEN_PREFIXES[3].as_bytes()),
+                b'm' => bytes_eq(name, HIDDEN_EXACT[0].as_bytes()),
+                b'b' => {
+                    matches_prefix_indices(name, &[13, 16])
+                        || matches_exact_indices(name, &[1, 5, 6, 9, 12, 21])
+                }
+                _ => false,
             }
         }
-        b'p' | b's' | b'i' | b'd' | b'y' => {}
-        _ => return false,
-    }
-    if name[0] == b'r' && name[3] == b'y' {
-        for &pub_prop in PUBLIC_YASVARA_PROPS {
-            if bytes_eq(name, pub_prop.as_bytes()) {
-                return false;
-            }
+        b'p' => {
+            matches_prefix_indices(name, &[4, 5, 6, 7])
+                || matches_exact_indices(name, &[14, 15, 22])
         }
-    }
-    for &prefix in HIDDEN_PREFIXES {
-        if starts_with(name, prefix.as_bytes()) {
-            return true;
+        b'i' => {
+            matches_prefix_indices(name, &[11, 12, 14, 15])
+                || matches_exact_indices(name, &[2, 3, 4, 7, 8, 10, 11, 19, 20])
         }
-    }
-    for &exact in HIDDEN_EXACT {
-        if bytes_eq(name, exact.as_bytes()) {
-            return true;
+        b's' => {
+            starts_with(name, HIDDEN_PREFIXES[8].as_bytes())
+                || bytes_eq(name, HIDDEN_EXACT[13].as_bytes())
         }
+        b'd' => {
+            starts_with(name, HIDDEN_PREFIXES[9].as_bytes())
+                || matches_exact_indices(name, &[16, 17, 18])
+        }
+        b'y' => starts_with(name, HIDDEN_PREFIXES[10].as_bytes()),
+        _ => false,
     }
-    false
 }
 
 pub fn is_product_manufacturer_prop(name: &[u8]) -> bool {
@@ -238,9 +291,21 @@ pub fn is_product_manufacturer_prop(name: &[u8]) -> bool {
     false
 }
 
+#[inline(always)]
+fn find_boot_story_in(name: &[u8], indices: &[usize]) -> Option<usize> {
+    let mut i = 0;
+    while i < indices.len() {
+        let idx = indices[i];
+        if bytes_eq(name, BOOT_STORY[idx].0.as_bytes()) {
+            return Some(idx);
+        }
+        i += 1;
+    }
+    None
+}
+
 pub fn find_boot_story(name: &[u8]) -> Option<usize> {
-    // O(1) prefix gate: BOOT_STORY only contains ro.{boot,vendor,secureboot,crypto}.*,
-    // vendor.{boot,usb}.*, init.svc.adbd, sys.usb.*, persist.{sys,vendor}.usb.*.
+    // O(1) first-byte + ro.4th-byte bucket dispatch into BOOT_STORY (1..4 comparisons max).
     if name.len() < 13 {
         return None;
     }
@@ -250,21 +315,19 @@ pub fn find_boot_story(name: &[u8]) -> Option<usize> {
                 return None;
             }
             match name[3] {
-                b'b' | b'v' | b's' | b'c' => {}
-                _ => return None,
+                b'b' => find_boot_story_in(name, &[0, 3, 6, 7]),
+                b'v' => find_boot_story_in(name, &[1, 4]),
+                b's' => find_boot_story_in(name, &[8]),
+                b'c' => find_boot_story_in(name, &[9]),
+                _ => None,
             }
         }
-        b'v' | b'i' | b's' | b'p' => {}
-        _ => return None,
+        b'v' => find_boot_story_in(name, &[2, 5, 15]),
+        b'i' => find_boot_story_in(name, &[10]),
+        b's' => find_boot_story_in(name, &[11, 12, 13]),
+        b'p' => find_boot_story_in(name, &[14, 16]),
+        _ => None,
     }
-    let mut i = 0;
-    while i < BOOT_STORY.len() {
-        if bytes_eq(name, BOOT_STORY[i].0.as_bytes()) {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }
 
 pub fn boot_story_value_cstr(index: usize) -> Option<&'static [u8]> {
@@ -292,87 +355,137 @@ pub fn find_collector_story_cstr(name: &[u8]) -> Option<&'static [u8]> {
 
 /// Global secure/debug/user-build overrides for `ro.*` properties (caller guarantees `ro.` prefix).
 pub fn build_identity_story_cstr(name: &[u8]) -> Option<&'static [u8]> {
-    if bytes_eq(name, b"ro.secure") || bytes_eq(name, b"ro.adb.secure") {
-        return Some(b"1\0");
+    if name.len() < 9 {
+        return None;
     }
-    if bytes_eq(name, b"ro.debuggable") {
-        return Some(b"0\0");
+    // Last-byte fast reject: every match ends in 'e', 'r', 's', or 't'.
+    match name[name.len() - 1] {
+        b'e' => {
+            if bytes_eq(name, b"ro.secure") || bytes_eq(name, b"ro.adb.secure") {
+                return Some(b"1\0");
+            }
+            if bytes_eq(name, b"ro.debuggable") {
+                return Some(b"0\0");
+            }
+            if ends_with_strict(name, b".build.type") {
+                return Some(b"user\0");
+            }
+            None
+        }
+        b'r' => {
+            if bytes_eq(name, b"ro.build.user") {
+                Some(b"android-build\0")
+            } else {
+                None
+            }
+        }
+        b's' => {
+            if ends_with_strict(name, b".build.tags") {
+                Some(b"release-keys\0")
+            } else {
+                None
+            }
+        }
+        b't' => {
+            if bytes_eq(name, b"ro.build.host") {
+                Some(b"android-build\0")
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
-    if ends_with_strict(name, b".build.type") {
-        return Some(b"user\0");
-    }
-    if ends_with_strict(name, b".build.tags") {
-        return Some(b"release-keys\0");
-    }
-    None
 }
 
 /// Maps a `ro.*` identity property to the NUL-terminated PIF staging property name (collector only).
 pub fn staging_for_identity_cstr(name: &[u8]) -> Option<&'static [u8]> {
-    if bytes_eq(name, b"ro.build.product") {
-        return Some(b"persist.sys.yasvara.pif.device\0");
+    if name.len() < 11 {
+        return None;
     }
-    if bytes_eq(name, b"ro.build.display.id") {
-        return Some(b"persist.sys.yasvara.pif.build_id\0");
-    }
-    // Partition build/version suffixes MUST run before `ro.product.*` so `ro.product.build.*`
-    // is spoofed rather than dropped as an unknown `ro.product.*` field.
-    if ends_with_strict(name, b".build.fingerprint") {
-        return Some(b"persist.sys.yasvara.pif.fingerprint\0");
-    }
-    if ends_with_strict(name, b".build.id") {
-        return Some(b"persist.sys.yasvara.pif.build_id\0");
-    }
-    if ends_with_strict(name, b".security_patch") {
-        return Some(b"persist.sys.yasvara.pif.security_patch\0");
-    }
-    if ends_with_strict(name, b".build.version.incremental") {
-        return Some(b"persist.sys.yasvara.pif.incremental\0");
-    }
-    if ends_with_strict(name, b".build.version.release")
-        || ends_with_strict(name, b".build.version.release_or_codename")
-        || ends_with_strict(name, b".build.version.release_or_preview_display")
-    {
-        return Some(b"persist.sys.yasvara.pif.release\0");
-    }
-    if ends_with_strict(name, b".build.description") {
-        return Some(b"persist.sys.yasvara.pif.description\0");
-    }
-    if ends_with_strict(name, b".build.flavor") {
-        return Some(b"persist.sys.yasvara.pif.flavor\0");
-    }
-    if ends_with_strict(name, b".first_api_level") {
-        return Some(b"persist.sys.yasvara.pif.first_api_level\0");
-    }
-    if ends_with_strict(name, b".api_level") {
-        return Some(b"persist.sys.yasvara.pif.api_level\0");
-    }
-    if starts_with(name, b"ro.product.") {
-        let mut dot = name.len();
-        while dot > 0 {
-            dot -= 1;
-            if name[dot] == b'.' {
-                let field = &name[dot + 1..];
-                if bytes_eq(field, b"manufacturer") {
-                    return Some(b"persist.sys.yasvara.pif.manufacturer\0");
-                }
-                if bytes_eq(field, b"brand") {
-                    return Some(b"persist.sys.yasvara.pif.brand\0");
-                }
-                if bytes_eq(field, b"model") {
-                    return Some(b"persist.sys.yasvara.pif.model\0");
-                }
-                if bytes_eq(field, b"device") {
-                    return Some(b"persist.sys.yasvara.pif.device\0");
-                }
-                if bytes_eq(field, b"name") {
-                    return Some(b"persist.sys.yasvara.pif.name\0");
-                }
-                return None;
+    // Last-byte fast dispatch: rejects non-identity `ro.*` properties in 1 cycle and narrows
+    // every hit to 1..3 suffix checks. Partition build/version suffixes run before `ro.product.*`.
+    match name[name.len() - 1] {
+        b't' => {
+            if ends_with_strict(name, b".build.fingerprint") {
+                return Some(b"persist.sys.yasvara.pif.fingerprint\0");
+            }
+            if bytes_eq(name, b"ro.build.product") {
+                return Some(b"persist.sys.yasvara.pif.device\0");
+            }
+            None
+        }
+        b'd' => {
+            if bytes_eq(name, b"ro.build.display.id") || ends_with_strict(name, b".build.id") {
+                return Some(b"persist.sys.yasvara.pif.build_id\0");
+            }
+            if starts_with(name, b"ro.product.") && ends_with_strict(name, b".brand") {
+                return Some(b"persist.sys.yasvara.pif.brand\0");
+            }
+            None
+        }
+        b'h' => {
+            if ends_with_strict(name, b".security_patch") {
+                Some(b"persist.sys.yasvara.pif.security_patch\0")
+            } else {
+                None
             }
         }
+        b'l' => {
+            if ends_with_strict(name, b".build.version.incremental") {
+                return Some(b"persist.sys.yasvara.pif.incremental\0");
+            }
+            if ends_with_strict(name, b".first_api_level") {
+                return Some(b"persist.sys.yasvara.pif.first_api_level\0");
+            }
+            if ends_with_strict(name, b".api_level") {
+                return Some(b"persist.sys.yasvara.pif.api_level\0");
+            }
+            if starts_with(name, b"ro.product.") && ends_with_strict(name, b".model") {
+                return Some(b"persist.sys.yasvara.pif.model\0");
+            }
+            None
+        }
+        b'e' => {
+            if ends_with_strict(name, b".build.version.release")
+                || ends_with_strict(name, b".build.version.release_or_codename")
+            {
+                return Some(b"persist.sys.yasvara.pif.release\0");
+            }
+            if starts_with(name, b"ro.product.") {
+                if ends_with_strict(name, b".device") {
+                    return Some(b"persist.sys.yasvara.pif.device\0");
+                }
+                if ends_with_strict(name, b".name") {
+                    return Some(b"persist.sys.yasvara.pif.name\0");
+                }
+            }
+            None
+        }
+        b'y' => {
+            if ends_with_strict(name, b".build.version.release_or_preview_display") {
+                Some(b"persist.sys.yasvara.pif.release\0")
+            } else {
+                None
+            }
+        }
+        b'n' => {
+            if ends_with_strict(name, b".build.description") {
+                Some(b"persist.sys.yasvara.pif.description\0")
+            } else {
+                None
+            }
+        }
+        b'r' => {
+            if ends_with_strict(name, b".build.flavor") {
+                return Some(b"persist.sys.yasvara.pif.flavor\0");
+            }
+            if starts_with(name, b"ro.product.") && ends_with_strict(name, b".manufacturer") {
+                return Some(b"persist.sys.yasvara.pif.manufacturer\0");
+            }
+            None
+        }
+        _ => None,
     }
-    None
 }
 
 /// Strips custom-ROM prefixes (`yasvara_`, `lineage_`, `evolution_`) and rewrites
@@ -536,9 +649,11 @@ mod tests {
         }
         for &p in HIDDEN_PREFIXES {
             assert!(may_intercept(p.as_bytes()), "may_intercept missed HIDDEN_PREFIXES entry: {p}");
+            assert!(is_hidden_marker(p.as_bytes()), "is_hidden_marker bucket missed HIDDEN_PREFIXES entry: {p}");
         }
         for &k in HIDDEN_EXACT {
             assert!(may_intercept(k.as_bytes()), "may_intercept missed HIDDEN_EXACT key: {k}");
+            assert!(is_hidden_marker(k.as_bytes()), "is_hidden_marker bucket missed HIDDEN_EXACT key: {k}");
         }
     }
 
@@ -600,7 +715,12 @@ mod tests {
     #[test]
     fn cmdline_roles() {
         assert_eq!(classify_app_cmdline(b"zygote64"), ROLE_NONE);
+        assert_eq!(classify_app_cmdline(b"webview_zygote"), ROLE_NONE);
         assert_eq!(classify_app_cmdline(b"app_process64"), ROLE_NONE);
+        assert_eq!(classify_app_cmdline(b"com.canarabank.mobility_zygote"), ROLE_APP);
+        assert!(is_eng_incremental(b"eng"));
+        assert!(is_eng_incremental(b"eng.user.2026"));
+        assert!(!is_eng_incremental(b"OS4.0.2.0.XOLMIXM"));
         assert_eq!(
             classify_app_cmdline(b"com.google.android.gms.unstable"),
             ROLE_APP | ROLE_COLLECTOR
@@ -614,6 +734,10 @@ mod tests {
             ROLE_APP | ROLE_RKP_MFG_EXEMPT
         );
         assert_eq!(classify_app_cmdline(b"org.yasvara.laras"), ROLE_APP | ROLE_RKP_MFG_EXEMPT);
+        assert_eq!(
+            classify_app_cmdline(b"io.github.vvb2060.keyattestation"),
+            ROLE_APP | ROLE_RKP_MFG_TARGET
+        );
         assert_eq!(classify_app_cmdline(b"com.example.bank"), ROLE_APP);
     }
 }

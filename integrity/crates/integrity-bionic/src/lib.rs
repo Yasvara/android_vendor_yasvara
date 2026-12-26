@@ -13,6 +13,12 @@
 #[cfg(feature = "panic_abort")]
 #[panic_handler]
 fn panic_abort(_info: &core::panic::PanicInfo) -> ! {
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        // Immediate hardware trap instead of spinning 100% CPU inside libc.so.
+        core::arch::asm!("brk #1", options(noreturn));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     loop {
         core::hint::spin_loop();
     }
@@ -34,10 +40,11 @@ use yasvara_integrity_core::prop_policy::{
     assemble_fingerprint, boot_story_value_cstr, build_identity_story_cstr, classify_app_cmdline,
     cmdline_is_collector, cmdline_is_placeholder, cmdline_is_rkp_mfg_exempt, cmdline_is_zygote,
     csv_contains_token, find_boot_story, find_collector_story_cstr, is_boot_digest_prop,
-    is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
-    may_intercept, normalize_build_flavor, parse_fingerprint_product, parse_fingerprint_segments,
+    is_eng_incremental, is_hidden_marker, is_pif_staging, is_product_manufacturer_prop,
+    is_rkp_mfg_staging, may_intercept, normalize_build_flavor, parse_fingerprint_product,
+    parse_fingerprint_segments,
     staging_for_identity_cstr, PropVerdict, ROLE_APP, ROLE_COLLECTOR, ROLE_NONE,
-    ROLE_RKP_MFG_EXEMPT, ROLE_VENDING,
+    ROLE_RKP_MFG_EXEMPT, ROLE_RKP_MFG_TARGET, ROLE_VENDING,
 };
 use yasvara_integrity_core::version::patch_date_to_utc_seconds;
 
@@ -423,7 +430,7 @@ unsafe fn rkp_manufacturer_override(
     size: usize,
     intern: bool,
 ) -> *const c_char {
-    if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) != 0 {
+    if (role & ROLE_RKP_MFG_TARGET) == 0 || (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) != 0 {
         return ptr::null();
     }
     if (flags & FLAG_HAS_RKP_MFG) == 0 || !is_product_manufacturer_prop(name) {
@@ -713,6 +720,23 @@ unsafe fn story_override(
             if let Some(n) = normalize_build_flavor(raw_bytes, &mut scratch[..cap]) {
                 // SAFETY: Caller upholds `buffer`/`size` contract.
                 return unsafe { emit_dynamic(&scratch[..n], buffer, size, intern) };
+            }
+        }
+    }
+    if name.len() > 26 && &name[name.len() - 26..] == b".build.version.incremental" {
+        // SAFETY: `name_ptr` is a valid NUL-terminated `ro.*` property name.
+        let raw_ptr = unsafe { yasvara_prop_raw_get_ro(name_ptr) };
+        if let Some(raw_bytes) = unsafe { cstr_bytes(raw_ptr) } {
+            if is_eng_incremental(raw_bytes) {
+                let fp_ptr = unsafe {
+                    yasvara_prop_raw_get_ro(K_RO_FINGERPRINT_PROP.as_ptr() as *const c_char)
+                };
+                if let Some(fp) = unsafe { cstr_bytes(fp_ptr) } {
+                    if let Some((_, _, inc)) = parse_fingerprint_segments(fp) {
+                        // SAFETY: Caller upholds `buffer`/`size` contract.
+                        return unsafe { emit_dynamic(inc, buffer, size, intern) };
+                    }
+                }
             }
         }
     }
