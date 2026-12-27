@@ -3,14 +3,37 @@
 
 # Ported hardware network buffer tuning & RmNet offload kernel module triggers (from nicmd.rc)
 on boot
-    # Assign core socket buffer thresholds to ceiling values for cellular/RmNet throughput
+    # Assign core socket buffer thresholds & RX backlog ceiling for 5G/RmNet throughput
     write /proc/sys/net/core/rmem_max 16777216
-    write /proc/sys/net/core/wmem_max 8388608
+    write /proc/sys/net/core/wmem_max 16777216
+    write /proc/sys/net/core/netdev_max_backlog 100000
 
     # Ensure RmNet offload/perf/SHS kernel modules are loaded
     setprop persist.vendor.data.shs_ko_load 1
     setprop persist.vendor.data.perf_ko_load 1
     setprop persist.vendor.data.offload_ko_load 1
+
+on property:sys.boot_completed=1
+    # Wake up rmnet_shs multi-core RX steering (matches SM8735 nicmd & DEF_PHY_CPU=1):
+    # - rmnet_ipa0 rx-0 pinned to CPU 1 (0x02)
+    # - rmnet_data0..7 rx-0 steered across CPUs 0,2,3,4,5,6 (0x7d) with RFS flow_cnt=4096
+    write /sys/class/net/rmnet_ipa0/queues/rx-0/rps_cpus 02
+    write /sys/class/net/rmnet_data0/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data0/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data1/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data1/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data2/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data2/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data3/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data3/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data4/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data4/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data5/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data5/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data6/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data6/queues/rx-0/rps_flow_cnt 4096
+    write /sys/class/net/rmnet_data7/queues/rx-0/rps_cpus 7d
+    write /sys/class/net/rmnet_data7/queues/rx-0/rps_flow_cnt 4096
 
 on property:persist.vendor.data.shs_ko_load=1
     exec u:r:vendor_modprobe:s0 -- /vendor/bin/modprobe -a -d /vendor/lib/modules rmnet_shs

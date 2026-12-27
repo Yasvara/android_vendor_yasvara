@@ -8,15 +8,16 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt::Write as _;
-use core::hint::spin_loop;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::fast_mutex::FastMutex;
 use crate::qmi_codecs::{
-    self, QMI_CTRL_IND, QMI_CTRL_RESP, QMI_RESULT_SUCCESS, QMI_WDS_GET_RUNTIME_SETTINGS,
-    QMI_WDS_STOP_NETWORK_INTERFACE, TlvBuilder, WDS_IP_FAMILY_V4, WDS_IP_FAMILY_V6,
+    self, QMI_CTRL_IND, QMI_CTRL_RESP, QMI_DSD_NOTIFY_DATA_SETTINGS, QMI_RESULT_SUCCESS,
+    QMI_WDS_EVENT_REPORT_IND, QMI_WDS_GET_DORMANCY_STATUS, QMI_WDS_GET_RUNTIME_SETTINGS,
+    QMI_WDS_SET_EVENT_REPORT, QMI_WDS_STOP_NETWORK_INTERFACE, TlvBuilder, WDS_IP_FAMILY_V4,
+    WDS_IP_FAMILY_V6,
 };
 use crate::qrtr::{QrtrEndpoint, QrtrSocket, QMI_SVC_DSD, QMI_SVC_WDS, QRTR_PORT_CTRL};
 use crate::rmnet::{self, NetlinkRmnet};
@@ -53,6 +54,9 @@ pub const ANDROID_OEM_PROFILE_ID_BASE: i32 = 1000;
 
 /// AIDL `DataCallFailCause::NONE`.
 pub const DATA_CALL_FAIL_NONE: i32 = 0;
+
+/// AIDL `DataCallFailCause::INSUFFICIENT_RESOURCES` (`0x1A` = 26).
+pub const DATA_CALL_FAIL_INSUFFICIENT_RESOURCES: i32 = 0x1A;
 
 /// AIDL `DataCallFailCause::ERROR_UNSPECIFIED` (`0xFFFF`).
 pub const DATA_CALL_FAIL_ERROR_UNSPECIFIED: i32 = 0xFFFF;
@@ -213,15 +217,82 @@ pub struct ReservedDataCall {
     pub clamped_mtu_v6: i32,
     pub fallback_pkt_handle: u32,
     pub wda_initialized: bool,
+    pub default_epid: u32,
     pub txn_base: u16,
+    pub call_token: u64,
+    pub epoch: u64,
+    pub report_dormancy: bool,
+    pub needs_stale_reclaim: bool,
 }
 
 /// Completed live data call bring-up ready to commit into `NetworkDataEngine`.
 pub struct CompletedDataCall {
     pub cid: i32,
+    pub call_token: u64,
+    pub epoch: u64,
     pub wda_initialized: bool,
     pub wda_negotiated: Option<WdaNegotiatedFormat>,
+    pub default_epid: u32,
     entry: DataCallEntry,
+}
+
+/// Detached data call removed from `NetworkDataEngine` under lock for unlocked
+/// QMI `WDS_STOP_NETWORK_INTERFACE` + Netlink teardown outside `RUNTIME.lock()`.
+pub struct DetachedDataCall {
+    entry: DataCallEntry,
+    pub slot: usize,
+    pub cid: i32,
+    pub mux_bit: u8,
+}
+
+impl core::fmt::Debug for DetachedDataCall {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DetachedDataCall")
+            .field("slot", &self.slot)
+            .field("cid", &self.cid)
+            .field("mux_bit", &self.mux_bit)
+            .finish()
+    }
+}
+
+/// Deferred Netlink address/MTU update computed under lock from async
+/// `WDS_GET_RUNTIME_SETTINGS` and executed outside `RUNTIME.lock()`.
+#[derive(Debug, Clone)]
+pub struct NetlinkAddrUpdate {
+    pub cid: i32,
+    pub call_token: u64,
+    pub mux_id: u8,
+    pub iface_name: String,
+    pub is_v6: bool,
+    pub old_ip4: Option<([u8; 4], u8)>,
+    pub new_ip4: Option<([u8; 4], u8, u32)>,
+    pub old_ip6: Option<([u8; 16], u8)>,
+    pub new_ip6: Option<([u8; 16], u8, u32)>,
+}
+
+/// Blocking Netlink/QMI/socket teardown work produced by a non-blocking WDS poll
+/// event and executed completely outside `RUNTIME.lock()`.
+pub enum WdsDeferredWork {
+    None,
+    TeardownCall(DetachedDataCall),
+    DelSingleAddr {
+        iface_name: String,
+        ip4: Option<([u8; 4], u8)>,
+        ip6: Option<([u8; 16], u8)>,
+        closed_sock: Option<QrtrSocket>,
+    },
+    ApplyNetlink(NetlinkAddrUpdate),
+}
+
+/// Outcome of processing a single readable WDS data-call socket frame.
+pub struct WdsEventOutcome {
+    /// True whenever a datagram was read from the WDS socket (even if it produced no
+    /// observable link-property change), preventing spurious 50ms poll-loop sleeps.
+    pub received: bool,
+    pub notify_slot: Option<usize>,
+    pub deferred: WdsDeferredWork,
+    /// Optional `(slot, dl_kbps, ul_kbps)` decoded from `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)`.
+    pub link_capacity: Option<(usize, i32, i32)>,
 }
 
 /// Android `IRadioNetwork` V3 registration state (`RegState`).
@@ -243,10 +314,17 @@ pub enum RegState {
 pub enum RadioTech {
     #[default]
     Unknown = 0,
-    Gsm = 1,
+    Gprs = 1,
+    Edge = 2,
     Umts = 3,
+    Hsdpa = 9,
+    Hsupa = 10,
+    Hspa = 11,
     Lte = 14,
+    Hspap = 15,
+    Gsm = 16,
     Iwlan = 18,
+    LteCa = 19,
     Nr = 20,
 }
 
@@ -350,43 +428,62 @@ impl Default for RildDataCallNetInfo {
     }
 }
 
-struct SpinLock<T> {
-    locked: AtomicBool,
-    data: UnsafeCell<T>,
+static DATA_CALL_NET_CACHE: FastMutex<[Option<RildDataCallNetInfo>; MAX_DATA_CALLS]> =
+    FastMutex::new([None; MAX_DATA_CALLS]);
+
+static DATA_CALL_FAIL_CAUSE_CACHE: FastMutex<[i32; MAX_SIM_SLOTS]> =
+    FastMutex::new([DATA_CALL_FAIL_NONE; MAX_SIM_SLOTS]);
+
+struct WdaHardwareState {
+    epoch: u32,
+    negotiated: WdaNegotiatedFormat,
+    default_epid: u32,
+    _dpm_sock: Option<QrtrSocket>,
 }
 
-unsafe impl<T: Send> Send for SpinLock<T> {}
-unsafe impl<T: Send> Sync for SpinLock<T> {}
+/// Monotonic epoch bumped atomically on modem SSR or `DEL_SERVER(WDA)` so a stale
+/// in-flight WDA/DPM bring-up can never poison post-SSR hardware state, and `qrtr_thread`
+/// never blocks on dead-modem WDA timeouts.
+static WDA_SSR_EPOCH: AtomicU32 = AtomicU32::new(0);
 
-impl<T> SpinLock<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(value),
-        }
-    }
+/// Single lock protecting BOTH negotiated WDA format and persistent DPM QRTR socket,
+/// eliminating lock-ordering gaps between `WDA_INIT_STATE` and `DPM_CLIENT_SOCK`.
+static WDA_HW_STATE: FastMutex<Option<WdaHardwareState>> = FastMutex::new(None);
 
-    fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while self.locked.load(Ordering::Relaxed) {
-                spin_loop();
-            }
-        }
-        let res = unsafe { f(&mut *self.data.get()) };
-        self.locked.store(false, Ordering::Release);
-        res
-    }
+/// Serializes DSD `switch_dds` / `notify_data_settings` transactions across Binder threads.
+static DDS_LOCK: FastMutex<()> = FastMutex::new(());
+
+/// Atomically invalidates cached WDA/DPM state (callable under `RUNTIME.lock()` with zero blocking)
+/// and returns the new post-SSR epoch value.
+pub fn bump_wda_ssr_epoch() -> u32 {
+    WDA_SSR_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
 }
 
-static DATA_CALL_NET_CACHE: SpinLock<[Option<RildDataCallNetInfo>; MAX_DATA_CALLS]> =
-    SpinLock::new([None; MAX_DATA_CALLS]);
+/// Best-effort non-blocking reset of cached WDA/DPM hardware state older than `ssr_epoch`.
+/// Called **outside** `RUNTIME.lock()` after [`bump_wda_ssr_epoch`] already ran under lock,
+/// so a post-SSR Binder thread that already initialized at `epoch >= ssr_epoch` never has its
+/// live DPM socket destroyed or epoch double-bumped, and `qrtr_thread` never stalls.
+pub fn reset_wda_hardware_state_if_older_than(ssr_epoch: u32) {
+    let dropped = if let Some(mut guard) = WDA_HW_STATE.try_lock() {
+        let is_older = guard
+            .as_ref()
+            .is_some_and(|st| st.epoch != ssr_epoch && ssr_epoch.wrapping_sub(st.epoch) < (u32::MAX / 2));
+        if is_older {
+            guard.take()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    drop(dropped);
+}
 
-static DATA_CALL_FAIL_CAUSE_CACHE: SpinLock<[i32; MAX_SIM_SLOTS]> =
-    SpinLock::new([DATA_CALL_FAIL_NONE; MAX_SIM_SLOTS]);
+/// Convenience standalone reset (bumps epoch and drops any older cached WDA/DPM state).
+pub fn reset_wda_hardware_state_unlocked() {
+    let ep = bump_wda_ssr_epoch();
+    reset_wda_hardware_state_if_older_than(ep);
+}
 
 fn copy_cstr<const N: usize>(s: &str) -> [u8; N] {
     let mut out = [0u8; N];
@@ -555,6 +652,24 @@ mod net_ioctl {
         fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
         fn write(fd: i32, buf: *const c_void, count: usize) -> isize;
         fn usleep(usec: u32) -> i32;
+        #[cfg(target_os = "android")]
+        fn __errno() -> *mut i32;
+        #[cfg(not(target_os = "android"))]
+        fn __errno_location() -> *mut i32;
+    }
+
+    #[inline]
+    fn last_errno() -> i32 {
+        #[cfg(target_os = "android")]
+        unsafe {
+            let p = __errno();
+            if p.is_null() { 5 } else { *p }
+        }
+        #[cfg(not(target_os = "android"))]
+        unsafe {
+            let p = __errno_location();
+            if p.is_null() { 5 } else { *p }
+        }
     }
 
     const O_RDONLY: i32 = 0;
@@ -925,18 +1040,23 @@ mod net_ioctl {
     /// Issues Qualcomm SM8735 `RMNET_IOCTL_EXTENDED_V2` (`0x89FE`) for Egress V2 (`0`)
     /// then Ingress V2 (`1`), matching `Nicm::PhysicalDevice::setDataFormatV2` (`0x17a18c`)
     /// and `include/uapi/linux/msm_rmnet.h:158-289`.
+    ///
+    /// Takes `&mut` slices because the kernel writes back `pipe_setup_status` via
+    /// `copy_to_user` (`0 = SUCCESS, 1 = FAILURE, 2 = EXISTS`), avoiding Rust aliasing UB,
+    /// and returns `(rc_egress, errno_egress, rc_ingress, errno_ingress)`.
     pub fn configure_rmnet_ioctl_v2(
         ifname: &str,
-        egress_params: &[super::RmnetEgressParam],
-        ingress_params: &[super::RmnetIngressParam],
-    ) -> (i32, i32) {
+        egress_params: &mut [super::RmnetEgressParam],
+        ingress_params: &mut [super::RmnetIngressParam],
+    ) -> (i32, i32, i32, i32) {
         let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
         if fd < 0 {
-            return (-1, -1);
+            let e = last_errno();
+            return (-1, e, -1, e);
         }
 
         let mut eg_fmt = super::EgressFormatV2 {
-            egress_param_ptr: egress_params.as_ptr() as u64,
+            egress_param_ptr: egress_params.as_mut_ptr() as u64,
             egress_param_size: core::mem::size_of::<super::RmnetEgressParam>() as u32,
             number_of_eps: egress_params.len() as u32,
         };
@@ -951,9 +1071,10 @@ mod net_ioctl {
             _pad: [0u8; 16],
         };
         let rc_e = unsafe { ioctl_ifr(fd, RMNET_IOCTL_EXTENDED_V2, &mut ifr_eg as *mut IfReqData) };
+        let err_e = if rc_e < 0 { last_errno() } else { 0 };
 
         let mut ing_fmt = super::IngressFormatV2 {
-            ingress_param_ptr: ingress_params.as_ptr() as u64,
+            ingress_param_ptr: ingress_params.as_mut_ptr() as u64,
             ingress_param_size: core::mem::size_of::<super::RmnetIngressParam>() as u32,
             number_of_eps: ingress_params.len() as u32,
         };
@@ -968,9 +1089,10 @@ mod net_ioctl {
             _pad: [0u8; 16],
         };
         let rc_i = unsafe { ioctl_ifr(fd, RMNET_IOCTL_EXTENDED_V2, &mut ifr_ing as *mut IfReqData) };
+        let err_i = if rc_i < 0 { last_errno() } else { 0 };
 
         unsafe { close(fd) };
-        (rc_e, rc_i)
+        (rc_e, err_e, rc_i, err_i)
     }
 
     /// Fallback V1 Qualcomm `RMNET_IOCTL_EXTENDED` (`0x89FD`) `SET_EGRESS_DATA_FORMAT` (`0x0006`) +
@@ -1051,10 +1173,10 @@ mod net_ioctl {
 
     pub fn configure_rmnet_ioctl_v2(
         _ifname: &str,
-        _egress_params: &[super::RmnetEgressParam],
-        _ingress_params: &[super::RmnetIngressParam],
-    ) -> (i32, i32) {
-        (-1, -1)
+        _egress_params: &mut [super::RmnetEgressParam],
+        _ingress_params: &mut [super::RmnetIngressParam],
+    ) -> (i32, i32, i32, i32) {
+        (-1, 38, -1, 38)
     }
 
     pub fn configure_rmnet_ioctl_extended(
@@ -1158,6 +1280,9 @@ pub fn build_rmnet_v2_params(
         int_modc: 1,
     });
     if ll_enabled {
+        // Hardware Low-Latency data pipe (epid=5): use aggressive IRQ moderation
+        // (`int_modt = 4` [400 us], `int_modc = 1` [immediate 1-pkt IRQ]) instead of bulk
+        // `(16, 20)` so gaming/VoIP/DNS/TCP-ACK traffic wakes AP with sub-ms jitter.
         egress.push(RmnetEgressParam {
             egress_ep_type: RMNET_EGRESS_LOW_LAT_DATA,
             pipe_setup_status: 1,
@@ -1165,8 +1290,8 @@ pub fn build_rmnet_v2_params(
             aggr_en: 0,
             ulso_en: 0,
             ipid_min_max_idx: 0,
-            int_modt: 16,
-            int_modc: 20,
+            int_modt: 4,
+            int_modc: 1,
         });
     }
 
@@ -1226,8 +1351,8 @@ pub fn build_rmnet_v2_params(
             agg_byte_limit: 4_096,
             agg_time_limit: 0,
             agg_pkt_limit: 1,
-            int_modt: 16,
-            int_modc: 20,
+            int_modt: 4,
+            int_modc: 1,
             padding: 0,
         });
     }
@@ -1736,12 +1861,13 @@ pub fn resolve_oem_profile_index(profile_id: i32) -> Option<u8> {
 }
 
 /// Maps QMI `verbose_call_end_reason` (`TLV 0x11`: `(cer_type, cer_reason)`) to
-/// exact Android AIDL `DataCallFailCause` (`i32`).
+/// exact Android AIDL `DataCallFailCause` (`i32`), verified 1:1 against stock SM8735
+/// `libqcrilDataModule.so` (`CallEndReason::internalReasonMap` at `0x5972c..0x598f4`).
 ///
 /// - `cer_type == 0x06` (3GPP ESM): maps directly to AIDL `DataCallFailCause`,
 ///   with `{47, 124..=128}` and unknown/unmapped codes mapped to `0xFFFF`.
-/// - `cer_type == 0x02` (Internal): maps `205..=224 -> 2030..=2049` and
-///   `226..=230 -> 2050..=2054`; other internal codes map to `0xFFFF`.
+/// - `cer_type == 0x02` (Internal): maps all Qualcomm internal codes `205..=259`
+///   to exact AIDL `2030..=2071` (`236` `CALL_ALREADY_PRESENT` -> `0xFFFF` as in stock).
 pub fn map_verbose_cer_to_fail_cause(cer_type: u16, cer_reason: u16) -> i32 {
     match cer_type {
         0x06 => match cer_reason {
@@ -1755,6 +1881,23 @@ pub fn map_verbose_cer_to_fail_cause(cer_type: u16, cer_reason: u16) -> i32 {
         0x02 => match cer_reason {
             205..=224 => 2030 + i32::from(cer_reason - 205),
             226..=230 => 2050 + i32::from(cer_reason - 226),
+            231 => 2055, // IP_VERSION_MISMATCH
+            232 => 2056, // DUN_CALL_DISALLOWED
+            234 => 2057, // INTERNAL_EPC_NONEPC_TRANSITION
+            237 => 2058, // INTERFACE_IN_USE
+            239 => 2059, // APN_DISALLOWED_ON_ROAMING
+            240 => 2060, // APN_PARAMETERS_CHANGED
+            242 => 2061, // NULL_APN_DISALLOWED
+            243 => 2062, // THERMAL_MITIGATION
+            245 => 2063, // DATA_SETTINGS_DISABLED
+            246 => 2064, // DATA_ROAMING_SETTINGS_DISABLED
+            247 => 2066, // FORBIDDEN_APN_NAME
+            248 => 2065, // DDS_SWITCHED
+            254 => 2067, // DDS_SWITCH_IN_PROGRESS
+            255 => 2068, // CALL_DISALLOWED_IN_ROAMING
+            257 => 2069, // NON_IP_NOT_SUPPORTED
+            258 => 2070, // PDN_NON_IP_CALL_THROTTLED
+            259 => 2071, // PDN_NON_IP_CALL_DISALLOWED
             _ => DATA_CALL_FAIL_ERROR_UNSPECIFIED,
         },
         _ => DATA_CALL_FAIL_ERROR_UNSPECIFIED,
@@ -1920,7 +2063,14 @@ struct SlotNetworkState {
 
 struct DataCallEntry {
     slot: usize,
+    call_token: u64,
     apn: String,
+    v4_active: i32,
+    v6_active: i32,
+    pending_rt_txn_v4: u16,
+    pending_rt_txn_v6: u16,
+    pending_dorm_txn_v4: u16,
+    pending_dorm_txn_v6: u16,
     record: DataCallRecord,
     wds_ep: Option<QrtrEndpoint>,
     wds_v4_sock: Option<QrtrSocket>,
@@ -1931,13 +2081,39 @@ struct DataCallEntry {
     _gw6_raw: Option<[u8; 16]>,
 }
 
+impl DataCallEntry {
+    /// Consolidates per-family `(v4_active, v6_active)` into Android
+    /// `SetupDataCallResult.active` (`2 = ACTIVE`, `1 = DORMANT`, `0 = INACTIVE`),
+    /// matching stock `CallInfo::calculateConsolidatedActive` (`0x275c80`).
+    #[inline]
+    fn recompute_consolidated_active(&mut self) -> i32 {
+        let consolidated = if self.v4_active == 2 || self.v6_active == 2 {
+            2
+        } else if self.v4_active == 1 || self.v6_active == 1 {
+            1
+        } else {
+            0
+        };
+        self.record.active = consolidated;
+        consolidated
+    }
+}
+
 /// Combined DSDS `IRadioNetwork` V3 and `IRadioData` V3 state engine.
 pub struct NetworkDataEngine {
     slots: [SlotNetworkState; MAX_SIM_SLOTS],
+    slot_epoch: [u64; MAX_SIM_SLOTS],
+    /// Per-mux exclusive ownership / in-flight reference counts for `rmnet_data0..7`.
+    /// Incremented in [`Self::reserve_data_call_slot_ex`], transferred to active calls
+    /// and [`DetachedDataCall`] teardowns, and decremented ONLY when rollback or unlocked
+    /// teardown completes — mathematically preventing concurrent `rmnet_dataN` reuse.
+    mux_in_use: [u8; RMNET_IFACE_COUNT],
     data_calls: [Option<DataCallEntry>; MAX_DATA_CALLS],
     next_pkt_handle: u32,
+    next_call_token: u64,
     pub wda_initialized: bool,
     pub wda_negotiated: Option<WdaNegotiatedFormat>,
+    pub default_epid: u32,
     next_qmi_txn: u16,
 }
 
@@ -1952,12 +2128,129 @@ impl NetworkDataEngine {
     pub fn new() -> Self {
         Self {
             slots: core::array::from_fn(|_| SlotNetworkState::default()),
+            slot_epoch: [0; MAX_SIM_SLOTS],
+            mux_in_use: [0; RMNET_IFACE_COUNT],
             data_calls: core::array::from_fn(|_| None),
             next_pkt_handle: 1,
+            next_call_token: 1,
             wda_initialized: false,
             wda_negotiated: None,
+            default_epid: WDA_IFACE_ID_RMNET_IPA0,
             next_qmi_txn: 1,
         }
+    }
+
+    #[inline]
+    fn alloc_call_token(&mut self) -> u64 {
+        let tok = self.next_call_token;
+        self.next_call_token = self.next_call_token.wrapping_add(1);
+        if self.next_call_token == 0 {
+            self.next_call_token = 1;
+        }
+        tok
+    }
+
+    #[inline]
+    fn mux_id_idx(mux_id: u8) -> Option<usize> {
+        let idx = mux_id.checked_sub(1)? as usize;
+        (idx < RMNET_IFACE_COUNT).then_some(idx)
+    }
+
+    #[inline]
+    fn mux_id_bit(mux_id: u8) -> u8 {
+        match Self::mux_id_idx(mux_id) {
+            Some(idx) => 1u8 << idx,
+            None => 0,
+        }
+    }
+
+    #[inline]
+    fn inc_mux_ref(&mut self, mux_id: u8) {
+        if let Some(idx) = Self::mux_id_idx(mux_id) {
+            self.mux_in_use[idx] = self.mux_in_use[idx].saturating_add(1);
+        }
+    }
+
+    /// Releases a single reference on `mux_id` (`1..=8`) once rollback or unlocked teardown finishes.
+    #[inline]
+    pub fn release_mux_ref(&mut self, mux_id: u8) {
+        if let Some(idx) = Self::mux_id_idx(mux_id) {
+            self.mux_in_use[idx] = self.mux_in_use[idx].saturating_sub(1);
+        }
+    }
+
+    /// Accumulates every set bit in `mux_mask` into a per-mux refcount array so multiple
+    /// teardowns touching the same `mux_id` in one batch never collapse via bitwise OR.
+    #[inline]
+    pub fn add_mux_mask_counts(counts: &mut [u8; RMNET_IFACE_COUNT], mux_mask: u8) {
+        if mux_mask == 0 {
+            return;
+        }
+        for (idx, count) in counts.iter_mut().enumerate() {
+            if (mux_mask & (1u8 << idx)) != 0 {
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+
+    /// Releases the exact per-mux refcounts accumulated in `counts`.
+    pub fn finish_mux_teardown_counts(&mut self, counts: &[u8; RMNET_IFACE_COUNT]) {
+        for (idx, &n) in counts.iter().enumerate() {
+            if n > 0 {
+                self.mux_in_use[idx] = self.mux_in_use[idx].saturating_sub(n);
+            }
+        }
+    }
+
+    /// Releases one reference for every set bit in `mux_mask` (convenience batch release).
+    pub fn finish_mux_teardown(&mut self, mux_mask: u8) {
+        for idx in 0..RMNET_IFACE_COUNT {
+            if (mux_mask & (1u8 << idx)) != 0 {
+                self.mux_in_use[idx] = self.mux_in_use[idx].saturating_sub(1);
+            }
+        }
+    }
+
+    /// Returns a bitmask of muxes with non-zero in-use / tearing-down refcounts (diagnostic/test helper).
+    pub fn mux_tearing_down_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for (idx, &refs) in self.mux_in_use.iter().enumerate() {
+            if refs > 0 {
+                mask |= 1u8 << idx;
+            }
+        }
+        mask
+    }
+
+    /// Returns `true` if `cid` is still committed with matching `call_token`.
+    pub fn is_call_token_active(&self, cid: i32, call_token: u64) -> bool {
+        usize::try_from(cid)
+            .ok()
+            .and_then(|idx| self.data_calls.get(idx))
+            .and_then(|e| e.as_ref())
+            .is_some_and(|e| e.call_token == call_token && e.record.active > 0)
+    }
+
+    /// Probes `/sys/class/net/rmnet_data0..7/flags` **outside** `RUNTIME.lock()` using
+    /// a stack buffer (zero heap allocation) and returns an 8-bit bitmask of links
+    /// currently `IFF_UP`.
+    pub fn probe_rmnet_up_mask() -> u8 {
+        let mut mask = 0u8;
+        let mut name_buf = *b"rmnet_data0";
+        for idx in 0..RMNET_IFACE_COUNT {
+            name_buf[10] = b'0' + (idx as u8);
+            if let Ok(name) = core::str::from_utf8(&name_buf) {
+                if rmnet::iface_is_up(name) {
+                    mask |= 1u8 << idx;
+                }
+            }
+        }
+        mask
+    }
+
+    /// Returns the current epoch counter for `slot` (diagnostic/test helper).
+    pub fn slot_epoch(&self, slot: usize) -> u64 {
+        self.slot_epoch.get(slot).copied().unwrap_or(0)
     }
 
     fn alloc_qmi_txn(&mut self) -> u16 {
@@ -2105,7 +2398,9 @@ impl NetworkDataEngine {
                 net_ioctl::query_rmnet_capabilities("rmnet_ipa0");
 
             // Enable hardware offload features BEFORE SET_EDF_V2/SET_IDF_V2 so `rmnet_ipa.c`
-            // sees `NETIF_F_GRO_HW` (coalescing pipe setup) and UL/DL checksum offload.
+            // sees `NETIF_F_GRO_HW` (coalescing pipe setup), UL/DL checksum offload, and full
+            // ULSO TCP/UDP segmentation offload (`tx-tcp*-segmentation`, `tx-udp-segmentation`,
+            // `tx-generic-segmentation`, matching stock `nicmd` `NetDevice::setHWFeatureFlags`).
             let _ = net_ioctl::set_ethtool_rx_checksum("rmnet_ipa0", true);
             let coal_en = negotiated.ul_agg == WDA_DATA_AGG_QMAP_V5
                 && negotiated.dl_agg == WDA_DATA_AGG_QMAP_V5;
@@ -2117,6 +2412,10 @@ impl NetworkDataEngine {
                         "tx-checksum-ipv4",
                         "tx-checksum-ipv6",
                         "tx-scatter-gather",
+                        "tx-tcp-segmentation",
+                        "tx-tcp6-segmentation",
+                        "tx-udp-segmentation",
+                        "tx-generic-segmentation",
                         "rx-gro-hw",
                     ],
                     true,
@@ -2129,6 +2428,10 @@ impl NetworkDataEngine {
                         "tx-checksum-ipv4",
                         "tx-checksum-ipv6",
                         "tx-scatter-gather",
+                        "tx-tcp-segmentation",
+                        "tx-tcp6-segmentation",
+                        "tx-udp-segmentation",
+                        "tx-generic-segmentation",
                     ],
                     true,
                 )
@@ -2141,16 +2444,29 @@ impl NetworkDataEngine {
             let soc_id = net_ioctl::read_soc_id();
             let soc_id_659 = soc_id == Some(659);
             let ulso_en = sg_support != 0;
-            let (egress_v2, ingress_v2) =
+            let (mut egress_v2, mut ingress_v2) =
                 build_rmnet_v2_params(negotiated, ll_enabled, coal_en, ulso_en, soc_id_659);
-            let (rc_e2, rc_i2) =
-                net_ioctl::configure_rmnet_ioctl_v2("rmnet_ipa0", &egress_v2, &ingress_v2);
+            let (rc_e2, err_e2, rc_i2, err_i2) = net_ioctl::configure_rmnet_ioctl_v2(
+                "rmnet_ipa0",
+                &mut egress_v2,
+                &mut ingress_v2,
+            );
             let (ing_buf, ing_agg) = ingress_v2
                 .first()
                 .map(|p| (p.buff_size, p.agg_byte_limit))
                 .unwrap_or((0, 0));
+            // On SM8735 `rmnet_ipa.c:2322-2328`, re-issuing `SET_IDF_V2` after daemon restart
+            // (without kernel IPA SSR) writes `pipe_setup_status = 2 (IPA_PIPE_SETUP_EXISTS)`
+            // for every pipe and returns `-EPERM (1)` because `wan_rt_table_setup` is already
+            // active. Treat that exact signature as healthy V2 state and skip broken V1 fallback.
+            let idf_already_configured = rc_e2 == 0
+                && rc_i2 != 0
+                && err_i2 == 1
+                && !ingress_v2.is_empty()
+                && ingress_v2.iter().all(|p| p.pipe_setup_status == 2);
+            let v2_ok = (rc_e2 == 0 && rc_i2 == 0) || idf_already_configured;
             crate::ffi::log_rild(&format!(
-                "WDA bringup: rmnet_ipa0 SET_EDF_V2/IDF_V2 (eg_eps={} ing_eps={} buf={} agg_lim={} ll={} ulso={} soc={:?}) rc=({}, {})",
+                "WDA bringup: rmnet_ipa0 SET_EDF_V2/IDF_V2 (eg_eps={} ing_eps={} buf={} agg_lim={} ll={} ulso={} soc={:?}) rc=({}, {}) errno=({}, {}) already_cfg={}",
                 egress_v2.len(),
                 ingress_v2.len(),
                 ing_buf,
@@ -2159,10 +2475,13 @@ impl NetworkDataEngine {
                 ulso_en,
                 soc_id,
                 rc_e2,
-                rc_i2
+                rc_i2,
+                err_e2,
+                err_i2,
+                idf_already_configured
             ));
 
-            if rc_e2 != 0 || rc_i2 != 0 {
+            if !v2_ok {
                 let egress_flags = RMNET_EGRESS_FORMAT_MAP
                     | RMNET_EGRESS_FORMAT_AGGREGATION
                     | RMNET_EGRESS_FORMAT_MUXING
@@ -2181,6 +2500,9 @@ impl NetworkDataEngine {
                     egress_flags, ingress_flags, rc_e, rc_i
                 ));
             }
+
+            // Best-effort RPS pin for physical rmnet_ipa0 (CPU 1 = `02`, matching rmnet_shs DEF_PHY_CPU=1).
+            rmnet::configure_rmnet_ipa0_rps();
 
             // Pre-provision reverse-tethering r_rmnet_data0..3 (mux 18..=21).
             for i in 0..REV_RMNET_IFACE_COUNT {
@@ -2211,24 +2533,36 @@ impl NetworkDataEngine {
     }
 
     /// Runs the full SM8735 DPM + WDA + IPA hardware bring-up sequence (matching `nicmd`
-    /// `NetDeviceManager::modemIS` exact ordering):
+    /// `NetDeviceManager::modemIS` exact ordering), serialized via [`WDA_INIT_STATE`] so
+    /// concurrent `setupDataCall` RPCs (e.g. `internet` + `ims`) never double-open
+    /// `QMI_DPM_OPEN_PORT` or drop each other's live DPM socket:
     /// a) `QMI_DPM_OPEN_PORT (0x0020)` on `QMI_SVC_DPM (0x2F)` with `rmnet_ipa0` default & LL
-    ///    hardware IPA endpoints (kept open on a persistent QRTR client socket).
-    /// b) `WDA_SET_CAPABILITY (0x0030)` (`ep_id = {4, 1}`, `flow_control = 1`, `ssc_m3 = 1`).
+    ///    hardware IPA endpoints (kept open in [`DPM_CLIENT_SOCK`] until SSR).
+    /// b) `WDA_SET_CAPABILITY (0x0030)` (`ep_id = {4, default_epid}`, `flow_control = 1`, `ssc_m3 = 1`).
     /// c) `WDA_SET_DATA_FORMAT (0x0020)` for default EP with response clamping and `9 -> 5` downgrade.
     /// d) `WDA_SET_DATA_FORMAT (0x0020)` for Low-Latency (LL) EP (non-fatal if unsupported).
-    /// e) `WDA_SET_QMAP_SETTINGS (0x002B)` (`ep_id = {4, 1}`, `in_band_flow_control = 1`).
+    /// e) `WDA_SET_QMAP_SETTINGS (0x002B)` (`ep_id = {4, default_epid}`, `in_band_flow_control = 1`).
     /// f) `rmnet_ipa0` (MTU 9216, UP, ethtool `rx-checksum`/`tx-checksum`/`sg`/`rx-gro-hw`,
     ///    `RMNET_IOCTL_SET_LLP_IP` / `SET_EDF` / `SET_IDF` / `OPEN`) + `r_rmnet_data0..3`.
-    fn ensure_wda_initialized_blocking(txn_counter: &mut u16) -> Result<WdaNegotiatedFormat, i32> {
-        static DPM_CLIENT_SOCK: core::sync::atomic::AtomicPtr<QrtrSocket> =
-            core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    fn ensure_wda_initialized_blocking(
+        txn_counter: &mut u16,
+    ) -> Result<(WdaNegotiatedFormat, u32), i32> {
+        let mut hw_guard = WDA_HW_STATE.lock();
+        let cur_epoch = WDA_SSR_EPOCH.load(Ordering::Acquire);
+        if let Some(ref cached) = *hw_guard {
+            if cached.epoch == cur_epoch {
+                return Ok((cached.negotiated, cached.default_epid));
+            }
+            // Stale pre-SSR state: drop old DPM socket before reopening fresh ports.
+            *hw_guard = None;
+        }
 
         // Step (a): Open modem IPA hardware data ports via QMI_DPM_OPEN_PORT (svc 0x2F, msg 0x0020)
         // before WDA_SET_DATA_FORMAT / WDS_BIND_MUX_DATA_PORT / IPA pipe setup.
         let mut dpm_ports: Vec<(u32, u32, u32, u32)> = Vec::new();
         let mut default_epid = WDA_IFACE_ID_RMNET_IPA0;
         let mut ll_epid: Option<u32> = None;
+        let mut dpm_sock_opt: Option<QrtrSocket> = None;
         if let Some((epid, cons_pipe, prod_pipe)) = net_ioctl::get_rmnet_ep_info("rmnet_ipa0", false)
         {
             crate::ffi::log_rild(&format!(
@@ -2282,14 +2616,8 @@ impl NetworkDataEngine {
                             ));
                         }
                     }
-                    // Keep the DPM QRTR client open so the modem does not close the port on DEL_CLIENT.
-                    let raw = alloc::boxed::Box::into_raw(alloc::boxed::Box::new(dpm_sock));
-                    let prev = DPM_CLIENT_SOCK.swap(raw, Ordering::AcqRel);
-                    if !prev.is_null() {
-                        unsafe {
-                            drop(alloc::boxed::Box::from_raw(prev));
-                        }
-                    }
+                    // Keep the DPM QRTR client open inside WDA_HW_STATE until SSR.
+                    dpm_sock_opt = Some(dpm_sock);
                 } else {
                     crate::ffi::log_rild("QMI_SVC_DPM (0x2F) service discovery timed out");
                 }
@@ -2343,7 +2671,18 @@ impl NetworkDataEngine {
         // Step (c): WDA_SET_DATA_FORMAT (0x0020) for default EP (QMAP_V5 = 9, downgrade 9 -> 5 on mismatch)
         let requested_v5 = WdaNegotiatedFormat::default();
         let txn_fmt = Self::alloc_txn_local(txn_counter);
-        let req_fmt = encode_wda_set_data_format(txn_fmt);
+        let req_fmt = encode_wda_set_data_format_ex(
+            txn_fmt,
+            WDA_EP_TYPE_EMBEDDED,
+            default_epid,
+            WDA_DATA_AGG_QMAP_V5,
+            WDA_DATA_AGG_QMAP_V5,
+            WDA_DL_MAX_DATAGRAMS,
+            WDA_DL_MAX_SIZE,
+            WDA_UL_MAX_DATAGRAMS,
+            WDA_UL_MAX_SIZE,
+            Some([1u8, 1u8]),
+        );
         let resp_fmt = Self::send_qmi_and_wait(
             &mut sock,
             ep,
@@ -2380,7 +2719,7 @@ impl NetworkDataEngine {
                 let req_nc = encode_wda_set_data_format_ex(
                     txn_nc,
                     WDA_EP_TYPE_EMBEDDED,
-                    WDA_IFACE_ID_RMNET_IPA0,
+                    default_epid,
                     WDA_DATA_AGG_QMAP_V5,
                     WDA_DATA_AGG_QMAP_V5,
                     WDA_DL_MAX_DATAGRAMS,
@@ -2413,7 +2752,7 @@ impl NetworkDataEngine {
                         let req_fb = encode_wda_set_data_format_ex(
                             txn_fb,
                             WDA_EP_TYPE_EMBEDDED,
-                            WDA_IFACE_ID_RMNET_IPA0,
+                            default_epid,
                             WDA_DATA_AGG_QMAP_V1,
                             WDA_DATA_AGG_QMAP_V1,
                             WDA_DL_MAX_DATAGRAMS,
@@ -2464,7 +2803,7 @@ impl NetworkDataEngine {
 
         // Step (e): WDA_SET_QMAP_SETTINGS (0x002B) (in_band_flow_control = 1)
         let txn_qmap = Self::alloc_txn_local(txn_counter);
-        let req_qmap = encode_wda_set_qmap_settings(txn_qmap);
+        let req_qmap = encode_wda_set_qmap_settings_ep(txn_qmap, default_epid);
         match Self::send_qmi_and_wait(
             &mut sock,
             ep,
@@ -2488,7 +2827,8 @@ impl NetworkDataEngine {
         // Step (f): Configure rmnet_ipa0 (ethtool offload + SET_EDF/SET_IDF + OPEN) and
         // pre-provision reverse-tethering r_rmnet_data0..3 AFTER DPM + WDA negotiation.
         crate::ffi::log_rild(&format!(
-            "WDA negotiated: ul_agg={} dl_agg={} dl_max_sz={} dl_max_pkts={} ul_max_sz={} ul_max_pkts={}",
+            "WDA negotiated: epid={} ul_agg={} dl_agg={} dl_max_sz={} dl_max_pkts={} ul_max_sz={} ul_max_pkts={}",
+            default_epid,
             negotiated.ul_agg,
             negotiated.dl_agg,
             negotiated.dl_max_size,
@@ -2498,7 +2838,20 @@ impl NetworkDataEngine {
         ));
         Self::configure_rmnet_ipa_hardware_blocking(&negotiated, ll_enabled);
 
-        Ok(negotiated)
+        // If SSR fired while WDA/DPM bring-up ran, discard the stale socket rather than
+        // caching it for post-SSR callers.
+        if WDA_SSR_EPOCH.load(Ordering::Acquire) != cur_epoch {
+            drop(dpm_sock_opt);
+            return Err(ETIMEDOUT);
+        }
+
+        *hw_guard = Some(WdaHardwareState {
+            epoch: cur_epoch,
+            negotiated,
+            default_epid,
+            _dpm_sock: dpm_sock_opt,
+        });
+        Ok((negotiated, default_epid))
     }
 
     /// Ensures SM8735 WDA + IPA hardware bring-up has completed (once at boot and again after SSR).
@@ -2507,9 +2860,10 @@ impl NetworkDataEngine {
             return Ok(());
         }
         let mut txn_c = self.alloc_qmi_txn();
-        let negotiated = Self::ensure_wda_initialized_blocking(&mut txn_c)?;
+        let (negotiated, epid) = Self::ensure_wda_initialized_blocking(&mut txn_c)?;
         self.next_qmi_txn = txn_c;
         self.wda_negotiated = Some(negotiated);
+        self.default_epid = epid;
         self.wda_initialized = true;
         Ok(())
     }
@@ -2686,18 +3040,20 @@ impl NetworkDataEngine {
         sock: &mut QrtrSocket,
         wds_ep: QrtrEndpoint,
         slot: usize,
+        default_epid: u32,
         mux_id: u8,
+        report_dormancy: bool,
         params: &DataCallParams<'_>,
         resolved: &ResolvedProfile,
         ipv6: bool,
     ) -> Result<(u32, WdsRuntimeSettings), i32> {
-        // 1. 0x00A2 BIND_MUX_DATA_PORT (ep_type=4 EMBEDDED, iface_id=1 rmnet_ipa0, mux_id=1..8)
+        // 1. 0x00A2 BIND_MUX_DATA_PORT (ep_type=4 EMBEDDED, iface_id=default_epid, mux_id=1..8)
         // Must run before BIND_SUBSCRIPTION on a clean WDS client socket.
         let txn_mux = Self::alloc_txn_local(txn_counter);
         let req_mux = qmi_codecs::encode_wds_bind_mux_port(
             txn_mux,
             WDA_EP_TYPE_EMBEDDED,
-            WDA_IFACE_ID_RMNET_IPA0,
+            default_epid,
             mux_id,
         );
         let resp_mux = Self::send_qmi_and_wait(
@@ -2786,6 +3142,19 @@ impl NetworkDataEngine {
                 crate::ffi::log_rild("WDS_INDICATION_REGISTER (0x0003) returned non-fatal error");
             }
         }
+
+        // 4b. 0x0001 WDS_SET_EVENT_REPORT (TLV 0x13 = report_dormancy_status) matching
+        // stock WDSCallModemEndPoint::updateLinkStateChangeReport (0x2369dc).
+        let txn_evt = Self::alloc_txn_local(txn_counter);
+        let req_evt = qmi_codecs::encode_wds_set_event_report(txn_evt, report_dormancy);
+        let _ = Self::send_qmi_and_wait(
+            sock,
+            wds_ep,
+            &req_evt,
+            QMI_WDS_SET_EVENT_REPORT,
+            txn_evt,
+            QMI_WAIT_TIMEOUT_MS,
+        );
 
         // 5. 0x0020 START_NETWORK_INTERFACE (12s timeout)
         let ip_fam = if ipv6 {
@@ -3015,11 +3384,12 @@ impl NetworkDataEngine {
 
     /// Switches the Default Data Subscription (DDS) to `target_slot` (`0` or `1`) via
     /// `QMI_SVC_DSD (0x2A)`: `DSD_BIND_SUBSCRIPTION (0x0027)` + `DSD_SWITCH_DDS (0x004E)`
-    /// (`TLV 0x01 = target_slot + 1`, `TLV 0x10 = 0`).
+    /// (`TLV 0x01 = target_slot + 1`, `TLV 0x10 = 0`), serialized via [`DDS_LOCK`].
     pub fn switch_dds(&mut self, target_slot: u8) -> Result<(), i32> {
         if usize::from(target_slot) >= MAX_SIM_SLOTS {
             return Err(EINVAL);
         }
+        let _dds_guard = DDS_LOCK.lock();
         let mut sock = QrtrSocket::open()?;
         let Some(dsd_ep) = Self::discover_service(&mut sock, QMI_SVC_DSD, QRTR_LOOKUP_TIMEOUT_MS)
         else {
@@ -3059,41 +3429,385 @@ impl NetworkDataEngine {
         Ok(())
     }
 
-    /// Full Subsystem Restart (SSR) cleanup: tears down all active `DataCallRecord`s,
-    /// deletes their `rmnet_dataN` links via Netlink, closes all WDS sockets, and
-    /// resets `wda_initialized = false` so WDA+IPA re-initializes on modem recovery.
-    pub fn cleanup_on_ssr(&mut self) {
-        let mut nl_opt = NetlinkRmnet::open().ok();
+    /// Notifies modem QMI DSD of user mobile-data (`TLV 0x10`) and/or data-roaming
+    /// (`TLV 0x11`) switch changes via `QMI_DSD_NOTIFY_DATA_SETTINGS` (`0x0034`),
+    /// matching stock `DSDModemEndPoint::setIsDataEnabled`/`setIsDataRoamingEnabled`.
+    /// Executes completely outside `RUNTIME.lock()`, serialized via [`DDS_LOCK`], using
+    /// the already-discovered `dsd_ep` (zero redundant 500ms QRTR lookup stall).
+    pub fn notify_dsd_data_settings_blocking(
+        slot: usize,
+        dsd_ep: QrtrEndpoint,
+        data_enabled: Option<bool>,
+        roaming_enabled: Option<bool>,
+    ) -> Result<(), i32> {
+        if slot >= MAX_SIM_SLOTS {
+            return Err(EINVAL);
+        }
+        let _dds_guard = DDS_LOCK.lock();
+        let mut sock = QrtrSocket::open()?;
+
+        let subs_id = (slot as u32) + 1;
+        let req_bind = encode_dsd_bind_subscription(1, subs_id);
+        let resp_bind = Self::send_qmi_and_wait(
+            &mut sock,
+            dsd_ep,
+            &req_bind,
+            QMI_DSD_BIND_SUBSCRIPTION,
+            1,
+            QMI_WAIT_TIMEOUT_MS,
+        )?;
+        if !Self::qmi_result_ok_or_no_effect(&resp_bind) {
+            return Err(5);
+        }
+
+        let req_notify =
+            qmi_codecs::encode_dsd_notify_data_settings(2, data_enabled, roaming_enabled);
+        let resp_notify = Self::send_qmi_and_wait(
+            &mut sock,
+            dsd_ep,
+            &req_notify,
+            QMI_DSD_NOTIFY_DATA_SETTINGS,
+            2,
+            QMI_WAIT_TIMEOUT_MS,
+        )?;
+        if !Self::qmi_result_ok_or_no_effect(&resp_notify) {
+            return Err(5);
+        }
+        Ok(())
+    }
+
+    /// Detaches all committed data calls for unlocked SSR teardown, increments every slot
+    /// epoch (invalidating any in-flight `setupDataCall`), and resets WDA/fail-cause state
+    /// with **zero** syscalls under `RUNTIME.lock()`.
+    ///
+    /// Note: uncommitted in-flight placeholders (`active == 0 && wds_ep.is_none()`) are
+    /// removed from `data_calls` without releasing their `mux_in_use` refcount; the owning
+    /// bring-up thread retains exclusive ownership of that mux until it finishes rollback or
+    /// aborted-commit teardown.
+    pub fn take_all_data_calls_for_ssr(&mut self) -> Vec<DetachedDataCall> {
+        let mut detached = Vec::new();
+        for slot in 0..MAX_SIM_SLOTS {
+            self.slot_epoch[slot] = self.slot_epoch[slot].wrapping_add(1);
+            self.slots[slot].last_fail_cause = DATA_CALL_FAIL_NONE;
+            store_slot_fail_cause(slot, DATA_CALL_FAIL_NONE);
+        }
         for cid_idx in 0..MAX_DATA_CALLS {
             if let Some(entry) = self.data_calls[cid_idx].take() {
                 clear_net_info(entry.record.cid);
-                if let (Some(ifindex), Some(ref mut nl)) =
-                    (rmnet::iface_index(&entry.record.iface_name), nl_opt.as_mut())
-                {
-                    if let Some(ip4) = entry.ip4_raw {
-                        let _ = nl.del_addr_v4(ifindex, ip4, entry.record.prefix_v4);
-                    }
-                    if let Some(ip6) = entry.ip6_raw {
-                        let _ = nl.del_addr_v6(ifindex, ip6, entry.record.prefix_v6);
-                    }
-                    let _ = nl.delete_rmnet_link(ifindex);
+                if entry.record.active > 0 || entry.wds_ep.is_some() {
+                    let mux_bit = Self::mux_id_bit(entry.record.mux_id);
+                    detached.push(DetachedDataCall {
+                        slot: entry.slot,
+                        cid: entry.record.cid,
+                        mux_bit,
+                        entry,
+                    });
                 }
-                // Drop closes entry.wds_v4_sock and entry.wds_v6_sock cleanly without blocking on dead modem.
-                drop(entry);
             }
         }
         self.wda_initialized = false;
         self.wda_negotiated = None;
-        for slot in 0..MAX_SIM_SLOTS {
-            self.slots[slot].last_fail_cause = DATA_CALL_FAIL_NONE;
-            store_slot_fail_cause(slot, DATA_CALL_FAIL_NONE);
+        detached
+    }
+
+    /// Detaches all committed data calls belonging to `slot` (used on Binder client death,
+    /// `setResponseFunctions` rebind, and `setRadioPower(off)`), increments `slot_epoch[slot]`
+    /// to reject any concurrent in-flight `setupDataCall`, and preserves `mux_in_use` refcounts
+    /// for in-flight placeholders until their owning threads complete rollback/abort teardown.
+    pub fn take_slot_data_calls(&mut self, slot: usize) -> Vec<DetachedDataCall> {
+        let mut detached = Vec::new();
+        if slot >= MAX_SIM_SLOTS {
+            return detached;
+        }
+        self.slot_epoch[slot] = self.slot_epoch[slot].wrapping_add(1);
+        for cid_idx in 0..MAX_DATA_CALLS {
+            let matches_slot = self.data_calls[cid_idx]
+                .as_ref()
+                .is_some_and(|e| e.slot == slot);
+            if !matches_slot {
+                continue;
+            }
+            if let Some(entry) = self.data_calls[cid_idx].take() {
+                clear_net_info(entry.record.cid);
+                if entry.record.active > 0 || entry.wds_ep.is_some() {
+                    let mux_bit = Self::mux_id_bit(entry.record.mux_id);
+                    detached.push(DetachedDataCall {
+                        slot: entry.slot,
+                        cid: entry.record.cid,
+                        mux_bit,
+                        entry,
+                    });
+                }
+            }
+        }
+        detached
+    }
+
+    /// Detaches a single committed data call `cid` (optionally verifying `expected_slot`)
+    /// for unlocked teardown outside `RUNTIME.lock()`.
+    ///
+    /// If `cid` holds an uncommitted placeholder (`active == 0 && wds_ep.is_none()`),
+    /// invalidates the placeholder so the in-flight bring-up aborts on commit while keeping
+    /// its exclusive `mux_in_use` refcount intact, and returns `None`.
+    pub fn take_data_call(
+        &mut self,
+        cid: i32,
+        expected_slot: Option<usize>,
+    ) -> Option<DetachedDataCall> {
+        let idx = usize::try_from(cid).ok()?;
+        let entry_ref = self.data_calls.get(idx)?.as_ref()?;
+        if let Some(exp) = expected_slot {
+            if entry_ref.slot != exp {
+                return None;
+            }
+        }
+        let entry = self.data_calls[idx].take()?;
+        clear_net_info(cid);
+        if entry.record.active == 0 && entry.wds_ep.is_none() {
+            return None;
+        }
+        let mux_bit = Self::mux_id_bit(entry.record.mux_id);
+        Some(DetachedDataCall {
+            slot: entry.slot,
+            cid,
+            mux_bit,
+            entry,
+        })
+    }
+
+    /// Detaches a single data call only if its `call_token` still matches (race-free stale cleanup).
+    pub fn take_data_call_by_token(
+        &mut self,
+        cid: i32,
+        call_token: u64,
+    ) -> Option<DetachedDataCall> {
+        let idx = usize::try_from(cid).ok()?;
+        if self.data_calls.get(idx)?.as_ref()?.call_token != call_token {
+            return None;
+        }
+        self.take_data_call(cid, None)
+    }
+
+    /// Looks up any existing committed (`active > 0`) data call on `slot` matching `apn`
+    /// (case-insensitive) and reports whether its active IP family matches `protocol`
+    /// (`0 = IP`, `1 = IPV6`, `2+ = IPV4V6`).
+    /// Returns `(cid, call_token, iface_name, has_live_wds, proto_compatible)`.
+    pub fn find_active_call_for_apn_with_compat(
+        &self,
+        slot: usize,
+        apn: &str,
+        protocol: i32,
+    ) -> Option<(i32, u64, String, bool, bool)> {
+        if slot >= MAX_SIM_SLOTS || apn.is_empty() {
+            return None;
+        }
+        for entry in self.data_calls.iter().flatten() {
+            if entry.slot == slot
+                && entry.record.active > 0
+                && entry.apn.eq_ignore_ascii_case(apn)
+            {
+                let proto_ok = match protocol {
+                    0 => entry.v4_active > 0,
+                    1 => entry.v6_active > 0,
+                    _ => entry.v4_active > 0 || entry.v6_active > 0,
+                };
+                return Some((
+                    entry.record.cid,
+                    entry.call_token,
+                    entry.record.iface_name.clone(),
+                    entry.wds_ep.is_some(),
+                    proto_ok,
+                ));
+            }
+        }
+        None
+    }
+
+    /// Looks up an existing committed (`active > 0`) data call on `slot` matching `apn`
+    /// (case-insensitive) and compatible with requested `protocol` (`0 = IP`, `1 = IPV6`,
+    /// `2+ = IPV4V6`). Returns `(cid, call_token, iface_name, has_live_wds)`.
+    pub fn find_active_call_for_apn(
+        &self,
+        slot: usize,
+        apn: &str,
+        protocol: i32,
+    ) -> Option<(i32, u64, String, bool)> {
+        let (cid, tok, iface, live, compat) =
+            self.find_active_call_for_apn_with_compat(slot, apn, protocol)?;
+        compat.then_some((cid, tok, iface, live))
+    }
+
+    /// Executes blocking QMI + Netlink teardown for a detached data call **completely outside**
+    /// `RUNTIME.lock()`, returning `detached.mux_bit` to pass to [`Self::finish_mux_teardown`].
+    ///
+    /// - Normal teardown (`is_ssr == false`): sends `WDS_STOP_NETWORK_INTERFACE` (`0x0021`),
+    ///   deletes ephemeral profile (`0x0029`), and reuses `rmnet_dataN` via
+    ///   [`NetlinkRmnet::teardown_rmnet_iface`] (flush addrs + `IFF_DOWN`, **zero** `RTM_DELLINK`
+    ///   RCU stalls).
+    /// - SSR teardown (`is_ssr == true`): skips QMI STOP on the dead modem, closes WDS sockets,
+    ///   and issues `RTM_DELLINK` (matching stock `libnicm_internal.so` `modemOOS`).
+    pub fn teardown_detached_call_blocking(mut detached: DetachedDataCall, is_ssr: bool) -> u8 {
+        let mux_bit = detached.mux_bit;
+        let entry = &mut detached.entry;
+        let mut txn_c: u16 = 0x7000u16.wrapping_add((detached.cid as u16) & 0x0FFF);
+        if txn_c == 0 {
+            txn_c = 1;
+        }
+
+        if !is_ssr {
+            if let Some(wds_ep) = entry.wds_ep {
+                if entry.record.pkt_data_handle != 0 {
+                    if let Some(ref mut s4) = entry.wds_v4_sock {
+                        let txn = Self::alloc_txn_local(&mut txn_c);
+                        let req = qmi_codecs::encode_wds_stop_network_iface(
+                            txn,
+                            entry.record.pkt_data_handle,
+                        );
+                        let _ = Self::send_qmi_and_wait(
+                            s4,
+                            wds_ep,
+                            &req,
+                            QMI_WDS_STOP_NETWORK_INTERFACE,
+                            txn,
+                            QMI_WAIT_TIMEOUT_MS,
+                        );
+                    }
+                }
+                if entry.record.pkt_data_handle_v6 != 0 {
+                    if let Some(ref mut s6) = entry.wds_v6_sock {
+                        let txn = Self::alloc_txn_local(&mut txn_c);
+                        let req = qmi_codecs::encode_wds_stop_network_iface(
+                            txn,
+                            entry.record.pkt_data_handle_v6,
+                        );
+                        let _ = Self::send_qmi_and_wait(
+                            s6,
+                            wds_ep,
+                            &req,
+                            QMI_WDS_STOP_NETWORK_INTERFACE,
+                            txn,
+                            QMI_WAIT_TIMEOUT_MS,
+                        );
+                    }
+                }
+                if let Some(eph_idx) = entry.record.ephemeral_profile_idx {
+                    if let Some(ref mut s) = entry
+                        .wds_v4_sock
+                        .as_mut()
+                        .or(entry.wds_v6_sock.as_mut())
+                    {
+                        Self::delete_ephemeral_profile_blocking(&mut txn_c, s, wds_ep, eph_idx);
+                    } else if let Ok(mut s) = QrtrSocket::open() {
+                        Self::delete_ephemeral_profile_blocking(&mut txn_c, &mut s, wds_ep, eph_idx);
+                    }
+                }
+            }
+        }
+
+        if entry.record.active > 0 || entry.wds_ep.is_some() || is_ssr {
+            if let (Some(ifindex), Ok(mut nl)) =
+                (rmnet::iface_index(&entry.record.iface_name), NetlinkRmnet::open())
+            {
+                let ip4 = entry.ip4_raw.map(|ip| (ip, entry.record.prefix_v4));
+                let ip6 = entry.ip6_raw.map(|ip| (ip, entry.record.prefix_v6));
+                if is_ssr {
+                    if let Some((addr, pfx)) = ip4 {
+                        let _ = nl.del_addr_v4(ifindex, addr, pfx);
+                    }
+                    if let Some((addr, pfx)) = ip6 {
+                        let _ = nl.del_addr_v6(ifindex, addr, pfx);
+                    }
+                    let _ = nl.delete_rmnet_link(ifindex);
+                } else {
+                    nl.teardown_rmnet_iface(ifindex, ip4, ip6);
+                }
+            }
+        }
+
+        // Explicitly drop sockets outside RUNTIME.lock().
+        drop(detached);
+        mux_bit
+    }
+
+    /// Executes deferred Netlink / QMI / socket teardown work returned by
+    /// [`Self::handle_wds_socket_event`] completely outside `RUNTIME.lock()`.
+    /// `is_active_fn` verifies `(cid, call_token)` is still committed before applying
+    /// `ApplyNetlink` (preventing zombie IPs on a concurrently deactivated call).
+    /// Returns any `mux_bit` mask to release via [`Self::finish_mux_teardown`].
+    pub fn execute_wds_deferred_work_blocking(
+        work: WdsDeferredWork,
+        is_active_fn: impl FnOnce(i32, u64) -> bool,
+    ) -> u8 {
+        match work {
+            WdsDeferredWork::None => 0,
+            WdsDeferredWork::TeardownCall(detached) => {
+                Self::teardown_detached_call_blocking(detached, false)
+            }
+            WdsDeferredWork::DelSingleAddr {
+                iface_name,
+                ip4,
+                ip6,
+                closed_sock,
+            } => {
+                drop(closed_sock);
+                if let (Some(ifindex), Ok(mut nl)) =
+                    (rmnet::iface_index(&iface_name), NetlinkRmnet::open())
+                {
+                    if let Some((addr, pfx)) = ip4 {
+                        let _ = nl.del_addr_v4(ifindex, addr, pfx);
+                    }
+                    if let Some((addr, pfx)) = ip6 {
+                        let _ = nl.del_addr_v6(ifindex, addr, pfx);
+                    }
+                }
+                0
+            }
+            WdsDeferredWork::ApplyNetlink(upd) => {
+                let mux_bit = Self::mux_id_bit(upd.mux_id);
+                if is_active_fn(upd.cid, upd.call_token) {
+                    if let (Some(ifindex), Ok(mut nl)) =
+                        (rmnet::iface_index(&upd.iface_name), NetlinkRmnet::open())
+                    {
+                        if !upd.is_v6 {
+                            if let Some((old, old_pfx)) = upd.old_ip4 {
+                                let _ = nl.del_addr_v4(ifindex, old, old_pfx);
+                            }
+                            if let Some((new, pfx, mtu)) = upd.new_ip4 {
+                                let _ = nl.bring_up_v4(ifindex, new, pfx, mtu);
+                            }
+                        } else {
+                            if let Some((old, old_pfx)) = upd.old_ip6 {
+                                let _ = nl.del_addr_v6(ifindex, old, old_pfx);
+                            }
+                            if let Some((new, pfx, mtu)) = upd.new_ip6 {
+                                let _ = nl.bring_up_v6(ifindex, new, pfx, mtu);
+                            }
+                        }
+                    }
+                }
+                mux_bit
+            }
         }
     }
 
-    /// Returns `(cid, ip_family, fd)` for every active per-call WDS QRTR socket
-    /// (`ip_family`: `4` = IPv4, `6` = IPv6) so the daemon's poll loop can monitor
-    /// unsolicited `WDS_PKT_SRVC_STATUS_IND` (`0x0022`) and `WDS_EXTENDED_IP_CONFIG_IND` (`0x008C`).
-    pub fn active_wds_fds(&self) -> Vec<(usize, u8, i32)> {
+    /// Full Subsystem Restart (SSR) cleanup convenience method (tears down all calls
+    /// and resets WDA/DPM state). Production FFI splits [`Self::take_all_data_calls_for_ssr`]
+    /// under lock and [`Self::teardown_detached_call_blocking`] + [`reset_wda_hardware_state_unlocked`]
+    /// outside `RUNTIME.lock()`.
+    pub fn cleanup_on_ssr(&mut self) {
+        let detached = self.take_all_data_calls_for_ssr();
+        let mut counts = [0u8; RMNET_IFACE_COUNT];
+        for d in detached {
+            Self::add_mux_mask_counts(&mut counts, Self::teardown_detached_call_blocking(d, true));
+        }
+        self.finish_mux_teardown_counts(&counts);
+        reset_wda_hardware_state_unlocked();
+    }
+
+    /// Returns `(cid_idx, call_token, ip_family, fd)` for every active per-call WDS QRTR
+    /// socket (`ip_family`: `4` = IPv4, `6` = IPv6). Including `call_token` prevents FD-reuse
+    /// ABA races when a call is deactivated concurrently with `poll(2)`.
+    pub fn active_wds_fds(&self) -> Vec<(usize, u64, u8, i32)> {
         let mut out = Vec::new();
         for (cid_idx, slot_entry) in self.data_calls.iter().enumerate() {
             let Some(entry) = slot_entry.as_ref() else {
@@ -3102,27 +3816,212 @@ impl NetworkDataEngine {
             if let Some(ref s4) = entry.wds_v4_sock {
                 let fd = s4.fd();
                 if fd >= 0 {
-                    out.push((cid_idx, WDS_IP_FAMILY_V4, fd));
+                    out.push((cid_idx, entry.call_token, WDS_IP_FAMILY_V4, fd));
                 }
             }
             if let Some(ref s6) = entry.wds_v6_sock {
                 let fd = s6.fd();
                 if fd >= 0 {
-                    out.push((cid_idx, WDS_IP_FAMILY_V6, fd));
+                    out.push((cid_idx, entry.call_token, WDS_IP_FAMILY_V6, fd));
                 }
             }
         }
         out
     }
 
-    /// Applies updated `WdsRuntimeSettings` to a single IP family (`is_v6`) of `entry`,
-    /// updating Netlink if IP/MTU changed. Returns `true` if any observable LinkProperty changed.
-    fn apply_runtime_settings_update(
+    /// Sends per-call `WDS_SET_EVENT_REPORT` (`0x0001`, `TLV 0x13`) and (when `enable` is
+    /// true) `WDS_GET_DORMANCY_STATUS` (`0x0030`) on all active calls of `slot` using single
+    /// non-blocking `MSG_DONTWAIT` `sendto` while the sockets are verified alive under lock
+    /// (zero raw-FD-after-unlock ABA and zero `POLLOUT` stall).
+    ///
+    /// Matches stock `DataModule::handleSetIndicationFilter` (`0x1e09ec`) ->
+    /// `CallManager::updateLinkStateChangeReport` (`0x29d0f8`) ->
+    /// `WDSCallModemEndPoint::updateLinkStateChangeReport` (`0x2369dc`).
+    pub fn apply_wds_dormancy_for_slot_nonblocking(&mut self, slot: usize, enable: bool) {
+        if slot >= MAX_SIM_SLOTS {
+            return;
+        }
+        let mut next_txn = self.next_qmi_txn;
+        for entry in self.data_calls.iter_mut().flatten() {
+            if entry.slot != slot || entry.record.active == 0 {
+                continue;
+            }
+            let Some(wds_ep) = entry.wds_ep else {
+                continue;
+            };
+            if let Some(ref s4) = entry.wds_v4_sock {
+                let fd = s4.fd();
+                if fd >= 0 {
+                    let t_evt = Self::alloc_txn_local(&mut next_txn);
+                    let req_evt = qmi_codecs::encode_wds_set_event_report(t_evt, enable);
+                    let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_evt);
+                    if enable {
+                        let t_get = Self::alloc_txn_local(&mut next_txn);
+                        entry.pending_dorm_txn_v4 = t_get;
+                        let req_get = qmi_codecs::encode_wds_get_dormancy_status(t_get);
+                        let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_get);
+                    }
+                }
+            }
+            if let Some(ref s6) = entry.wds_v6_sock {
+                let fd = s6.fd();
+                if fd >= 0 {
+                    let t_evt = Self::alloc_txn_local(&mut next_txn);
+                    let req_evt = qmi_codecs::encode_wds_set_event_report(t_evt, enable);
+                    let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_evt);
+                    if enable {
+                        let t_get = Self::alloc_txn_local(&mut next_txn);
+                        entry.pending_dorm_txn_v6 = t_get;
+                        let req_get = qmi_codecs::encode_wds_get_dormancy_status(t_get);
+                        let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_get);
+                    }
+                }
+            }
+        }
+        self.next_qmi_txn = next_txn;
+    }
+
+    /// Sends a single non-blocking `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` query on the
+    /// primary active data call of `slot` (preferring non-IMS internet PDNs) so Android
+    /// receives real-time modem `LinkCapacityEstimate` indications.
+    pub fn poll_channel_rate_for_slot_nonblocking(&mut self, slot: usize) -> bool {
+        if slot >= MAX_SIM_SLOTS {
+            return false;
+        }
+        let mut best: Option<(i32, QrtrEndpoint)> = None;
+        for entry in self.data_calls.iter().flatten() {
+            if entry.slot != slot || entry.record.active != 2 {
+                continue;
+            }
+            let Some(ep) = entry.wds_ep else {
+                continue;
+            };
+            let fd_opt = entry
+                .wds_v4_sock
+                .as_ref()
+                .map(|s| s.fd())
+                .filter(|&f| f >= 0)
+                .or_else(|| {
+                    entry
+                        .wds_v6_sock
+                        .as_ref()
+                        .map(|s| s.fd())
+                        .filter(|&f| f >= 0)
+                });
+            let Some(fd) = fd_opt else {
+                continue;
+            };
+            let is_ims = entry.apn.eq_ignore_ascii_case("ims")
+                || entry.apn.eq_ignore_ascii_case("sos");
+            if !is_ims {
+                best = Some((fd, ep));
+                break;
+            }
+            if best.is_none() {
+                best = Some((fd, ep));
+            }
+        }
+        let Some((fd, ep)) = best else {
+            return false;
+        };
+        let txn = self.alloc_qmi_txn();
+        let req = qmi_codecs::encode_wds_get_current_channel_rate(txn);
+        crate::qrtr::send_qmi_nonblocking_fd(fd, ep, &req).is_ok()
+    }
+
+    /// Returns `(slot, cid, iface_name)` for every active, non-dormant (`active == 2`)
+    /// non-IMS data call so the silent data-stall watchdog can sample kernel `rx_packets`/`tx_packets`.
+    pub fn active_default_ifaces(&self) -> Vec<(usize, i32, String)> {
+        let mut out = Vec::new();
+        for entry in self.data_calls.iter().flatten() {
+            if entry.record.active != 2 || entry.record.iface_name.is_empty() {
+                continue;
+            }
+            if entry.apn.eq_ignore_ascii_case("ims")
+                || entry.apn.eq_ignore_ascii_case("sos")
+            {
+                continue;
+            }
+            out.push((entry.slot, entry.record.cid, entry.record.iface_name.clone()));
+        }
+        out
+    }
+
+    /// Proactive silent-stall bearer probe: issues non-blocking `GET_RUNTIME_SETTINGS (0x002D)`,
+    /// `GET_DORMANCY_STATUS (0x0030)`, and `GET_CURRENT_CHANNEL_RATE (0x0023)` on the active
+    /// WDS sockets of `(slot, cid)` so silent PGW IP/MTU changes or stuck dormancy are detected
+    /// and refreshed within seconds instead of waiting 45–60s for Android's recovery timer.
+    pub fn kick_stall_recovery_for_call_nonblocking(&mut self, slot: usize, cid: i32) -> bool {
+        let Ok(cid_idx) = usize::try_from(cid) else {
+            return false;
+        };
+        let mut next_txn = self.next_qmi_txn;
+        let mut sent = false;
+        if let Some(Some(entry)) = self.data_calls.get_mut(cid_idx) {
+            if entry.slot == slot && entry.record.active > 0 {
+                if let Some(wds_ep) = entry.wds_ep {
+                    if let Some(ref s4) = entry.wds_v4_sock {
+                        let fd = s4.fd();
+                        if fd >= 0 {
+                            let t_rt = Self::alloc_txn_local(&mut next_txn);
+                            entry.pending_rt_txn_v4 = t_rt;
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                fd,
+                                wds_ep,
+                                &qmi_codecs::encode_wds_get_runtime_settings(t_rt),
+                            );
+                            let t_dorm = Self::alloc_txn_local(&mut next_txn);
+                            entry.pending_dorm_txn_v4 = t_dorm;
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                fd,
+                                wds_ep,
+                                &qmi_codecs::encode_wds_get_dormancy_status(t_dorm),
+                            );
+                            let t_rate = Self::alloc_txn_local(&mut next_txn);
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                fd,
+                                wds_ep,
+                                &qmi_codecs::encode_wds_get_current_channel_rate(t_rate),
+                            );
+                            sent = true;
+                        }
+                    }
+                    if let Some(ref s6) = entry.wds_v6_sock {
+                        let fd = s6.fd();
+                        if fd >= 0 {
+                            let t_rt = Self::alloc_txn_local(&mut next_txn);
+                            entry.pending_rt_txn_v6 = t_rt;
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                fd,
+                                wds_ep,
+                                &qmi_codecs::encode_wds_get_runtime_settings(t_rt),
+                            );
+                            let t_dorm = Self::alloc_txn_local(&mut next_txn);
+                            entry.pending_dorm_txn_v6 = t_dorm;
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                fd,
+                                wds_ep,
+                                &qmi_codecs::encode_wds_get_dormancy_status(t_dorm),
+                            );
+                            sent = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.next_qmi_txn = next_txn;
+        sent
+    }
+
+    /// Updates in-memory `DataCallEntry` fields from `WdsRuntimeSettings` (pure in-memory,
+    /// zero Netlink syscalls) and returns `(changed, optional_netlink_update)`.
+    fn apply_runtime_settings_in_memory(
         entry: &mut DataCallEntry,
         is_v6: bool,
         rt: &WdsRuntimeSettings,
-    ) -> bool {
+    ) -> (bool, Option<NetlinkAddrUpdate>) {
         let mut changed = false;
+        let mut netlink_changed = false;
         let old_ip4 = entry.ip4_raw;
         let old_pfx4 = entry.record.prefix_v4;
         let old_ip6 = entry.ip6_raw;
@@ -3136,6 +4035,7 @@ impl NetworkDataEngine {
                     entry.record.prefix_v4 = rt.ipv4_prefix;
                     entry.record.ipv4_addr = new_str;
                     changed = true;
+                    netlink_changed = true;
                 }
             }
             if let Some(gw) = rt.ipv4_gw {
@@ -3162,25 +4062,7 @@ impl NetworkDataEngine {
                     if entry.record.mtu_v4 != new_mtu {
                         entry.record.mtu_v4 = new_mtu;
                         changed = true;
-                    }
-                }
-            }
-            if changed {
-                if let (Some(ifindex), Ok(mut nl)) =
-                    (rmnet::iface_index(&entry.record.iface_name), NetlinkRmnet::open())
-                {
-                    if let (Some(old), Some(new)) = (old_ip4, entry.ip4_raw) {
-                        if old != new || old_pfx4 != entry.record.prefix_v4 {
-                            let _ = nl.del_addr_v4(ifindex, old, old_pfx4);
-                        }
-                    }
-                    if let Some(ip4) = entry.ip4_raw {
-                        let _ = nl.bring_up_v4(
-                            ifindex,
-                            ip4,
-                            entry.record.prefix_v4,
-                            entry.record.mtu_v4.max(0) as u32,
-                        );
+                        netlink_changed = true;
                     }
                 }
             }
@@ -3192,6 +4074,7 @@ impl NetworkDataEngine {
                     entry.record.prefix_v6 = pfx;
                     entry.record.ipv6_addr = new_str;
                     changed = true;
+                    netlink_changed = true;
                 }
             }
             if let Some((gw, _)) = rt.ipv6_gw {
@@ -3218,25 +4101,7 @@ impl NetworkDataEngine {
                     if entry.record.mtu_v6 != new_mtu {
                         entry.record.mtu_v6 = new_mtu;
                         changed = true;
-                    }
-                }
-            }
-            if changed {
-                if let (Some(ifindex), Ok(mut nl)) =
-                    (rmnet::iface_index(&entry.record.iface_name), NetlinkRmnet::open())
-                {
-                    if let (Some(old), Some(new)) = (old_ip6, entry.ip6_raw) {
-                        if old != new || old_pfx6 != entry.record.prefix_v6 {
-                            let _ = nl.del_addr_v6(ifindex, old, old_pfx6);
-                        }
-                    }
-                    if let Some(ip6) = entry.ip6_raw {
-                        let _ = nl.bring_up_v6(
-                            ifindex,
-                            ip6,
-                            entry.record.prefix_v6,
-                            entry.record.mtu_v6.max(0) as u32,
-                        );
+                        netlink_changed = true;
                     }
                 }
             }
@@ -3245,231 +4110,445 @@ impl NetworkDataEngine {
         if changed {
             cache_net_info(&entry.record);
         }
-        changed
+
+        let nl_upd = if netlink_changed {
+            if !is_v6 {
+                let del_old = match (old_ip4, entry.ip4_raw) {
+                    (Some(old), Some(new)) if old != new || old_pfx4 != entry.record.prefix_v4 => {
+                        Some((old, old_pfx4))
+                    }
+                    _ => None,
+                };
+                Some(NetlinkAddrUpdate {
+                    cid: entry.record.cid,
+                    call_token: entry.call_token,
+                    mux_id: entry.record.mux_id,
+                    iface_name: entry.record.iface_name.clone(),
+                    is_v6: false,
+                    old_ip4: del_old,
+                    new_ip4: entry.ip4_raw.map(|ip| {
+                        (ip, entry.record.prefix_v4, entry.record.mtu_v4.max(0) as u32)
+                    }),
+                    old_ip6: None,
+                    new_ip6: None,
+                })
+            } else {
+                let del_old = match (old_ip6, entry.ip6_raw) {
+                    (Some(old), Some(new)) if old != new || old_pfx6 != entry.record.prefix_v6 => {
+                        Some((old, old_pfx6))
+                    }
+                    _ => None,
+                };
+                Some(NetlinkAddrUpdate {
+                    cid: entry.record.cid,
+                    call_token: entry.call_token,
+                    mux_id: entry.record.mux_id,
+                    iface_name: entry.record.iface_name.clone(),
+                    is_v6: true,
+                    old_ip4: None,
+                    new_ip4: None,
+                    old_ip6: del_old,
+                    new_ip6: entry.ip6_raw.map(|ip| {
+                        (ip, entry.record.prefix_v6, entry.record.mtu_v6.max(0) as u32)
+                    }),
+                })
+            }
+        } else {
+            None
+        };
+
+        (changed, nl_upd)
     }
 
-    /// Processes a readable per-call WDS QRTR socket (`fd`), handling unsolicited
-    /// `WDS_PKT_SRVC_STATUS_IND` (`0x0022`) and `WDS_EXTENDED_IP_CONFIG_IND` (`0x008C`).
+    /// Processes a single decoded QMI frame received on a per-call WDS socket (`cid_idx`,
+    /// `call_token`, `is_v6`). Completely **non-blocking** — never runs Netlink or blocking
+    /// QMI waits under `RUNTIME.lock()`.
     ///
-    /// Returns `true` if `dataCallListChanged` should be emitted to Android Telephony.
-    pub fn handle_wds_socket_readable(&mut self, fd: i32) -> bool {
-        let mut target: Option<(usize, bool)> = None;
-        for (cid_idx, slot_entry) in self.data_calls.iter().enumerate() {
-            let Some(entry) = slot_entry.as_ref() else {
-                continue;
-            };
-            if entry.wds_v4_sock.as_ref().is_some_and(|s| s.fd() == fd) {
-                target = Some((cid_idx, false));
-                break;
-            }
-            if entry.wds_v6_sock.as_ref().is_some_and(|s| s.fd() == fd) {
-                target = Some((cid_idx, true));
-                break;
+    /// Handles:
+    /// - `QMI_WDS_PKT_SRVC_STATUS_IND (0x0022)`: `DISCONNECTED (1)`, `CONNECTED (2)` +
+    ///   `reconfig=1` (dispatches async `GET_RUNTIME_SETTINGS`), `SUSPENDED (3)` (dormant)
+    /// - `QMI_WDS_EVENT_REPORT_IND (0x0001)`: `TLV 0x18`/`0x2E` dormancy (`1=DORMANT, 2=ACTIVE`)
+    /// - `QMI_WDS_EXTENDED_IP_CONFIG_IND (0x008C)`: dispatches async `GET_RUNTIME_SETTINGS`
+    /// - `QMI_WDS_GET_RUNTIME_SETTINGS (0x002D)` response: updates in-memory IP/DNS/MTU +
+    ///   returns `WdsDeferredWork::ApplyNetlink`
+    /// - `QMI_WDS_GET_DORMANCY_STATUS (0x0030)` response: updates per-family dormancy & consolidated `active`
+    pub fn handle_wds_frame_for_call(
+        &mut self,
+        cid_idx: usize,
+        call_token: u64,
+        is_v6: bool,
+        frame: &[u8],
+    ) -> WdsEventOutcome {
+        let none = WdsEventOutcome {
+            received: true,
+            notify_slot: None,
+            deferred: WdsDeferredWork::None,
+            link_capacity: None,
+        };
+        let Some((hdr, payload)) = qmi_codecs::decode_frame(frame) else {
+            return none;
+        };
+        let Some(entry_ref) = self.data_calls.get(cid_idx).and_then(|e| e.as_ref()) else {
+            return none;
+        };
+        if entry_ref.call_token != call_token {
+            return none;
+        }
+
+        if hdr.ctrl_flags == QMI_CTRL_RESP {
+            match hdr.msg_id {
+                QMI_WDS_GET_RUNTIME_SETTINGS => {
+                    let (changed, slot, nl_upd) = {
+                        let Some(entry) = self.data_calls[cid_idx].as_mut() else {
+                            return none;
+                        };
+                        let expected_txn = if is_v6 {
+                            entry.pending_rt_txn_v6
+                        } else {
+                            entry.pending_rt_txn_v4
+                        };
+                        if expected_txn == 0 || hdr.txn_id != expected_txn {
+                            return none;
+                        }
+                        if is_v6 {
+                            entry.pending_rt_txn_v6 = 0;
+                        } else {
+                            entry.pending_rt_txn_v4 = 0;
+                        }
+                        if let Some((res, _)) = qmi_codecs::parse_qmi_result(payload) {
+                            if res != QMI_RESULT_SUCCESS {
+                                return none;
+                            }
+                        }
+                        let rt = decode_wds_runtime_settings(payload);
+                        let slot = entry.slot;
+                        let (changed, nl_upd) =
+                            Self::apply_runtime_settings_in_memory(entry, is_v6, &rt);
+                        (changed, slot, nl_upd)
+                    };
+                    if let Some(ref upd) = nl_upd {
+                        self.inc_mux_ref(upd.mux_id);
+                    }
+                    return WdsEventOutcome {
+                        received: true,
+                        notify_slot: changed.then_some(slot),
+                        deferred: match nl_upd {
+                            Some(upd) => WdsDeferredWork::ApplyNetlink(upd),
+                            None => WdsDeferredWork::None,
+                        },
+                        link_capacity: None,
+                    };
+                }
+                qmi_codecs::QMI_WDS_GET_CURRENT_CHANNEL_RATE => {
+                    let Some(rate) = qmi_codecs::decode_wds_current_channel_rate(payload) else {
+                        return none;
+                    };
+                    let Some(entry) = self.data_calls[cid_idx].as_ref() else {
+                        return none;
+                    };
+                    return WdsEventOutcome {
+                        received: true,
+                        notify_slot: None,
+                        deferred: WdsDeferredWork::None,
+                        link_capacity: Some((entry.slot, rate.dl_kbps(), rate.ul_kbps())),
+                    };
+                }
+                QMI_WDS_GET_DORMANCY_STATUS => {
+                    let Some(dorm_raw) = qmi_codecs::decode_wds_get_dormancy_status(payload) else {
+                        return none;
+                    };
+                    let Some(entry) = self.data_calls[cid_idx].as_mut() else {
+                        return none;
+                    };
+                    let expected_txn = if is_v6 {
+                        entry.pending_dorm_txn_v6
+                    } else {
+                        entry.pending_dorm_txn_v4
+                    };
+                    if expected_txn != 0 && hdr.txn_id != expected_txn {
+                        return none;
+                    }
+                    if is_v6 {
+                        entry.pending_dorm_txn_v6 = 0;
+                    } else {
+                        entry.pending_dorm_txn_v4 = 0;
+                    }
+                    let fam_active = if dorm_raw == 2 { 2 } else { 1 };
+                    let prev = entry.record.active;
+                    if is_v6 {
+                        if entry.v6_active > 0 {
+                            entry.v6_active = fam_active;
+                        }
+                    } else if entry.v4_active > 0 {
+                        entry.v4_active = fam_active;
+                    }
+                    let now_active = entry.recompute_consolidated_active();
+                    return WdsEventOutcome {
+                        received: true,
+                        notify_slot: (now_active != prev).then_some(entry.slot),
+                        deferred: WdsDeferredWork::None,
+                        link_capacity: None,
+                    };
+                }
+                _ => return none,
             }
         }
-        let Some((cid_idx, is_v6)) = target else {
-            return false;
-        };
 
-        let mut buf = [0u8; QRTR_RX_BUF_SIZE];
-        let (len, src) = {
-            let Some(entry) = self.data_calls[cid_idx].as_mut() else {
-                return false;
-            };
-            let sock = if is_v6 {
-                entry.wds_v6_sock.as_mut()
-            } else {
-                entry.wds_v4_sock.as_mut()
-            };
-            let Some(sock) = sock else {
-                return false;
-            };
-            match sock.recv_nonblocking(&mut buf) {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
-        };
-
-        if src.sq_port == QRTR_PORT_CTRL {
-            return false;
-        }
-        let Some((hdr, payload)) = qmi_codecs::decode_frame(&buf[..len]) else {
-            return false;
-        };
         if hdr.ctrl_flags != QMI_CTRL_IND {
-            return false;
+            return none;
         }
 
         match hdr.msg_id {
+            QMI_WDS_EVENT_REPORT_IND => {
+                let Some(dorm_raw) = qmi_codecs::decode_wds_event_report_dormancy(payload) else {
+                    return none;
+                };
+                let Some(entry) = self.data_calls[cid_idx].as_mut() else {
+                    return none;
+                };
+                let fam_active = if dorm_raw == 2 { 2 } else { 1 };
+                let prev = entry.record.active;
+                if is_v6 {
+                    if entry.v6_active > 0 {
+                        entry.v6_active = fam_active;
+                    }
+                } else if entry.v4_active > 0 {
+                    entry.v4_active = fam_active;
+                }
+                let now_active = entry.recompute_consolidated_active();
+                WdsEventOutcome {
+                    received: true,
+                    notify_slot: (now_active != prev).then_some(entry.slot),
+                    deferred: WdsDeferredWork::None,
+                    link_capacity: None,
+                }
+            }
             QMI_WDS_PKT_SRVC_STATUS_IND => {
                 let Some(st_tlv) = qmi_codecs::find_tlv(payload, 0x01) else {
-                    return false;
+                    return none;
                 };
                 if st_tlv.is_empty() {
-                    return false;
+                    return none;
                 }
                 let status = st_tlv[0];
                 let reconfig = st_tlv.get(1).copied().unwrap_or(0);
 
+                // CONNECTED + reconfig_required=1: fire single non-blocking MSG_DONTWAIT
+                // GET_RUNTIME_SETTINGS while socket is verified alive under lock; response
+                // arrives asynchronously on next poll wakeup (zero ABA, zero lock stall).
                 if status == 2 && reconfig == 1 {
                     let txn_rt = self.alloc_qmi_txn();
                     let req_rt = qmi_codecs::encode_wds_get_runtime_settings(txn_rt);
-                    let rt_opt = {
-                        let Some(entry) = self.data_calls[cid_idx].as_mut() else {
-                            return false;
-                        };
-                        let Some(wds_ep) = entry.wds_ep else {
-                            return false;
-                        };
-                        let sock = if is_v6 {
-                            entry.wds_v6_sock.as_mut()
-                        } else {
-                            entry.wds_v4_sock.as_mut()
-                        };
-                        sock.and_then(|s| {
-                            Self::send_qmi_and_wait(
-                                s,
-                                wds_ep,
-                                &req_rt,
-                                QMI_WDS_GET_RUNTIME_SETTINGS,
-                                txn_rt,
-                                QMI_WAIT_TIMEOUT_MS,
-                            )
-                            .ok()
-                            .map(|p| decode_wds_runtime_settings(&p))
-                        })
-                    };
-                    if let Some(rt) = rt_opt {
-                        if let Some(entry) = self.data_calls[cid_idx].as_mut() {
-                            Self::apply_runtime_settings_update(entry, is_v6, &rt);
-                            cache_net_info(&entry.record);
-                            return true;
+                    if let Some(entry) = self.data_calls[cid_idx].as_mut() {
+                        if let Some(wds_ep) = entry.wds_ep {
+                            let fd_opt = if is_v6 {
+                                entry.pending_rt_txn_v6 = txn_rt;
+                                entry.wds_v6_sock.as_ref().map(|s| s.fd()).filter(|&fd| fd >= 0)
+                            } else {
+                                entry.pending_rt_txn_v4 = txn_rt;
+                                entry.wds_v4_sock.as_ref().map(|s| s.fd()).filter(|&fd| fd >= 0)
+                            };
+                            if let Some(fd) = fd_opt {
+                                let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_rt);
+                            }
                         }
                     }
-                    return false;
+                    return none;
                 }
 
+                // CONNECTED (2, reconfig=0) or SUSPENDED/DORMANT (3): update consolidated active.
+                if status == 2 || status == 3 {
+                    let fam_active = if status == 2 { 2 } else { 1 };
+                    let Some(entry) = self.data_calls[cid_idx].as_mut() else {
+                        return none;
+                    };
+                    let prev = entry.record.active;
+                    if is_v6 {
+                        if entry.record.pkt_data_handle_v6 != 0 {
+                            entry.v6_active = fam_active;
+                        }
+                    } else if entry.record.pkt_data_handle != 0 {
+                        entry.v4_active = fam_active;
+                    }
+                    let now_active = entry.recompute_consolidated_active();
+                    return WdsEventOutcome {
+                        received: true,
+                        notify_slot: (now_active != prev).then_some(entry.slot),
+                        deferred: WdsDeferredWork::None,
+                        link_capacity: None,
+                    };
+                }
+
+                // DISCONNECTED (1): detach full call or single IP family for unlocked teardown.
                 if status == 1 {
                     let fail_cause = extract_wds_fail_cause(payload);
                     let mut tear_down_all = false;
                     let mut entry_slot = 0usize;
+                    let mut single_del = WdsDeferredWork::None;
 
                     if let Some(entry) = self.data_calls[cid_idx].as_mut() {
                         entry_slot = entry.slot;
                         entry.record.fail_cause = fail_cause;
                         if is_v6 {
-                            entry.wds_v6_sock = None;
+                            let closed_sock = entry.wds_v6_sock.take();
                             entry.record.pkt_data_handle_v6 = 0;
-                            if let (Some(ip6), Some(ifindex), Ok(mut nl)) = (
-                                entry.ip6_raw.take(),
-                                rmnet::iface_index(&entry.record.iface_name),
-                                NetlinkRmnet::open(),
-                            ) {
-                                let _ = nl.del_addr_v6(ifindex, ip6, entry.record.prefix_v6);
-                            }
+                            entry.v6_active = 0;
+                            entry.pending_rt_txn_v6 = 0;
+                            entry.pending_dorm_txn_v6 = 0;
+                            let ip6_del = entry.ip6_raw.take().map(|a| (a, entry.record.prefix_v6));
                             entry.record.ipv6_addr.clear();
                             entry.record.gateway_v6.clear();
                             entry.record.dns_v6.clear();
+                            entry.record.pcscf_v6.clear();
                             entry.record.prefix_v6 = 0;
                             entry.record.mtu_v6 = 0;
-                        } else {
-                            entry.wds_v4_sock = None;
-                            entry.record.pkt_data_handle = 0;
-                            if let (Some(ip4), Some(ifindex), Ok(mut nl)) = (
-                                entry.ip4_raw.take(),
-                                rmnet::iface_index(&entry.record.iface_name),
-                                NetlinkRmnet::open(),
-                            ) {
-                                let _ = nl.del_addr_v4(ifindex, ip4, entry.record.prefix_v4);
+                            if entry.record.pkt_data_handle == 0 {
+                                entry.wds_v6_sock = closed_sock;
+                                tear_down_all = true;
+                            } else {
+                                entry.recompute_consolidated_active();
+                                cache_net_info(&entry.record);
+                                single_del = WdsDeferredWork::DelSingleAddr {
+                                    iface_name: entry.record.iface_name.clone(),
+                                    ip4: None,
+                                    ip6: ip6_del,
+                                    closed_sock,
+                                };
                             }
+                        } else {
+                            let closed_sock = entry.wds_v4_sock.take();
+                            entry.record.pkt_data_handle = 0;
+                            entry.v4_active = 0;
+                            entry.pending_rt_txn_v4 = 0;
+                            entry.pending_dorm_txn_v4 = 0;
+                            let ip4_del = entry.ip4_raw.take().map(|a| (a, entry.record.prefix_v4));
                             entry.record.ipv4_addr.clear();
                             entry.record.gateway_v4.clear();
                             entry.record.dns_v4.clear();
+                            entry.record.pcscf_v4.clear();
                             entry.record.prefix_v4 = 0;
                             entry.record.mtu_v4 = 0;
-                        }
-
-                        if entry.record.pkt_data_handle == 0
-                            && entry.record.pkt_data_handle_v6 == 0
-                        {
-                            tear_down_all = true;
-                        } else {
-                            cache_net_info(&entry.record);
+                            if entry.record.pkt_data_handle_v6 == 0 {
+                                entry.wds_v4_sock = closed_sock;
+                                tear_down_all = true;
+                            } else {
+                                entry.recompute_consolidated_active();
+                                cache_net_info(&entry.record);
+                                single_del = WdsDeferredWork::DelSingleAddr {
+                                    iface_name: entry.record.iface_name.clone(),
+                                    ip4: ip4_del,
+                                    ip6: None,
+                                    closed_sock,
+                                };
+                            }
                         }
                     }
 
                     self.set_last_fail_cause(entry_slot, fail_cause);
 
                     if tear_down_all {
-                        if let Some(entry) = self.data_calls[cid_idx].take() {
+                        if let Some(mut entry) = self.data_calls[cid_idx].take() {
                             clear_net_info(entry.record.cid);
-                            if let (Some(ifindex), Ok(mut nl)) = (
-                                rmnet::iface_index(&entry.record.iface_name),
-                                NetlinkRmnet::open(),
-                            ) {
-                                let _ = nl.delete_rmnet_link(ifindex);
-                            }
-                            if let (Some(eph_idx), Some(wds_ep)) =
-                                (entry.record.ephemeral_profile_idx, entry.wds_ep)
-                            {
-                                if let Ok(mut del_sock) = QrtrSocket::open() {
-                                    let mut txn_c = self.alloc_qmi_txn();
-                                    Self::delete_ephemeral_profile_blocking(
-                                        &mut txn_c,
-                                        &mut del_sock,
-                                        wds_ep,
-                                        eph_idx,
-                                    );
-                                    self.next_qmi_txn = txn_c;
-                                }
-                            }
+                            entry.record.active = 0;
+                            // Transfer the call's existing mux_in_use refcount into DetachedDataCall.
+                            let mux_bit = Self::mux_id_bit(entry.record.mux_id);
+                            entry.record.pkt_data_handle = 0;
+                            entry.record.pkt_data_handle_v6 = 0;
+                            return WdsEventOutcome {
+                                received: true,
+                                notify_slot: Some(entry_slot),
+                                deferred: WdsDeferredWork::TeardownCall(DetachedDataCall {
+                                    slot: entry.slot,
+                                    cid: entry.record.cid,
+                                    mux_bit,
+                                    entry,
+                                }),
+                                link_capacity: None,
+                            };
                         }
                     }
-                    return true;
+                    return WdsEventOutcome {
+                        received: true,
+                        notify_slot: Some(entry_slot),
+                        deferred: single_del,
+                        link_capacity: None,
+                    };
                 }
-                false
+                none
             }
             QMI_WDS_EXTENDED_IP_CONFIG_IND => {
+                // Single non-blocking MSG_DONTWAIT GET_RUNTIME_SETTINGS while socket is verified alive.
                 let txn_rt = self.alloc_qmi_txn();
                 let req_rt = qmi_codecs::encode_wds_get_runtime_settings(txn_rt);
-                let rt_opt = {
-                    let Some(entry) = self.data_calls[cid_idx].as_mut() else {
-                        return false;
-                    };
-                    let Some(wds_ep) = entry.wds_ep else {
-                        return false;
-                    };
-                    let sock = if is_v6 {
-                        entry.wds_v6_sock.as_mut()
-                    } else {
-                        entry.wds_v4_sock.as_mut()
-                    };
-                    sock.and_then(|s| {
-                        Self::send_qmi_and_wait(
-                            s,
-                            wds_ep,
-                            &req_rt,
-                            QMI_WDS_GET_RUNTIME_SETTINGS,
-                            txn_rt,
-                            QMI_WAIT_TIMEOUT_MS,
-                        )
-                        .ok()
-                        .map(|p| decode_wds_runtime_settings(&p))
-                    })
-                };
-                if let Some(rt) = rt_opt {
-                    if let Some(entry) = self.data_calls[cid_idx].as_mut() {
-                        let changed = Self::apply_runtime_settings_update(entry, is_v6, &rt);
-                        if changed {
-                            cache_net_info(&entry.record);
+                if let Some(entry) = self.data_calls[cid_idx].as_mut() {
+                    if let Some(wds_ep) = entry.wds_ep {
+                        let fd_opt = if is_v6 {
+                            entry.pending_rt_txn_v6 = txn_rt;
+                            entry.wds_v6_sock.as_ref().map(|s| s.fd()).filter(|&fd| fd >= 0)
+                        } else {
+                            entry.pending_rt_txn_v4 = txn_rt;
+                            entry.wds_v4_sock.as_ref().map(|s| s.fd()).filter(|&fd| fd >= 0)
+                        };
+                        if let Some(fd) = fd_opt {
+                            let _ = crate::qrtr::send_qmi_nonblocking_fd(fd, wds_ep, &req_rt);
                         }
-                        return changed;
                     }
                 }
-                false
+                none
             }
-            _ => false,
+            _ => none,
         }
+    }
+
+    /// Processes a readable per-call WDS QRTR socket verified by `(cid_idx, call_token,
+    /// is_v6, expected_fd)` — zero FD-reuse ABA and zero blocking I/O under `RUNTIME.lock()`.
+    pub fn handle_wds_socket_event(
+        &mut self,
+        cid_idx: usize,
+        call_token: u64,
+        is_v6: bool,
+        expected_fd: i32,
+    ) -> WdsEventOutcome {
+        let not_received = WdsEventOutcome {
+            received: false,
+            notify_slot: None,
+            deferred: WdsDeferredWork::None,
+            link_capacity: None,
+        };
+        let mut buf = [0u8; QRTR_RX_BUF_SIZE];
+        let (len, src) = {
+            let Some(entry) = self.data_calls.get_mut(cid_idx).and_then(|e| e.as_mut()) else {
+                return not_received;
+            };
+            if entry.call_token != call_token {
+                return not_received;
+            }
+            let sock = if is_v6 {
+                entry.wds_v6_sock.as_mut()
+            } else {
+                entry.wds_v4_sock.as_mut()
+            };
+            let Some(sock) = sock else {
+                return not_received;
+            };
+            if sock.fd() != expected_fd {
+                return not_received;
+            }
+            match sock.recv_nonblocking(&mut buf) {
+                Ok(r) => r,
+                Err(_) => return not_received,
+            }
+        };
+
+        if src.sq_port == QRTR_PORT_CTRL {
+            return WdsEventOutcome {
+                received: true,
+                notify_slot: None,
+                deferred: WdsDeferredWork::None,
+                link_capacity: None,
+            };
+        }
+        self.handle_wds_frame_for_call(cid_idx, call_token, is_v6, &buf[..len])
     }
 
     /// Returns the last recorded AIDL `DataCallFailCause` for `slot`.
@@ -3538,60 +4617,62 @@ impl NetworkDataEngine {
         self.slots.get(slot).and_then(|s| s.operator.as_ref())
     }
 
-    /// Reserves a CID slot and unique `rmnet_data0..7` mux ID under the runtime lock
-    /// so the blocking QMI WDA/WDS/Netlink bring-up can execute lock-free.
-    pub fn reserve_data_call_slot(
+    /// Reserves a CID slot and unique `rmnet_data0..7` mux ID under `RUNTIME.lock()`
+    /// with **zero syscalls** (`up_mask` is pre-probed lock-free via [`Self::probe_rmnet_up_mask`]).
+    ///
+    /// Respects [`Self::mux_tearing_down`] so a mux undergoing unlocked teardown is never
+    /// prematurely reused. Sets `last_fail_cause = DATA_CALL_FAIL_INSUFFICIENT_RESOURCES (0x1A)`
+    /// if all 8 `rmnet_data0..7` slots are genuinely occupied or tearing down.
+    pub fn reserve_data_call_slot_ex(
         &mut self,
         slot: usize,
+        apn: &str,
         mtu_v4: i32,
         mtu_v6: i32,
+        up_mask: u8,
+        report_dormancy: bool,
     ) -> Option<ReservedDataCall> {
         if slot >= MAX_SIM_SLOTS {
             return None;
         }
-        let cid_idx = self.data_calls.iter().position(|c| c.is_none())?;
+        let Some(cid_idx) = self.data_calls.iter().position(|c| c.is_none()) else {
+            self.set_last_fail_cause(slot, DATA_CALL_FAIL_INSUFFICIENT_RESOURCES);
+            return None;
+        };
         let cid = cid_idx as i32;
 
-        let mut owned_mux = [false; RMNET_IFACE_COUNT];
+        let mut busy_mux: u8 = 0;
+        for (idx, &refs) in self.mux_in_use.iter().enumerate() {
+            if refs > 0 {
+                busy_mux |= 1u8 << idx;
+            }
+        }
         for entry in self.data_calls.iter().flatten() {
-            let idx = entry.record.mux_id.saturating_sub(1) as usize;
-            if idx < RMNET_IFACE_COUNT {
-                owned_mux[idx] = true;
-            }
+            busy_mux |= Self::mux_id_bit(entry.record.mux_id);
         }
-        // Prefer an unowned rmnet_dataN that is currently DOWN (avoids colliding with
-        // an active interface owned by another daemon like imsdaemon). If all unowned
-        // rmnet_data0..7 are stale IFF_UP interfaces left behind across yasvara_rild
-        // restarts, reclaim the first unowned slot by flushing its stale addresses
-        // and bringing the link down cleanly.
-        let mut used_mux = owned_mux;
-        for (idx, used) in used_mux.iter_mut().enumerate() {
-            if !*used {
-                let candidate = format!("rmnet_data{idx}");
-                if crate::rmnet::iface_is_up(&candidate) {
-                    *used = true;
-                }
-            }
-        }
-        let iface_idx = if let Some(idx) = used_mux.iter().position(|&used| !used) {
-            idx
+
+        // Prefer an unowned, non-in-use rmnet_dataN that is currently DOWN.
+        // If every unowned slot is stale IFF_UP (e.g. left over from an external process),
+        // pick the first unowned slot and flag `needs_stale_reclaim` so
+        // `bring_up_data_call_blocking` flushes/downs it OUTSIDE `RUNTIME.lock()`.
+        let preferred_free = !(busy_mux | up_mask);
+        let fallback_free = !busy_mux;
+        let (iface_idx, needs_stale_reclaim) = if preferred_free != 0 {
+            (preferred_free.trailing_zeros() as usize, false)
+        } else if fallback_free != 0 {
+            (fallback_free.trailing_zeros() as usize, true)
         } else {
-            let reclaimed = owned_mux.iter().position(|&owned| !owned)?;
-            let stale_name = format!("rmnet_data{reclaimed}");
-            crate::ffi::log_rild(&format!(
-                "Reclaiming stale IFF_UP interface {stale_name} (all {RMNET_IFACE_COUNT} rmnet slots busy)"
-            ));
-            if let Ok(mut nl) = NetlinkRmnet::open() {
-                if let Some(ifidx) = rmnet::iface_index(&stale_name) {
-                    let _ = nl.flush_iface_addrs(ifidx);
-                    let seq = nl.seq();
-                    let down_msg = rmnet::build_rtm_setlink(ifidx, false, 0, seq);
-                    let _ = nl.send_msg(&down_msg);
-                }
-            }
-            reclaimed
+            self.set_last_fail_cause(slot, DATA_CALL_FAIL_INSUFFICIENT_RESOURCES);
+            return None;
         };
+        if iface_idx >= RMNET_IFACE_COUNT {
+            self.set_last_fail_cause(slot, DATA_CALL_FAIL_INSUFFICIENT_RESOURCES);
+            return None;
+        }
+
         let mux_id = (iface_idx as u8) + 1;
+        // Acquire exclusive in-use reference on mux_id until rollback or unlocked teardown finishes.
+        self.inc_mux_ref(mux_id);
         let iface_name = format!("rmnet_data{iface_idx}");
 
         let clamped_mtu_v4 = if mtu_v4 < 0 { 0 } else { mtu_v4 };
@@ -3603,6 +4684,8 @@ impl NetworkDataEngine {
             mtu_v6
         };
         let fallback_pkt_handle = self.allocate_pkt_handle();
+        let call_token = self.alloc_call_token();
+        let epoch = self.slot_epoch[slot];
         let txn_base = self.alloc_qmi_txn();
         self.next_qmi_txn = self.next_qmi_txn.wrapping_add(64);
         if self.next_qmi_txn == 0 {
@@ -3633,7 +4716,14 @@ impl NetworkDataEngine {
         };
         self.data_calls[cid_idx] = Some(DataCallEntry {
             slot,
-            apn: String::new(),
+            call_token,
+            apn: String::from(apn),
+            v4_active: 0,
+            v6_active: 0,
+            pending_rt_txn_v4: 0,
+            pending_rt_txn_v6: 0,
+            pending_dorm_txn_v4: 0,
+            pending_dorm_txn_v6: 0,
             record: placeholder,
             wds_ep: None,
             wds_v4_sock: None,
@@ -3653,26 +4743,54 @@ impl NetworkDataEngine {
             clamped_mtu_v6,
             fallback_pkt_handle,
             wda_initialized: self.wda_initialized,
+            default_epid: self.default_epid,
             txn_base,
+            call_token,
+            epoch,
+            report_dormancy,
+            needs_stale_reclaim,
         })
     }
 
+    /// Convenience wrapper around [`Self::reserve_data_call_slot_ex`].
+    pub fn reserve_data_call_slot(
+        &mut self,
+        slot: usize,
+        mtu_v4: i32,
+        mtu_v6: i32,
+    ) -> Option<ReservedDataCall> {
+        self.reserve_data_call_slot_ex(slot, "", mtu_v4, mtu_v6, 0, true)
+    }
+
     /// Executes the blocking QMI WDA + WDS + Netlink `rmnet` bring-up outside `RUNTIME` lock.
-    /// Does NOT install default routes in `RT_TABLE_MAIN` so Android's `netd` manages per-network
-    /// routing and connectivity validation cleanly.
+    /// Returns `Ok(CompletedDataCall)` or `Err(mapped_aidl_fail_cause)` (per-call error,
+    /// avoiding shared per-slot fail-cause clobber under concurrent `setupDataCall`).
     ///
     /// Never commits `active = 2` if `WDS_GET_RUNTIME_SETTINGS` or Netlink setup fails;
-    /// immediately tears down `rmnet_dataN`, stops WDS handles, deletes any ephemeral profile,
-    /// and stores the mapped `DataCallFailCause` for `slot`.
+    /// immediately tears down `rmnet_dataN`, stops WDS handles, and deletes any ephemeral profile.
     pub fn bring_up_data_call_blocking(
         reserved: ReservedDataCall,
         params: &DataCallParams<'_>,
-    ) -> Option<CompletedDataCall> {
+    ) -> Result<CompletedDataCall, i32> {
         let mut txn_c = reserved.txn_base;
         let mut wda_initialized = reserved.wda_initialized;
         let mut wda_negotiated: Option<WdaNegotiatedFormat> = None;
+        let mut default_epid = reserved.default_epid;
         let mut clamped_mtu_v4 = reserved.clamped_mtu_v4;
         let mut clamped_mtu_v6 = reserved.clamped_mtu_v6;
+
+        // Reclaim stale IFF_UP interface OUTSIDE RUNTIME.lock() if flagged during reservation.
+        if reserved.needs_stale_reclaim {
+            crate::ffi::log_rild(&format!(
+                "Reclaiming stale IFF_UP interface {} outside lock",
+                reserved.iface_name
+            ));
+            if let (Some(ifidx), Ok(mut nl)) =
+                (rmnet::iface_index(&reserved.iface_name), NetlinkRmnet::open())
+            {
+                nl.teardown_rmnet_iface(ifidx, None, None);
+            }
+        }
 
         let mut pkt_data_handle = 0u32;
         let mut pkt_data_handle_v6 = 0u32;
@@ -3699,20 +4817,19 @@ impl NetworkDataEngine {
         let want_v6 = params.protocol != 0;
 
         let Ok(mut sock_v4) = QrtrSocket::open() else {
-            store_slot_fail_cause(reserved.slot, DATA_CALL_FAIL_ERROR_UNSPECIFIED);
-            return None;
+            return Err(DATA_CALL_FAIL_ERROR_UNSPECIFIED);
         };
         let Some(wds_ep) =
             Self::discover_service(&mut sock_v4, QMI_SVC_WDS, QRTR_LOOKUP_TIMEOUT_MS)
         else {
-            store_slot_fail_cause(reserved.slot, DATA_CALL_FAIL_ERROR_UNSPECIFIED);
-            return None;
+            return Err(DATA_CALL_FAIL_ERROR_UNSPECIFIED);
         };
 
         if !wda_initialized {
-            if let Ok(neg) = Self::ensure_wda_initialized_blocking(&mut txn_c) {
+            if let Ok((neg, epid)) = Self::ensure_wda_initialized_blocking(&mut txn_c) {
                 wda_initialized = true;
                 wda_negotiated = Some(neg);
+                default_epid = epid;
             }
         }
         let _ = sock_v4.send_lookup(QMI_SVC_DSD, 0);
@@ -3746,7 +4863,9 @@ impl NetworkDataEngine {
                 &mut sock_v4,
                 wds_ep,
                 reserved.slot,
+                default_epid,
                 reserved.mux_id,
+                reserved.report_dormancy,
                 params,
                 &resolved,
                 false,
@@ -3770,7 +4889,9 @@ impl NetworkDataEngine {
                     &mut sock_v6,
                     wds_ep,
                     reserved.slot,
+                    default_epid,
                     reserved.mux_id,
+                    reserved.report_dormancy,
                     params,
                     &resolved,
                     true,
@@ -3789,7 +4910,8 @@ impl NetworkDataEngine {
         }
 
         // Fallback: if carrier rejected explicit internet APN string, clean up any ephemeral profile
-        // and retry default attach profile for BOTH IPv4 and IPv6 (supports IPv6-only carriers).
+        // and retry default attach profile on FRESH WDS QRTR sockets (never reusing an already-bound
+        // socket where `BIND_MUX_DATA_PORT` / `BIND_SUBSCRIPTION` already ran).
         // Never fall back to the default internet attach profile for special APNs (ims/sos/emergency/xcap),
         // or a transient IMS failure would hijack the internet PDN without P-CSCF and suppress IMS retry.
         if v4_res.is_none()
@@ -3800,21 +4922,38 @@ impl NetworkDataEngine {
             if let Some(eph_idx) = resolved.ephemeral_profile_idx.take() {
                 Self::delete_ephemeral_profile_blocking(&mut txn_c, &mut sock_v4, wds_ep, eph_idx);
             }
-            resolved = Self::resolve_wds_profile_blocking(
-                &mut txn_c,
-                &mut sock_v4,
-                wds_ep,
-                reserved.slot,
-                params,
-                Some(""),
-            );
+            if let Ok(mut prof_sock) = QrtrSocket::open() {
+                resolved = Self::resolve_wds_profile_blocking(
+                    &mut txn_c,
+                    &mut prof_sock,
+                    wds_ep,
+                    reserved.slot,
+                    params,
+                    Some(""),
+                );
+            } else {
+                resolved = Self::resolve_wds_profile_blocking(
+                    &mut txn_c,
+                    &mut sock_v4,
+                    wds_ep,
+                    reserved.slot,
+                    params,
+                    Some(""),
+                );
+            }
             if want_v4 {
+                if let Ok(fresh_v4) = QrtrSocket::open() {
+                    sock_v4 = fresh_v4;
+                    let _ = sock_v4.send_lookup(QMI_SVC_WDS, 0);
+                }
                 match Self::start_wds_family_blocking(
                     &mut txn_c,
                     &mut sock_v4,
                     wds_ep,
                     reserved.slot,
+                    default_epid,
                     reserved.mux_id,
+                    reserved.report_dormancy,
                     params,
                     &resolved,
                     false,
@@ -3831,7 +4970,9 @@ impl NetworkDataEngine {
                         &mut sock_v6,
                         wds_ep,
                         reserved.slot,
+                        default_epid,
                         reserved.mux_id,
+                        reserved.report_dormancy,
                         params,
                         &resolved,
                         true,
@@ -3854,8 +4995,7 @@ impl NetworkDataEngine {
             if let Some(eph_idx) = resolved.ephemeral_profile_idx {
                 Self::delete_ephemeral_profile_blocking(&mut txn_c, &mut sock_v4, wds_ep, eph_idx);
             }
-            store_slot_fail_cause(reserved.slot, last_fail_cause);
-            return None;
+            return Err(last_fail_cause);
         }
 
         if let Some((h4, rt4)) = v4_res {
@@ -4033,7 +5173,11 @@ impl NetworkDataEngine {
 
         if !netlink_ok {
             if let (Some(ifindex), Ok(mut nl)) = (created_ifindex, NetlinkRmnet::open()) {
-                let _ = nl.delete_rmnet_link(ifindex);
+                nl.teardown_rmnet_iface(
+                    ifindex,
+                    ip4_raw.map(|a| (a, prefix_v4)),
+                    ip6_raw.map(|a| (a, prefix_v6)),
+                );
             }
             if pkt_data_handle != 0 {
                 if let Some(ref mut s4) = wds_v4_sock {
@@ -4070,12 +5214,11 @@ impl NetworkDataEngine {
                     Self::delete_ephemeral_profile_blocking(&mut txn_c, s, wds_ep, eph_idx);
                 }
             }
-            store_slot_fail_cause(reserved.slot, DATA_CALL_FAIL_ERROR_UNSPECIFIED);
-            return None;
+            return Err(DATA_CALL_FAIL_ERROR_UNSPECIFIED);
         }
 
-        store_slot_fail_cause(reserved.slot, DATA_CALL_FAIL_NONE);
-
+        let v4_active = if pkt_data_handle != 0 { 2 } else { 0 };
+        let v6_active = if pkt_data_handle_v6 != 0 { 2 } else { 0 };
         let record = DataCallRecord {
             cid: reserved.cid,
             active: 2,
@@ -4099,13 +5242,23 @@ impl NetworkDataEngine {
             fail_cause: DATA_CALL_FAIL_NONE,
         };
 
-        Some(CompletedDataCall {
+        Ok(CompletedDataCall {
             cid: reserved.cid,
+            call_token: reserved.call_token,
+            epoch: reserved.epoch,
             wda_initialized,
             wda_negotiated,
+            default_epid,
             entry: DataCallEntry {
                 slot: reserved.slot,
+                call_token: reserved.call_token,
                 apn: String::from(params.apn),
+                v4_active,
+                v6_active,
+                pending_rt_txn_v4: 0,
+                pending_rt_txn_v6: 0,
+                pending_dorm_txn_v4: 0,
+                pending_dorm_txn_v6: 0,
                 record,
                 wds_ep: Some(wds_ep),
                 wds_v4_sock,
@@ -4118,31 +5271,74 @@ impl NetworkDataEngine {
         })
     }
 
-    /// Commits a completed data call into the engine and caches its network info for FFI.
-    pub fn commit_data_call(&mut self, completed: CompletedDataCall) -> i32 {
+    /// Commits a completed data call into the engine if and only if its `(slot_epoch,
+    /// call_token)` reservation is still valid.
+    ///
+    /// If client death, radio power-off, deactivation, or SSR invalidated the reservation
+    /// while blocking QMI/Netlink bring-up ran, returns `Err(DetachedDataCall)` (marking
+    /// `mux_tearing_down` only when no newer call owns that mux) so the caller tears down
+    /// the aborted call completely outside `RUNTIME.lock()`.
+    pub fn commit_data_call(
+        &mut self,
+        completed: CompletedDataCall,
+    ) -> Result<i32, DetachedDataCall> {
+        let slot = completed.entry.slot;
+        let idx = completed.cid as usize;
+        let reservation_valid = slot < MAX_SIM_SLOTS
+            && idx < MAX_DATA_CALLS
+            && self.slot_epoch[slot] == completed.epoch
+            && self.data_calls[idx]
+                .as_ref()
+                .is_some_and(|e| e.call_token == completed.call_token);
+
+        if !reservation_valid {
+            // Ownership of the mux_in_use refcount acquired at reservation transfers
+            // directly into DetachedDataCall: NO other call could have been assigned
+            // this mux_id while this bring-up was in flight, so unlocked teardown is
+            // guaranteed exclusive and safe!
+            let mux_bit = Self::mux_id_bit(completed.entry.record.mux_id);
+            return Err(DetachedDataCall {
+                slot,
+                cid: completed.cid,
+                mux_bit,
+                entry: completed.entry,
+            });
+        }
+
         if completed.wda_initialized {
             self.wda_initialized = true;
         }
         if let Some(neg) = completed.wda_negotiated {
             self.wda_negotiated = Some(neg);
         }
-        self.set_last_fail_cause(completed.entry.slot, completed.entry.record.fail_cause);
-        cache_net_info(&completed.entry.record);
-        let idx = completed.cid as usize;
-        if idx < MAX_DATA_CALLS {
-            self.data_calls[idx] = Some(completed.entry);
+        if completed.default_epid != 0 {
+            self.default_epid = completed.default_epid;
         }
-        completed.cid
+        self.set_last_fail_cause(slot, completed.entry.record.fail_cause);
+        cache_net_info(&completed.entry.record);
+        self.data_calls[idx] = Some(completed.entry);
+        Ok(completed.cid)
     }
 
-    /// Releases a previously reserved CID slot if blocking bring-up failed.
-    pub fn rollback_data_call_slot(&mut self, cid: i32) {
+    /// Releases a previously reserved CID slot and its exclusive `mux_in_use` refcount
+    /// if blocking bring-up failed — verified by `call_token` so a stale failed bring-up
+    /// can NEVER clobber a newer call that reused `cid`.
+    pub fn rollback_data_call_slot(
+        &mut self,
+        cid: i32,
+        call_token: u64,
+        mux_id: u8,
+        fail_cause: i32,
+    ) {
+        self.release_mux_ref(mux_id);
         if let Ok(idx) = usize::try_from(cid) {
             if idx < MAX_DATA_CALLS {
-                if let Some(entry) = self.data_calls[idx].take() {
-                    let cause = load_slot_fail_cause(entry.slot);
-                    if let Some(s) = self.slots.get_mut(entry.slot) {
-                        s.last_fail_cause = cause;
+                if self.data_calls[idx]
+                    .as_ref()
+                    .is_some_and(|e| e.call_token == call_token)
+                {
+                    if let Some(entry) = self.data_calls[idx].take() {
+                        self.set_last_fail_cause(entry.slot, fail_cause);
                     }
                 }
             }
@@ -4168,92 +5364,36 @@ impl NetworkDataEngine {
             mtu_v4,
             mtu_v6,
         };
-        let reserved = self.reserve_data_call_slot(slot, mtu_v4, mtu_v6)?;
+        let up_mask = Self::probe_rmnet_up_mask();
+        let reserved = self.reserve_data_call_slot_ex(slot, apn, mtu_v4, mtu_v6, up_mask, true)?;
         let cid = reserved.cid;
+        let call_token = reserved.call_token;
+        let mux_id = reserved.mux_id;
         match Self::bring_up_data_call_blocking(reserved, &params) {
-            Some(done) => Some(self.commit_data_call(done)),
-            None => {
-                self.rollback_data_call_slot(cid);
+            Ok(done) => match self.commit_data_call(done) {
+                Ok(committed_cid) => Some(committed_cid),
+                Err(detached) => {
+                    let bit = Self::teardown_detached_call_blocking(detached, false);
+                    self.finish_mux_teardown(bit);
+                    None
+                }
+            },
+            Err(cause) => {
+                self.rollback_data_call_slot(cid, call_token, mux_id, cause);
                 None
             }
         }
     }
 
-    /// Deactivates and frees the data call identified by `cid`, issuing
-    /// `QMI_WDS_STOP_NETWORK_INTERFACE` (`0x0021`), deleting any ephemeral 3GPP profile
-    /// (`QMI_WDS_DELETE_PROFILE 0x0029`), and performing Netlink address/link teardown.
+    /// Deactivates and frees the data call identified by `cid`.
+    /// Production FFI calls [`Self::take_data_call`] under lock and
+    /// [`Self::teardown_detached_call_blocking`] outside `RUNTIME.lock()`.
     pub fn deactivate_data_call(&mut self, cid: i32) -> bool {
-        let Ok(idx) = usize::try_from(cid) else {
+        let Some(detached) = self.take_data_call(cid, None) else {
             return false;
         };
-        let Some(mut entry) = self.data_calls.get_mut(idx).and_then(|e| e.take()) else {
-            return false;
-        };
-
-        clear_net_info(cid);
-
-        if let Some(wds_ep) = entry.wds_ep {
-            if entry.record.pkt_data_handle != 0 {
-                if let Some(ref mut s4) = entry.wds_v4_sock {
-                    let txn = self.alloc_qmi_txn();
-                    let req = qmi_codecs::encode_wds_stop_network_iface(
-                        txn,
-                        entry.record.pkt_data_handle,
-                    );
-                    let _ = Self::send_qmi_and_wait(
-                        s4,
-                        wds_ep,
-                        &req,
-                        QMI_WDS_STOP_NETWORK_INTERFACE,
-                        txn,
-                        QMI_WAIT_TIMEOUT_MS,
-                    );
-                }
-            }
-            if entry.record.pkt_data_handle_v6 != 0 {
-                if let Some(ref mut s6) = entry.wds_v6_sock {
-                    let txn = self.alloc_qmi_txn();
-                    let req = qmi_codecs::encode_wds_stop_network_iface(
-                        txn,
-                        entry.record.pkt_data_handle_v6,
-                    );
-                    let _ = Self::send_qmi_and_wait(
-                        s6,
-                        wds_ep,
-                        &req,
-                        QMI_WDS_STOP_NETWORK_INTERFACE,
-                        txn,
-                        QMI_WAIT_TIMEOUT_MS,
-                    );
-                }
-            }
-            if let Some(eph_idx) = entry.record.ephemeral_profile_idx {
-                let mut txn_c = self.alloc_qmi_txn();
-                if let Some(ref mut s) = entry
-                    .wds_v4_sock
-                    .as_mut()
-                    .or(entry.wds_v6_sock.as_mut())
-                {
-                    Self::delete_ephemeral_profile_blocking(&mut txn_c, s, wds_ep, eph_idx);
-                } else if let Ok(mut s) = QrtrSocket::open() {
-                    Self::delete_ephemeral_profile_blocking(&mut txn_c, &mut s, wds_ep, eph_idx);
-                }
-                self.next_qmi_txn = txn_c;
-            }
-        }
-
-        if let (Some(ifindex), Ok(mut nl)) =
-            (rmnet::iface_index(&entry.record.iface_name), NetlinkRmnet::open())
-        {
-            if let Some(ip4) = entry.ip4_raw {
-                let _ = nl.del_addr_v4(ifindex, ip4, entry.record.prefix_v4);
-            }
-            if let Some(ip6) = entry.ip6_raw {
-                let _ = nl.del_addr_v6(ifindex, ip6, entry.record.prefix_v6);
-            }
-            let _ = nl.delete_rmnet_link(ifindex);
-        }
-
+        let bit = Self::teardown_detached_call_blocking(detached, false);
+        self.finish_mux_teardown(bit);
         true
     }
 
@@ -4284,9 +5424,13 @@ impl NetworkDataEngine {
             .map(|entry| entry.slot)
     }
 
-    /// Returns the number of currently active data calls.
+    /// Returns the number of currently active (committed, `active > 0`) data calls.
     pub fn active_data_call_count(&self) -> usize {
-        self.data_calls.iter().filter(|c| c.is_some()).count()
+        self.data_calls
+            .iter()
+            .flatten()
+            .filter(|e| e.record.active > 0)
+            .count()
     }
 
     /// Sets the preferred network type bitmap (`RadioAccessFamily` bitmask) for `slot`.
@@ -4329,10 +5473,17 @@ mod tests {
         assert_eq!(RegState::RegRoaming as i32, 5);
 
         assert_eq!(RadioTech::Unknown as i32, 0);
-        assert_eq!(RadioTech::Gsm as i32, 1);
+        assert_eq!(RadioTech::Gprs as i32, 1);
+        assert_eq!(RadioTech::Edge as i32, 2);
         assert_eq!(RadioTech::Umts as i32, 3);
+        assert_eq!(RadioTech::Hsdpa as i32, 9);
+        assert_eq!(RadioTech::Hsupa as i32, 10);
+        assert_eq!(RadioTech::Hspa as i32, 11);
         assert_eq!(RadioTech::Lte as i32, 14);
+        assert_eq!(RadioTech::Hspap as i32, 15);
+        assert_eq!(RadioTech::Gsm as i32, 16);
         assert_eq!(RadioTech::Iwlan as i32, 18);
+        assert_eq!(RadioTech::LteCa as i32, 19);
         assert_eq!(RadioTech::Nr as i32, 20);
     }
 
@@ -4428,7 +5579,7 @@ mod tests {
         mtu_v4: i32,
         mtu_v6: i32,
     ) -> Option<i32> {
-        let reserved = engine.reserve_data_call_slot(slot, mtu_v4, mtu_v6)?;
+        let reserved = engine.reserve_data_call_slot_ex(slot, apn, mtu_v4, mtu_v6, 0, true)?;
         let record = DataCallRecord {
             cid: reserved.cid,
             active: 2,
@@ -4451,23 +5602,35 @@ mod tests {
             ephemeral_profile_idx: None,
             fail_cause: DATA_CALL_FAIL_NONE,
         };
-        Some(engine.commit_data_call(CompletedDataCall {
-            cid: reserved.cid,
-            wda_initialized: reserved.wda_initialized,
-            wda_negotiated: None,
-            entry: DataCallEntry {
-                slot: reserved.slot,
-                apn: String::from(apn),
-                record,
-                wds_ep: None,
-                wds_v4_sock: None,
-                wds_v6_sock: None,
-                ip4_raw: None,
-                _gw4_raw: None,
-                ip6_raw: None,
-                _gw6_raw: None,
-            },
-        }))
+        engine
+            .commit_data_call(CompletedDataCall {
+                cid: reserved.cid,
+                call_token: reserved.call_token,
+                epoch: reserved.epoch,
+                wda_initialized: reserved.wda_initialized,
+                wda_negotiated: None,
+                default_epid: reserved.default_epid,
+                entry: DataCallEntry {
+                    slot: reserved.slot,
+                    call_token: reserved.call_token,
+                    apn: String::from(apn),
+                    v4_active: 2,
+                    v6_active: 0,
+                    pending_rt_txn_v4: 0,
+                    pending_rt_txn_v6: 0,
+                    pending_dorm_txn_v4: 0,
+                    pending_dorm_txn_v6: 0,
+                    record,
+                    wds_ep: None,
+                    wds_v4_sock: None,
+                    wds_v6_sock: None,
+                    ip4_raw: None,
+                    _gw4_raw: None,
+                    ip6_raw: None,
+                    _gw6_raw: None,
+                },
+            })
+            .ok()
     }
 
     #[test]
@@ -4694,12 +5857,63 @@ mod tests {
         }
         assert_eq!(map_verbose_cer_to_fail_cause(0x06, 999), 0xFFFF);
 
-        // Internal (type = 0x02) range mappings
+        // Internal (type = 0x02) range mappings matching stock libqcrilDataModule.so (0x5972c..0x598f4)
         assert_eq!(map_verbose_cer_to_fail_cause(0x02, 205), 2030);
         assert_eq!(map_verbose_cer_to_fail_cause(0x02, 224), 2049);
         assert_eq!(map_verbose_cer_to_fail_cause(0x02, 225), 0xFFFF);
         assert_eq!(map_verbose_cer_to_fail_cause(0x02, 226), 2050);
         assert_eq!(map_verbose_cer_to_fail_cause(0x02, 230), 2054);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 231), 2055);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 232), 2056);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 234), 2057);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 236), 0xFFFF); // CALL_ALREADY_PRESENT
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 237), 2058); // INTERFACE_IN_USE
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 239), 2059);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 240), 2060);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 242), 2061);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 243), 2062);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 245), 2063); // DATA_SETTINGS_DISABLED
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 246), 2064); // DATA_ROAMING_SETTINGS_DISABLED
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 247), 2066); // FORBIDDEN_APN_NAME
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 248), 2065); // DDS_SWITCHED
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 254), 2067); // DDS_SWITCH_IN_PROGRESS
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 255), 2068);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 257), 2069);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 258), 2070);
+        assert_eq!(map_verbose_cer_to_fail_cause(0x02, 259), 2071);
+    }
+
+    #[test]
+    fn mux_refcount_counts_never_collapse_and_wda_epoch_guards_post_ssr_state() {
+        let mut engine = NetworkDataEngine::new();
+        engine.inc_mux_ref(1);
+        engine.inc_mux_ref(1);
+        engine.inc_mux_ref(3);
+        let mut counts = [0u8; RMNET_IFACE_COUNT];
+        NetworkDataEngine::add_mux_mask_counts(&mut counts, 1u8 << 0);
+        NetworkDataEngine::add_mux_mask_counts(&mut counts, 1u8 << 0);
+        NetworkDataEngine::add_mux_mask_counts(&mut counts, 1u8 << 2);
+        assert_eq!(counts[0], 2);
+        assert_eq!(counts[2], 1);
+        engine.finish_mux_teardown_counts(&counts);
+        assert_eq!(engine.mux_tearing_down_mask(), 0);
+
+        // Verify post-SSR WDA state at epoch == ssr_epoch is NOT destroyed by delayed reset
+        let ssr_ep = bump_wda_ssr_epoch();
+        {
+            let mut g = WDA_HW_STATE.lock();
+            *g = Some(WdaHardwareState {
+                epoch: ssr_ep,
+                negotiated: WdaNegotiatedFormat::default(),
+                default_epid: 1,
+                _dpm_sock: None,
+            });
+        }
+        reset_wda_hardware_state_if_older_than(ssr_ep);
+        assert!(WDA_HW_STATE.lock().is_some());
+        let next_ep = bump_wda_ssr_epoch();
+        reset_wda_hardware_state_if_older_than(next_ep);
+        assert!(WDA_HW_STATE.lock().is_none());
     }
 
     #[test]
@@ -4777,6 +5991,410 @@ mod tests {
         assert!(!is_special_non_fallback_apn("jionet"));
         assert!(!is_special_non_fallback_apn("internet"));
         assert!(!is_special_non_fallback_apn(""));
+    }
+
+    fn make_completed_for_test(
+        reserved: &ReservedDataCall,
+        apn: &str,
+        has_v4: bool,
+        has_v6: bool,
+    ) -> CompletedDataCall {
+        let mut record = DataCallRecord {
+            cid: reserved.cid,
+            active: 2,
+            iface_name: reserved.iface_name.clone(),
+            ipv4_addr: if has_v4 { String::from("10.10.0.2/30") } else { String::new() },
+            ipv6_addr: if has_v6 { String::from("2001:db8::2/64") } else { String::new() },
+            dns_v4: if has_v4 { String::from("8.8.8.8") } else { String::new() },
+            dns_v6: if has_v6 { String::from("2001:4860:4860::8888") } else { String::new() },
+            gateway_v4: if has_v4 { String::from("10.10.0.1") } else { String::new() },
+            gateway_v6: if has_v6 { String::from("2001:db8::1") } else { String::new() },
+            pcscf_v4: String::new(),
+            pcscf_v6: String::new(),
+            prefix_v4: if has_v4 { 30 } else { 0 },
+            prefix_v6: if has_v6 { 64 } else { 0 },
+            mtu_v4: if has_v4 { reserved.clamped_mtu_v4 } else { 0 },
+            mtu_v6: if has_v6 { reserved.clamped_mtu_v6 } else { 0 },
+            pkt_data_handle: if has_v4 { reserved.fallback_pkt_handle } else { 0 },
+            pkt_data_handle_v6: if has_v6 { reserved.fallback_pkt_handle + 100 } else { 0 },
+            mux_id: reserved.mux_id,
+            ephemeral_profile_idx: None,
+            fail_cause: DATA_CALL_FAIL_NONE,
+        };
+        if !has_v4 && !has_v6 {
+            record.active = 0;
+        }
+        CompletedDataCall {
+            cid: reserved.cid,
+            call_token: reserved.call_token,
+            epoch: reserved.epoch,
+            wda_initialized: true,
+            wda_negotiated: Some(WdaNegotiatedFormat::default()),
+            default_epid: reserved.default_epid,
+            entry: DataCallEntry {
+                slot: reserved.slot,
+                call_token: reserved.call_token,
+                apn: String::from(apn),
+                v4_active: if has_v4 { 2 } else { 0 },
+                v6_active: if has_v6 { 2 } else { 0 },
+                pending_rt_txn_v4: 0,
+                pending_rt_txn_v6: 0,
+                pending_dorm_txn_v4: 0,
+                pending_dorm_txn_v6: 0,
+                record,
+                wds_ep: None,
+                wds_v4_sock: None,
+                wds_v6_sock: None,
+                ip4_raw: has_v4.then_some([10, 10, 0, 2]),
+                _gw4_raw: has_v4.then_some([10, 10, 0, 1]),
+                ip6_raw: has_v6.then_some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]),
+                _gw6_raw: has_v6.then_some([0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            },
+        }
+    }
+
+    #[test]
+    fn slot_epoch_rejects_inflight_setup_and_protects_mux_exclusively() {
+        let mut engine = NetworkDataEngine::new();
+        let res = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res.mux_id, 1);
+        assert_eq!(engine.active_data_call_count(), 0); // placeholder is active == 0
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 0);
+
+        // Simulate client death / rebind while bring-up is STILL in flight:
+        // placeholder is invalidated, returning 0 committed detached calls, while mux 1
+        // STAYS exclusively reserved until the in-flight bring-up finishes abort teardown!
+        let detached = engine.take_slot_data_calls(0);
+        assert_eq!(detached.len(), 0);
+        assert_eq!(engine.slot_epoch(0), 1);
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 0);
+
+        // A new call arriving while Thread A is still in flight MUST get mux 2 (NEVER mux 1!).
+        let res_b = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res_b.mux_id, 2);
+        let done_b = make_completed_for_test(&res_b, "internet", true, true);
+        let cid_b = engine.commit_data_call(done_b).unwrap();
+        assert_eq!(engine.active_data_call_count(), 1);
+
+        // Now stale Thread A finishes and attempts commit: MUST be rejected & tear down mux 1 ONLY!
+        let completed_a = make_completed_for_test(&res, "internet", true, true);
+        let aborted = match engine.commit_data_call(completed_a) {
+            Ok(_) => panic!("stale commit must fail after epoch bump"),
+            Err(d) => d,
+        };
+        assert_eq!(aborted.mux_bit, 1u8 << 0);
+        assert_eq!(engine.active_data_call_count(), 1);
+        assert_eq!(engine.get_data_call(cid_b).unwrap().mux_id, 2);
+        engine.finish_mux_teardown(aborted.mux_bit);
+        // Mux 1 is now free, mux 2 (cid_b) remains exclusively owned!
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 1);
+    }
+
+    #[test]
+    fn mux_tearing_down_prevents_premature_reuse_during_unlocked_teardown() {
+        let mut engine = NetworkDataEngine::new();
+        let cid0 = commit_reserved_for_test(&mut engine, 0, "internet", 1500, 1420).unwrap();
+        assert_eq!(engine.get_data_call(cid0).unwrap().mux_id, 1);
+
+        // Detach cid0 under lock: bit 0 (mux_id 1 -> rmnet_data0) stays exclusively owned.
+        let detached = engine.take_data_call(cid0, Some(0)).unwrap();
+        assert_eq!(detached.mux_bit, 1u8 << 0);
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 0);
+
+        // Concurrent setupDataCall MUST NOT reuse rmnet_data0 until teardown finishes!
+        let res1 = engine
+            .reserve_data_call_slot_ex(0, "ims", 1500, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res1.mux_id, 2);
+        assert_eq!(res1.iface_name, "rmnet_data1");
+
+        // Finish unlocked teardown of mux 1 -> next reservation reuses rmnet_data0 cleanly.
+        engine.finish_mux_teardown(detached.mux_bit);
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 1);
+        let res2 = engine
+            .reserve_data_call_slot_ex(0, "internet", 1500, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res2.mux_id, 1);
+        assert_eq!(res2.iface_name, "rmnet_data0");
+    }
+
+    #[test]
+    fn rmnet_exhaustion_sets_insufficient_resources_0x1a_and_recovers() {
+        let mut engine = NetworkDataEngine::new();
+        for i in 0..RMNET_IFACE_COUNT {
+            let apn = format!("apn{i}");
+            assert!(commit_reserved_for_test(&mut engine, 0, &apn, 1500, 1420).is_some());
+        }
+        assert_eq!(engine.active_data_call_count(), RMNET_IFACE_COUNT);
+
+        // 9th call must fail and report DATA_CALL_FAIL_INSUFFICIENT_RESOURCES (0x1A = 26).
+        assert!(engine
+            .reserve_data_call_slot_ex(0, "apn8", 1500, 1420, 0, true)
+            .is_none());
+        assert_eq!(
+            engine.last_fail_cause(0),
+            DATA_CALL_FAIL_INSUFFICIENT_RESOURCES
+        );
+        assert_eq!(
+            yasvara_rild_get_last_data_call_fail_cause(0),
+            DATA_CALL_FAIL_INSUFFICIENT_RESOURCES
+        );
+
+        // Client death cleanup releases all 8 mux slots -> immediate recovery.
+        let detached = engine.take_slot_data_calls(0);
+        assert_eq!(detached.len(), RMNET_IFACE_COUNT);
+        let mut mask = 0u8;
+        for d in detached {
+            mask |= d.mux_bit;
+        }
+        assert_eq!(mask, 0xFF);
+        engine.finish_mux_teardown(mask);
+        assert_eq!(engine.active_data_call_count(), 0);
+
+        let recovered = commit_reserved_for_test(&mut engine, 0, "internet", 1420, 1420).unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(engine.get_data_call(recovered).unwrap().iface_name, "rmnet_data0");
+    }
+
+    #[test]
+    fn rollback_verifies_call_token_and_never_clobbers_reused_cid() {
+        let mut engine = NetworkDataEngine::new();
+        let res_old = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res_old.cid, 0);
+
+        // SSR wipes slot 0 and a new call commits into cid 0 with a new call_token.
+        engine.cleanup_on_ssr();
+        let res_new = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        assert_eq!(res_new.cid, 0);
+        assert_ne!(res_new.call_token, res_old.call_token);
+        let done_new = make_completed_for_test(&res_new, "internet", true, false);
+        assert!(engine.commit_data_call(done_new).is_ok());
+
+        // Stale rollback from pre-SSR call releases its mux_id (1), NEVER clobbers live post-SSR call (mux 2)!
+        assert_eq!(res_new.mux_id, 2);
+        engine.rollback_data_call_slot(res_old.cid, res_old.call_token, res_old.mux_id, 27);
+        assert_eq!(engine.active_data_call_count(), 1);
+        assert_eq!(engine.get_data_call(0).unwrap().active, 2);
+        assert_eq!(engine.last_fail_cause(0), DATA_CALL_FAIL_NONE);
+        assert_eq!(engine.mux_tearing_down_mask(), 1u8 << 1);
+    }
+
+    #[test]
+    fn duplicate_apn_lookup_ignores_placeholders_and_isolates_slots() {
+        let mut engine = NetworkDataEngine::new();
+        let res = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        // Uncommitted placeholder must NOT match duplicate lookup.
+        assert!(engine.find_active_call_for_apn(0, "internet", 2).is_none());
+
+        let done = make_completed_for_test(&res, "internet", true, false);
+        assert!(engine.commit_data_call(done).is_ok());
+
+        // Case-insensitive match on slot 0 for IPV4/IPV4V6, rejects IPV6-only (protocol=1), isolated from slot 1.
+        let found = engine.find_active_call_for_apn(0, "INTERNET", 2).unwrap();
+        assert_eq!(found.0, res.cid);
+        assert_eq!(found.1, res.call_token);
+        assert!(engine.find_active_call_for_apn(0, "INTERNET", 0).is_some());
+        assert!(engine.find_active_call_for_apn(0, "INTERNET", 1).is_none());
+        assert!(engine.find_active_call_for_apn(1, "internet", 2).is_none());
+    }
+
+    #[test]
+    fn dormancy_per_family_consolidation_event_report_and_pkt_srvc_suspended() {
+        let mut engine = NetworkDataEngine::new();
+        let res = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        let tok = res.call_token;
+        let done = make_completed_for_test(&res, "internet", true, true);
+        let cid = engine.commit_data_call(done).unwrap() as usize;
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 2);
+
+        // 1. WDS_EVENT_REPORT_IND (0x0001) TLV 0x18 = 1 (DORMANT) on IPv4 only:
+        //    IPv6 is still ACTIVE (2), so consolidated active MUST stay 2 (no spurious indication).
+        let mut b_v4_dorm = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_EVENT_REPORT_IND);
+        b_v4_dorm.push_u8(0x18, 1);
+        let out1 = engine.handle_wds_frame_for_call(cid, tok, false, &b_v4_dorm.finish());
+        assert_eq!(out1.notify_slot, None);
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 2);
+
+        // 2. WDS_EVENT_REPORT_IND TLV 0x18 = 1 (DORMANT) on IPv6 too:
+        //    Both families dormant -> consolidated active drops to 1 (DORMANT) + notifies slot 0!
+        let mut b_v6_dorm = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_EVENT_REPORT_IND);
+        b_v6_dorm.push_u8(0x18, 1);
+        let out2 = engine.handle_wds_frame_for_call(cid, tok, true, &b_v6_dorm.finish());
+        assert_eq!(out2.notify_slot, Some(0));
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 1);
+
+        // 3. WDS_GET_DORMANCY_STATUS (0x0030) response TLV 0x01 = 2 (ACTIVE) on IPv4:
+        //    Consolidated wakes back to 2 (ACTIVE) + notifies slot 0!
+        let mut b_wake = TlvBuilder::new(QMI_CTRL_RESP, 55, QMI_WDS_GET_DORMANCY_STATUS);
+        b_wake.push_raw(0x02, &[0, 0, 0, 0]);
+        b_wake.push_u8(0x01, 2);
+        let out3 = engine.handle_wds_frame_for_call(cid, tok, false, &b_wake.finish());
+        assert_eq!(out3.notify_slot, Some(0));
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 2);
+
+        // 4. WDS_PKT_SRVC_STATUS_IND (0x0022) SUSPENDED (3) on IPv4 (IPv6 still dormant -> 1):
+        let mut b_susp = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_PKT_SRVC_STATUS_IND);
+        b_susp.push_raw(0x01, &[3u8, 0u8]);
+        let out4 = engine.handle_wds_frame_for_call(cid, tok, false, &b_susp.finish());
+        assert_eq!(out4.notify_slot, Some(0));
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 1);
+
+        // 5. WDS_PKT_SRVC_STATUS_IND CONNECTED (2, reconfig=0) on IPv6 wakes call back to 2:
+        let mut b_conn = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_PKT_SRVC_STATUS_IND);
+        b_conn.push_raw(0x01, &[2u8, 0u8]);
+        let out5 = engine.handle_wds_frame_for_call(cid, tok, true, &b_conn.finish());
+        assert_eq!(out5.notify_slot, Some(0));
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 2);
+    }
+
+    #[test]
+    fn wds_async_runtime_settings_and_single_vs_full_disconnect_unlocked() {
+        let mut engine = NetworkDataEngine::new();
+        let res = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+            .unwrap();
+        let tok = res.call_token;
+        let done = make_completed_for_test(&res, "internet", true, true);
+        let cid = engine.commit_data_call(done).unwrap() as usize;
+
+        // Arm pending_rt_txn_v4 and deliver async QMI_WDS_GET_RUNTIME_SETTINGS response.
+        engine.data_calls[cid].as_mut().unwrap().pending_rt_txn_v4 = 77;
+        let mut b_rt = TlvBuilder::new(QMI_CTRL_RESP, 77, QMI_WDS_GET_RUNTIME_SETTINGS);
+        b_rt.push_raw(0x02, &[0, 0, 0, 0]);
+        b_rt.push_u32(0x1E, 0x0A14_0005); // 10.20.0.5
+        b_rt.push_u32(0x21, 0xFFFF_FFFC); // /30
+        b_rt.push_u32(0x29, 1380);
+        let out_rt = engine.handle_wds_frame_for_call(cid, tok, false, &b_rt.finish());
+        assert!(out_rt.received);
+        assert_eq!(out_rt.notify_slot, Some(0));
+        match out_rt.deferred {
+            WdsDeferredWork::ApplyNetlink(upd) => {
+                // Release the extra mux ref acquired for ApplyNetlink.
+                engine.release_mux_ref(upd.mux_id);
+            }
+            _ => panic!("expected WdsDeferredWork::ApplyNetlink"),
+        }
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().ipv4_addr, "10.20.0.5/30");
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().mtu_v4, 1380);
+
+        // Stale call_token frame must be ignored (zero FD-reuse ABA).
+        let mut b_disc_v6 = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_PKT_SRVC_STATUS_IND);
+        b_disc_v6.push_raw(0x01, &[1u8, 0u8]);
+        b_disc_v6.push_raw(0x11, &[0x06, 0x00, 0x1B, 0x00]); // ESM 27
+        let disc_frame = b_disc_v6.finish();
+        let out_stale = engine.handle_wds_frame_for_call(cid, tok + 999, true, &disc_frame);
+        assert_eq!(out_stale.notify_slot, None);
+        assert!(matches!(out_stale.deferred, WdsDeferredWork::None));
+
+        // Disconnect IPv6 only -> IPv4 stays active, returns DelSingleAddr.
+        let out_v6 = engine.handle_wds_frame_for_call(cid, tok, true, &disc_frame);
+        assert_eq!(out_v6.notify_slot, Some(0));
+        assert!(matches!(out_v6.deferred, WdsDeferredWork::DelSingleAddr { .. }));
+        assert_eq!(engine.active_data_call_count(), 1);
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().ipv6_addr, "");
+        assert_eq!(engine.get_data_call(cid as i32).unwrap().active, 2);
+
+        // Disconnect remaining IPv4 -> full detached teardown, mux marked tearing down!
+        let out_v4 = engine.handle_wds_frame_for_call(cid, tok, false, &disc_frame);
+        assert_eq!(out_v4.notify_slot, Some(0));
+        assert_eq!(engine.active_data_call_count(), 0);
+        assert_eq!(engine.last_fail_cause(0), 27);
+        match out_v4.deferred {
+            WdsDeferredWork::TeardownCall(detached) => {
+                assert_eq!(engine.mux_tearing_down_mask(), detached.mux_bit);
+                engine.finish_mux_teardown(detached.mux_bit);
+                assert_eq!(engine.mux_tearing_down_mask(), 0);
+            }
+            _ => panic!("expected WdsDeferredWork::TeardownCall"),
+        }
+    }
+
+    #[test]
+    fn stale_up_mask_prefers_down_mux_and_flags_reclaim_when_all_up() {
+        let mut engine = NetworkDataEngine::new();
+        // If mux 1 & 2 (bits 0..1) are externally UP, reservation picks mux 3 (rmnet_data2) with no reclaim.
+        let r1 = engine
+            .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0b0000_0011, true)
+            .unwrap();
+        assert_eq!(r1.mux_id, 3);
+        assert!(!r1.needs_stale_reclaim);
+
+        // If ALL 8 muxes report UP (0xFF), picks first unowned mux (mux 1) and flags needs_stale_reclaim.
+        let r2 = engine
+            .reserve_data_call_slot_ex(0, "ims", 1420, 1420, 0xFF, true)
+            .unwrap();
+        assert_eq!(r2.mux_id, 1);
+        assert!(r2.needs_stale_reclaim);
+    }
+}
+
+/// Test-only helper constructing a `CompletedDataCall` directly from a `ReservedDataCall`
+/// for multi-threaded concurrency stress tests in `ffi::tests`.
+#[cfg(test)]
+pub(crate) fn test_completed_from_reserved(
+    reserved: &ReservedDataCall,
+    apn: &str,
+) -> CompletedDataCall {
+    let record = DataCallRecord {
+        cid: reserved.cid,
+        active: 2,
+        iface_name: reserved.iface_name.clone(),
+        ipv4_addr: String::from("10.1.0.2/30"),
+        ipv6_addr: String::new(),
+        dns_v4: String::from("8.8.8.8"),
+        dns_v6: String::new(),
+        gateway_v4: String::from("10.1.0.1"),
+        gateway_v6: String::new(),
+        pcscf_v4: String::new(),
+        pcscf_v6: String::new(),
+        prefix_v4: 30,
+        prefix_v6: 0,
+        mtu_v4: reserved.clamped_mtu_v4,
+        mtu_v6: reserved.clamped_mtu_v6,
+        pkt_data_handle: reserved.fallback_pkt_handle,
+        pkt_data_handle_v6: 0,
+        mux_id: reserved.mux_id,
+        ephemeral_profile_idx: None,
+        fail_cause: DATA_CALL_FAIL_NONE,
+    };
+    CompletedDataCall {
+        cid: reserved.cid,
+        call_token: reserved.call_token,
+        epoch: reserved.epoch,
+        wda_initialized: true,
+        wda_negotiated: Some(WdaNegotiatedFormat::default()),
+        default_epid: reserved.default_epid,
+        entry: DataCallEntry {
+            slot: reserved.slot,
+            call_token: reserved.call_token,
+            apn: String::from(apn),
+            v4_active: 2,
+            v6_active: 0,
+            pending_rt_txn_v4: 0,
+            pending_rt_txn_v6: 0,
+            pending_dorm_txn_v4: 0,
+            pending_dorm_txn_v6: 0,
+            record,
+            wds_ep: None,
+            wds_v4_sock: None,
+            wds_v6_sock: None,
+            ip4_raw: Some([10, 1, 0, 2]),
+            _gw4_raw: Some([10, 1, 0, 1]),
+            ip6_raw: None,
+            _gw6_raw: None,
+        },
     }
 }
 

@@ -15,6 +15,213 @@ pub mod rmnet;
 pub mod sim_ext;
 pub mod voice_sms;
 
+/// Zero-overhead, `#![no_std]`-compatible 3-state Linux futex mutex with RAII guard.
+///
+/// - **Uncontended fast path**: single atomic CAS (`0 -> 1`) on lock and single atomic
+///   swap (`1 -> 0`) on unlock — **zero syscalls, zero heap allocation**.
+/// - **Contended slow path**: spins briefly (`32` iterations) for sub-microsecond critical
+///   sections, then parks via `FUTEX_WAIT_PRIVATE` (zero 100%-CPU spin starvation) and
+///   wakes via `FUTEX_WAKE_PRIVATE(1)` on unlock.
+pub(crate) mod fast_mutex {
+    use core::cell::UnsafeCell;
+    use core::hint::spin_loop;
+    use core::ops::{Deref, DerefMut};
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    const UNLOCKED: u32 = 0;
+    const LOCKED_UNCONTENDED: u32 = 1;
+    const LOCKED_CONTENDED: u32 = 2;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    mod futex_sys {
+        use core::sync::atomic::AtomicU32;
+
+        #[cfg(target_arch = "aarch64")]
+        const SYS_FUTEX: isize = 98;
+        #[cfg(target_arch = "x86_64")]
+        const SYS_FUTEX: isize = 202;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        const SYS_FUTEX: isize = 98;
+
+        const FUTEX_WAIT_PRIVATE: i32 = 128;
+        const FUTEX_WAKE_PRIVATE: i32 = 129;
+
+        extern "C" {
+            fn syscall(num: isize, ...) -> isize;
+        }
+
+        #[inline]
+        pub fn wait(addr: &AtomicU32, expected: u32) {
+            unsafe {
+                let _ = syscall(
+                    SYS_FUTEX,
+                    addr as *const AtomicU32,
+                    FUTEX_WAIT_PRIVATE,
+                    expected,
+                    0usize,
+                    0usize,
+                    0usize,
+                );
+            }
+        }
+
+        #[inline]
+        pub fn wake_one(addr: &AtomicU32) {
+            unsafe {
+                let _ = syscall(
+                    SYS_FUTEX,
+                    addr as *const AtomicU32,
+                    FUTEX_WAKE_PRIVATE,
+                    1i32,
+                    0usize,
+                    0usize,
+                    0usize,
+                );
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    mod futex_sys {
+        use core::hint::spin_loop;
+        use core::sync::atomic::AtomicU32;
+
+        #[inline]
+        pub fn wait(_addr: &AtomicU32, _expected: u32) {
+            spin_loop();
+        }
+
+        #[inline]
+        pub fn wake_one(_addr: &AtomicU32) {}
+    }
+
+    pub(crate) struct FastMutex<T> {
+        state: AtomicU32,
+        data: UnsafeCell<T>,
+    }
+
+    unsafe impl<T: Send> Send for FastMutex<T> {}
+    unsafe impl<T: Send> Sync for FastMutex<T> {}
+
+    pub(crate) struct FastMutexGuard<'a, T> {
+        mutex: &'a FastMutex<T>,
+    }
+
+    impl<T> FastMutex<T> {
+        pub(crate) const fn new(value: T) -> Self {
+            Self {
+                state: AtomicU32::new(UNLOCKED),
+                data: UnsafeCell::new(value),
+            }
+        }
+
+        #[inline]
+        pub(crate) fn lock(&self) -> FastMutexGuard<'_, T> {
+            if self
+                .state
+                .compare_exchange(
+                    UNLOCKED,
+                    LOCKED_UNCONTENDED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_err()
+            {
+                self.lock_contended();
+            }
+            FastMutexGuard { mutex: self }
+        }
+
+        #[inline]
+        pub(crate) fn try_lock(&self) -> Option<FastMutexGuard<'_, T>> {
+            if self
+                .state
+                .compare_exchange(
+                    UNLOCKED,
+                    LOCKED_UNCONTENDED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+            {
+                Some(FastMutexGuard { mutex: self })
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        pub(crate) fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+            let mut guard = self.lock();
+            f(&mut *guard)
+        }
+
+        #[cold]
+        fn lock_contended(&self) {
+            let mut state = self.spin();
+            if state == UNLOCKED {
+                match self.state.compare_exchange(
+                    UNLOCKED,
+                    LOCKED_UNCONTENDED,
+                    Ordering::Acquire,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return,
+                    Err(s) => state = s,
+                }
+            }
+            loop {
+                if state != LOCKED_CONTENDED {
+                    state = self.state.swap(LOCKED_CONTENDED, Ordering::Acquire);
+                    if state == UNLOCKED {
+                        return;
+                    }
+                }
+                futex_sys::wait(&self.state, LOCKED_CONTENDED);
+                state = self.spin();
+            }
+        }
+
+        #[inline]
+        fn spin(&self) -> u32 {
+            let mut spin = 32u32;
+            loop {
+                let s = self.state.load(Ordering::Relaxed);
+                if s != LOCKED_UNCONTENDED || spin == 0 {
+                    return s;
+                }
+                spin -= 1;
+                spin_loop();
+            }
+        }
+    }
+
+    impl<T> Deref for FastMutexGuard<'_, T> {
+        type Target = T;
+
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            unsafe { &*self.mutex.data.get() }
+        }
+    }
+
+    impl<T> DerefMut for FastMutexGuard<'_, T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            unsafe { &mut *self.mutex.data.get() }
+        }
+    }
+
+    impl<T> Drop for FastMutexGuard<'_, T> {
+        #[inline]
+        fn drop(&mut self) {
+            if self.mutex.state.swap(UNLOCKED, Ordering::Release) == LOCKED_CONTENDED {
+                futex_sys::wake_one(&self.mutex.state);
+            }
+        }
+    }
+}
+
 /// Thin `alloc`-backed adapters delegating NEON SIMD hex, 3GPP BCD, and ASCII
 /// sanitization primitives to `yasvara_hw::simd`.
 pub(crate) mod hw_simd {

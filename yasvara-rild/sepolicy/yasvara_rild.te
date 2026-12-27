@@ -20,8 +20,10 @@ allow yasvara_rild self:udp_socket create_socket_perms;
 allowxperm yasvara_rild self:udp_socket ioctl priv_sock_ioctls;
 allowxperm yasvara_rild self:udp_socket ioctl rmnet_sock_ioctls;
 
-# Read /sys/class/net/<name>/flags (iface_is_up) and configure /proc/sys/net/ipv6/conf/*/{accept_ra,disable_ipv6}
+# Read /sys/class/net/<name>/{flags,statistics/*}, write dynamic rmnet_data* RPS/RFS,
+# and configure /proc/sys/net/ipv6/conf/*/{accept_ra,disable_ipv6}
 r_dir_file(yasvara_rild, sysfs_net)
+allow yasvara_rild sysfs_net:file w_file_perms;
 allow yasvara_rild proc_net:dir r_dir_perms;
 allow yasvara_rild proc_net:file rw_file_perms;
 

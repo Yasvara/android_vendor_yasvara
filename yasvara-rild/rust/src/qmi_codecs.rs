@@ -135,21 +135,39 @@ pub const QMI_WDA_SET_QMAP_SETTINGS: u16 = 0x002B;
 pub const QMI_WDA_SET_CAPABILITY: u16 = 0x0030;
 
 // Message IDs — DSD (0x2A)
+pub const QMI_DSD_GET_SYSTEM_STATUS: u16 = 0x0024;
+pub const QMI_DSD_SYSTEM_STATUS_CHANGE: u16 = 0x0025;
+pub const QMI_DSD_SYSTEM_STATUS_IND: u16 = 0x0026;
 pub const QMI_DSD_BIND_SUBSCRIPTION: u16 = 0x0027;
+pub const QMI_DSD_NOTIFY_DATA_SETTINGS: u16 = 0x0034;
 pub const QMI_DSD_INDICATION_REGISTER: u16 = 0x0038;
 pub const QMI_DSD_SWITCH_DDS: u16 = 0x004E;
 pub const QMI_DSD_GET_CURRENT_DDS: u16 = 0x004F;
 
+/// SM8735 binary-verified `QMI_DSD` 3GPP `rat_value` and `so_mask` bitmasks
+/// (`libqcrilDataModule.so @ 0x1933a0`, `libqcrilNr.so @ 0x2131dc, 0x22b93c`).
+pub const DSD_TECH_3GPP: u32 = 0;
+pub const DSD_RAT_LTE: u32 = 3;
+pub const DSD_RAT_5G: u32 = 6;
+pub const DSD_SO_MASK_LTE_CA_DL: u64 = 1u64 << 16;
+pub const DSD_SO_MASK_LTE_CA_UL: u64 = 1u64 << 17;
+pub const DSD_SO_MASK_5G_MMWAVE: u64 = 1u64 << 42;
+pub const DSD_SO_MASK_5G_NSA: u64 = 1u64 << 43;
+pub const DSD_SO_MASK_5G_SA: u64 = 1u64 << 44;
+
 // Message IDs — WDS (0x01)
 pub const QMI_WDS_SET_EVENT_REPORT: u16 = 0x0001;
+pub const QMI_WDS_EVENT_REPORT_IND: u16 = 0x0001;
 pub const QMI_WDS_INDICATION_REGISTER: u16 = 0x0003;
 pub const QMI_WDS_START_NETWORK_INTERFACE: u16 = 0x0020;
 pub const QMI_WDS_STOP_NETWORK_INTERFACE: u16 = 0x0021;
 pub const QMI_WDS_PKT_SRVC_STATUS_IND: u16 = 0x0022;
+pub const QMI_WDS_GET_CURRENT_CHANNEL_RATE: u16 = 0x0023;
 pub const QMI_WDS_CREATE_PROFILE_SETTINGS: u16 = 0x0027;
 pub const QMI_WDS_MODIFY_PROFILE_SETTINGS: u16 = 0x0028;
 pub const QMI_WDS_DELETE_PROFILE: u16 = 0x0029;
 pub const QMI_WDS_GET_RUNTIME_SETTINGS: u16 = 0x002D;
+pub const QMI_WDS_GET_DORMANCY_STATUS: u16 = 0x0030;
 pub const QMI_WDS_GET_DEFAULT_PROFILE_NUM: u16 = 0x0049;
 pub const QMI_WDS_SET_CLIENT_IP_FAMILY: u16 = 0x004D;
 pub const QMI_WDS_EXTENDED_IP_CONFIG_IND: u16 = 0x008C;
@@ -2448,12 +2466,238 @@ pub fn encode_wds_indication_register_ctrl(txn: u16, reg_reject: bool) -> Vec<u8
 }
 
 /// Encode `WDS_SET_EVENT_REPORT` (`0x0001`) request with dormancy reporting
-/// (`TLV 0x12` dormancy status and `TLV 0x18` extended dormancy reporting).
+/// (`TLV 0x13: u8` = `report_dormancy_status`, verified against SM8735 `libqmiservices.so`
+/// `wds_qmi_idl_service_object_v01` & `libqcrilDataModule.so` `updateLinkStateChangeReport`).
 pub fn encode_wds_set_event_report(txn: u16, report_dormancy: bool) -> Vec<u8> {
-    let flag = u8::from(report_dormancy);
-    let mut b = StackTlvBuilder::<24>::new_request(txn, QMI_WDS_SET_EVENT_REPORT);
-    b.push_u8(0x12, flag);
-    b.push_u8(0x18, flag);
+    let mut b = StackTlvBuilder::<16>::new_request(txn, QMI_WDS_SET_EVENT_REPORT);
+    b.push_u8(0x13, u8::from(report_dormancy));
+    b.finish_vec()
+}
+
+/// Decode dormancy status from `WDS_EVENT_REPORT_IND` (`0x0001`):
+/// - Primary bearer `TLV 0x18` (1-byte enum: `1 = DORMANT`, `2 = ACTIVE`)
+/// - Secondary bearer fallback `TLV 0x2E` (1-byte enum: `1 = DORMANT`, `2 = ACTIVE`)
+///
+/// Verified against SM8735 `libqmiservices.so` (`enc@0x5b7b`) & `WdsUnsolicitedIndHdlr`.
+pub fn decode_wds_event_report_dormancy(payload: &[u8]) -> Option<u8> {
+    find_tlv(payload, 0x18)
+        .and_then(|v| v.first().copied())
+        .or_else(|| find_tlv(payload, 0x2E).and_then(|v| v.first().copied()))
+        .filter(|&v| v == 1 || v == 2)
+}
+
+/// Encode `WDS_GET_DORMANCY_STATUS` (`0x0030`) request (empty payload for primary bearer).
+pub fn encode_wds_get_dormancy_status(txn: u16) -> Vec<u8> {
+    StackTlvBuilder::<QMI_HDR_LEN>::new_request(txn, QMI_WDS_GET_DORMANCY_STATUS).finish_vec()
+}
+
+/// Decode `WDS_GET_DORMANCY_STATUS` (`0x0030`) response (`TLV 0x01`: `1 = DORMANT`, `2 = ACTIVE`).
+pub fn decode_wds_get_dormancy_status(payload: &[u8]) -> Option<u8> {
+    if !result_ok_or_absent(payload) {
+        return None;
+    }
+    find_tlv(payload, 0x01)
+        .and_then(|v| v.first().copied())
+        .filter(|&v| v == 1 || v == 2)
+}
+
+/// Decoded `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` throughput snapshot in bps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WdsChannelRate {
+    pub current_tx_bps: u64,
+    pub current_rx_bps: u64,
+    pub max_tx_bps: u64,
+    pub max_rx_bps: u64,
+}
+
+impl WdsChannelRate {
+    /// Downlink sustainable link capacity estimate in kbps (`LinkCapacityEstimate.aidl`).
+    /// Prefers modem `max_rx_bps` (bearer sustainable/AMBR capacity), using
+    /// `max(max_rx_bps, current_rx_bps)` so idle instantaneous throughput never
+    /// misreports a 100+ Mbps LTE/5G bearer as 5 kbps dial-up.
+    pub fn dl_kbps(&self) -> i32 {
+        let bps = self.max_rx_bps.max(self.current_rx_bps);
+        (bps / 1_000).min(i32::MAX as u64) as i32
+    }
+
+    /// Uplink sustainable link capacity estimate in kbps (`LinkCapacityEstimate.aidl`).
+    /// Prefers modem `max_tx_bps`, using `max(max_tx_bps, current_tx_bps)`.
+    pub fn ul_kbps(&self) -> i32 {
+        let bps = self.max_tx_bps.max(self.current_tx_bps);
+        (bps / 1_000).min(i32::MAX as u64) as i32
+    }
+}
+
+/// Encode `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` request (empty payload).
+pub fn encode_wds_get_current_channel_rate(txn: u16) -> Vec<u8> {
+    StackTlvBuilder::<QMI_HDR_LEN>::new_request(txn, QMI_WDS_GET_CURRENT_CHANNEL_RATE).finish_vec()
+}
+
+/// Decode `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` response (`libdsi_netctrl.so @ 0x2fc58`):
+/// - Prefers `TLV 0x10` (`36B`, 64-bit `current_channel_rate_ex` for >4.29 Gbps 5G links)
+/// - Falls back to mandatory `TLV 0x01` (`16B`, 32-bit `current_tx, current_rx, max_tx, max_rx` bps).
+pub fn decode_wds_current_channel_rate(payload: &[u8]) -> Option<WdsChannelRate> {
+    if !result_ok_or_absent(payload) {
+        return None;
+    }
+    let clean32 = |x: u32| if x == u32::MAX { 0u64 } else { u64::from(x) };
+    let clean64 = |x: u64| if x == u64::MAX || x > 100_000_000_000 { 0u64 } else { x };
+
+    let mut out = WdsChannelRate::default();
+    let mut found = false;
+
+    if let Some(v) = find_tlv(payload, 0x01) {
+        if v.len() >= 16 {
+            out.current_tx_bps = clean32(read_u32_le(v, 0)?);
+            out.current_rx_bps = clean32(read_u32_le(v, 4)?);
+            out.max_tx_bps = clean32(read_u32_le(v, 8)?);
+            out.max_rx_bps = clean32(read_u32_le(v, 12)?);
+            found = true;
+        }
+    }
+    if let Some(v) = find_tlv(payload, 0x10) {
+        if v.len() >= 36 {
+            let cur_tx = clean64(u64::from_le_bytes(v[4..12].try_into().ok()?));
+            let cur_rx = clean64(u64::from_le_bytes(v[12..20].try_into().ok()?));
+            let max_tx = clean64(u64::from_le_bytes(v[20..28].try_into().ok()?));
+            let max_rx = clean64(u64::from_le_bytes(v[28..36].try_into().ok()?));
+            out.current_tx_bps = out.current_tx_bps.max(cur_tx);
+            out.current_rx_bps = out.current_rx_bps.max(cur_rx);
+            out.max_tx_bps = out.max_tx_bps.max(max_tx);
+            out.max_rx_bps = out.max_rx_bps.max(max_rx);
+            found = true;
+        }
+    }
+    found.then_some(out)
+}
+
+/// Single available data system entry from `QMI_DSD` `TLV 0x10` (`16B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DsdAvailSys {
+    pub technology: u32,
+    pub rat_value: u32,
+    pub so_mask: u64,
+}
+
+/// Decoded `QMI_DSD_GET_SYSTEM_STATUS (0x0024)` / `QMI_DSD_SYSTEM_STATUS_IND (0x0026)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DsdSystemStatus {
+    pub avail_sys: Vec<DsdAvailSys>,
+    pub null_bearer_reason: Option<u64>,
+}
+
+impl DsdSystemStatus {
+    /// True if any available 3GPP LTE entry advertises DL or UL Carrier Aggregation (`0x3_0000`).
+    pub fn has_lte_ca(&self) -> bool {
+        self.avail_sys.iter().any(|s| {
+            s.technology == DSD_TECH_3GPP
+                && s.rat_value == DSD_RAT_LTE
+                && (s.so_mask & (DSD_SO_MASK_LTE_CA_DL | DSD_SO_MASK_LTE_CA_UL)) != 0
+        })
+    }
+
+    /// True if any available 3GPP 5G entry advertises 5G NSA (`1 << 43`).
+    pub fn has_nr_nsa(&self) -> bool {
+        self.avail_sys.iter().any(|s| {
+            s.technology == DSD_TECH_3GPP
+                && s.rat_value == DSD_RAT_5G
+                && (s.so_mask & DSD_SO_MASK_5G_NSA) != 0
+        })
+    }
+
+    /// True if any available 3GPP 5G entry advertises 5G SA (`1 << 44`).
+    pub fn has_nr_sa(&self) -> bool {
+        self.avail_sys.iter().any(|s| {
+            s.technology == DSD_TECH_3GPP
+                && s.rat_value == DSD_RAT_5G
+                && (s.so_mask & DSD_SO_MASK_5G_SA) != 0
+        })
+    }
+
+    /// True if any available 3GPP 5G entry advertises mmWave (`1 << 42`).
+    pub fn has_nr_mmwave(&self) -> bool {
+        self.avail_sys.iter().any(|s| {
+            s.technology == DSD_TECH_3GPP
+                && s.rat_value == DSD_RAT_5G
+                && (s.so_mask & DSD_SO_MASK_5G_MMWAVE) != 0
+        })
+    }
+}
+
+/// Encode `QMI_DSD_GET_SYSTEM_STATUS (0x0024)` request (empty payload).
+pub fn encode_dsd_get_system_status(txn: u16) -> Vec<u8> {
+    StackTlvBuilder::<QMI_HDR_LEN>::new_request(txn, QMI_DSD_GET_SYSTEM_STATUS).finish_vec()
+}
+
+/// Encode `QMI_DSD_SYSTEM_STATUS_CHANGE (0x0025)` registration request, binary-verified
+/// against SM8735 `libqcrilDataModule.so` `DSDModemEndPoint::reportSystemStatusChange @ 0x116bc8`:
+/// - `TLV 0x10` (`u8`): `1` = full SO-mask reporting (screen ON), `0` = limited (screen OFF)
+/// - `TLV 0x13` (`u8`): `report_null_bearer_reason` (`0`/`1`)
+pub fn encode_dsd_system_status_change(
+    txn: u16,
+    full_so_mask: bool,
+    report_null_bearer: bool,
+) -> Vec<u8> {
+    let mut b = StackTlvBuilder::<24>::new_request(txn, QMI_DSD_SYSTEM_STATUS_CHANGE);
+    b.push_u8(0x10, u8::from(full_so_mask));
+    b.push_u8(0x13, u8::from(report_null_bearer));
+    b.finish_vec()
+}
+
+/// Decode `QMI_DSD_GET_SYSTEM_STATUS (0x0024)` response or `QMI_DSD_SYSTEM_STATUS_IND (0x0026)`
+/// (`TLV 0x10`: `u8 count` + `count * 16B` `{technology: u32, rat_value: u32, so_mask: u64}`;
+/// `TLV 0x14`: `null_bearer_reason: u64`).
+pub fn decode_dsd_system_status(payload: &[u8]) -> Option<DsdSystemStatus> {
+    if !result_ok_or_absent(payload) {
+        return None;
+    }
+    let mut out = DsdSystemStatus::default();
+    let mut saw_any = false;
+    if let Some(v) = find_tlv(payload, 0x10) {
+        saw_any = true;
+        if !v.is_empty() {
+            let count = (v[0] as usize).min((v.len() - 1) / 16).min(15);
+            out.avail_sys.reserve(count);
+            for i in 0..count {
+                let b = 1 + i * 16;
+                let technology = read_u32_le(v, b)?;
+                let rat_value = read_u32_le(v, b + 4)?;
+                let so_mask = u64::from_le_bytes(v[b + 8..b + 16].try_into().ok()?);
+                out.avail_sys.push(DsdAvailSys {
+                    technology,
+                    rat_value,
+                    so_mask,
+                });
+            }
+        }
+    }
+    if let Some(v) = find_tlv(payload, 0x14) {
+        if v.len() >= 8 {
+            saw_any = true;
+            out.null_bearer_reason = Some(u64::from_le_bytes(v[0..8].try_into().ok()?));
+        }
+    }
+    saw_any.then_some(out)
+}
+
+/// Encode `DSD_NOTIFY_DATA_SETTINGS` (`0x0034` on service `0x2A`) request:
+/// - Optional `TLV 0x10` (`u8`): `data_service_switch` (`0/1`)
+/// - Optional `TLV 0x11` (`u8`): `data_service_roaming_switch` (`0/1`)
+///
+/// Verified against SM8735 `libqmiservices.so` (`dsd_qmi_idl_service_object_v01` `enc@0x938b`)
+/// and `libqcrilDataModule.so` `DSDModemEndPoint::setIsDataEnabled`/`setIsDataRoamingEnabled`.
+pub fn encode_dsd_notify_data_settings(
+    txn: u16,
+    data_enabled: Option<bool>,
+    roaming_enabled: Option<bool>,
+) -> Vec<u8> {
+    let mut b = StackTlvBuilder::<24>::new_request(txn, QMI_DSD_NOTIFY_DATA_SETTINGS);
+    if let Some(en) = data_enabled {
+        b.push_u8(0x10, u8::from(en));
+    }
+    if let Some(roam) = roaming_enabled {
+        b.push_u8(0x11, u8::from(roam));
+    }
     b.finish_vec()
 }
 
@@ -4167,8 +4411,40 @@ mod tests {
         let f_evt = encode_wds_set_event_report(312, true);
         let (h, p) = decode_frame(&f_evt).unwrap();
         assert_eq!(h.msg_id, QMI_WDS_SET_EVENT_REPORT);
-        assert_eq!(find_tlv(p, 0x12), Some(&[1u8][..]));
-        assert_eq!(find_tlv(p, 0x18), Some(&[1u8][..]));
+        assert_eq!(find_tlv(p, 0x13), Some(&[1u8][..]));
+        assert_eq!(find_tlv(p, 0x12), None);
+        assert_eq!(find_tlv(p, 0x18), None);
+
+        let f_evt_off = encode_wds_set_event_report(312, false);
+        let (_, p_off) = decode_frame(&f_evt_off).unwrap();
+        assert_eq!(find_tlv(p_off, 0x13), Some(&[0u8][..]));
+
+        let mut dorm_ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_EVENT_REPORT_IND);
+        dorm_ind.push_u8(0x18, 1);
+        let dorm_frame = dorm_ind.finish();
+        assert_eq!(decode_wds_event_report_dormancy(&dorm_frame[7..]), Some(1));
+
+        let mut dorm_sec = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_EVENT_REPORT_IND);
+        dorm_sec.push_u8(0x2E, 2);
+        let dorm_sec_frame = dorm_sec.finish();
+        assert_eq!(decode_wds_event_report_dormancy(&dorm_sec_frame[7..]), Some(2));
+
+        let f_get_dorm = encode_wds_get_dormancy_status(314);
+        let (h_gd, p_gd) = decode_frame(&f_get_dorm).unwrap();
+        assert_eq!(h_gd.msg_id, QMI_WDS_GET_DORMANCY_STATUS);
+        assert!(p_gd.is_empty());
+
+        let mut dorm_resp = TlvBuilder::new(QMI_CTRL_RESP, 314, QMI_WDS_GET_DORMANCY_STATUS);
+        dorm_resp.push_raw(0x02, &[0, 0, 0, 0]);
+        dorm_resp.push_u8(0x01, 2);
+        let dorm_resp_frame = dorm_resp.finish();
+        assert_eq!(decode_wds_get_dormancy_status(&dorm_resp_frame[7..]), Some(2));
+
+        let f_dsd = encode_dsd_notify_data_settings(315, Some(true), Some(false));
+        let (h_dsd, p_dsd) = decode_frame(&f_dsd).unwrap();
+        assert_eq!(h_dsd.msg_id, QMI_DSD_NOTIFY_DATA_SETTINGS);
+        assert_eq!(find_tlv(p_dsd, 0x10), Some(&[1u8][..]));
+        assert_eq!(find_tlv(p_dsd, 0x11), Some(&[0u8][..]));
 
         let mut pkt_ind = TlvBuilder::new(QMI_CTRL_IND, 0, QMI_WDS_PKT_SRVC_STATUS_IND);
         pkt_ind.push_raw(0x01, &[1u8, 0u8]);
@@ -4387,5 +4663,70 @@ mod tests {
         assert_eq!(find_tlv(p_all, 0x13), Some(&[1u8][..]));
         assert_eq!(find_tlv(p_all, 0x20), Some(&[1u8][..]));
         assert_eq!(find_tlv(p_all, 0x28), Some(&[1u8][..]));
+    }
+
+    #[test]
+    fn test_wds_channel_rate_and_dsd_system_status_codecs() {
+        // WDS_GET_CURRENT_CHANNEL_RATE (0x0023) REQ + 32-bit TLV 0x01 RESP
+        let req_rate = encode_wds_get_current_channel_rate(401);
+        let (h, p) = decode_frame(&req_rate).unwrap();
+        assert_eq!(h.msg_id, QMI_WDS_GET_CURRENT_CHANNEL_RATE);
+        assert!(p.is_empty());
+
+        let mut b = TlvBuilder::with_capacity(QMI_CTRL_RESP, 401, QMI_WDS_GET_CURRENT_CHANNEL_RATE, 32);
+        b.push_raw(0x02, &[0, 0, 0, 0]);
+        let mut t01 = [0u8; 16];
+        t01[0..4].copy_from_slice(&50_000_000u32.to_le_bytes()); // 50 Mbps cur_tx
+        t01[4..8].copy_from_slice(&350_000_000u32.to_le_bytes()); // 350 Mbps cur_rx
+        t01[8..12].copy_from_slice(&100_000_000u32.to_le_bytes());
+        t01[12..16].copy_from_slice(&600_000_000u32.to_le_bytes());
+        b.push_raw(0x01, &t01);
+        let resp32 = b.finish();
+        let (_, p32) = decode_frame(&resp32).unwrap();
+        let rate32 = decode_wds_current_channel_rate(p32).unwrap();
+        assert_eq!(rate32.dl_kbps(), 600_000);
+        assert_eq!(rate32.ul_kbps(), 100_000);
+
+        // 64-bit TLV 0x10 (>4.29 Gbps 5G) overrides TLV 0x01; falls back to current when max==0
+        let mut b64 = TlvBuilder::with_capacity(QMI_CTRL_RESP, 402, QMI_WDS_GET_CURRENT_CHANNEL_RATE, 64);
+        b64.push_raw(0x02, &[0, 0, 0, 0]);
+        b64.push_raw(0x01, &t01);
+        let mut t10 = [0u8; 36];
+        t10[4..12].copy_from_slice(&1_200_000_000u64.to_le_bytes()); // 1.2 Gbps cur_tx
+        t10[12..20].copy_from_slice(&5_400_000_000u64.to_le_bytes()); // 5.4 Gbps cur_rx
+        t10[20..28].copy_from_slice(&1_500_000_000u64.to_le_bytes()); // 1.5 Gbps max_tx
+        t10[28..36].copy_from_slice(&6_000_000_000u64.to_le_bytes()); // 6.0 Gbps max_rx
+        b64.push_raw(0x10, &t10);
+        let resp64 = b64.finish();
+        let (_, p64) = decode_frame(&resp64).unwrap();
+        let rate64 = decode_wds_current_channel_rate(p64).unwrap();
+        assert_eq!(rate64.dl_kbps(), 6_000_000);
+        assert_eq!(rate64.ul_kbps(), 1_500_000);
+
+        // DSD_SYSTEM_STATUS_CHANGE (0x0025): TLV 0x10 + TLV 0x13
+        let req_chg = encode_dsd_system_status_change(403, true, true);
+        let (h_chg, p_chg) = decode_frame(&req_chg).unwrap();
+        assert_eq!(h_chg.msg_id, QMI_DSD_SYSTEM_STATUS_CHANGE);
+        assert_eq!(find_tlv(p_chg, 0x10), Some(&[1u8][..]));
+        assert_eq!(find_tlv(p_chg, 0x13), Some(&[1u8][..]));
+
+        // DSD_SYSTEM_STATUS_IND (0x0026): LTE CA (1<<16) + 5G NSA (1<<43)
+        let mut avail = Vec::new();
+        avail.push(2u8);
+        avail.extend_from_slice(&DSD_TECH_3GPP.to_le_bytes());
+        avail.extend_from_slice(&DSD_RAT_LTE.to_le_bytes());
+        avail.extend_from_slice(&DSD_SO_MASK_LTE_CA_DL.to_le_bytes());
+        avail.extend_from_slice(&DSD_TECH_3GPP.to_le_bytes());
+        avail.extend_from_slice(&DSD_RAT_5G.to_le_bytes());
+        avail.extend_from_slice(&(DSD_SO_MASK_5G_NSA | DSD_SO_MASK_5G_MMWAVE).to_le_bytes());
+        let mut b_dsd = TlvBuilder::with_capacity(QMI_CTRL_IND, 404, QMI_DSD_SYSTEM_STATUS_IND, 48);
+        b_dsd.push_raw(0x10, &avail);
+        let ind_dsd = b_dsd.finish();
+        let (_, p_dsd) = decode_frame(&ind_dsd).unwrap();
+        let st = decode_dsd_system_status(p_dsd).unwrap();
+        assert!(st.has_lte_ca());
+        assert!(st.has_nr_nsa());
+        assert!(st.has_nr_mmwave());
+        assert!(!st.has_nr_sa());
     }
 }

@@ -108,10 +108,27 @@ void populateDataCallNetInfo(SetupDataCallResult& res) {
 
 class YasvaraRadioData final : public BnRadioData {
   public:
-    explicit YasvaraRadioData(int32_t slot) : slot_(slot) {}
+    explicit YasvaraRadioData(int32_t slot)
+        : slot_(slot),
+          cleanup_mutex_(std::make_shared<std::mutex>()),
+          callbacks_([slot, cm = cleanup_mutex_](
+                         uint64_t dead_gen, const std::function<uint64_t()>& current_gen) {
+              // Serialize with setResponseFunctions (strict lock order: cleanup_mutex -> state->mutex)
+              // and verify no newer client already rebound (handleDeath bumped generation to
+              // dead_gen + 1) so a delayed death callback from Client 1 can NEVER tear down
+              // Client 2's live PDN. Captures no raw `this` pointer.
+              std::lock_guard<std::mutex> lock(*cm);
+              if (current_gen() != dead_gen + 1) {
+                  return;
+              }
+              int32_t cleaned = yasvara_rild_cleanup_slot_data_calls(slot);
+              __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                                  "IRadioData client died on slot=%d; cleaned %d data call(s)",
+                                  slot, cleaned);
+          }) {}
 
     void notifyDataCallListChanged() {
-        auto ind = getIndication();
+        auto ind = callbacks_.getIndication();
         if (ind) {
             ind->dataCallListChanged(RadioIndicationType::UNSOLICITED, snapshotDataCalls());
         }
@@ -144,9 +161,27 @@ class YasvaraRadioData final : public BnRadioData {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioDataResponse>& in_resp,
         const std::shared_ptr<IRadioDataIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        ClientBindResult bind_res{};
+        {
+            // Serialize rebind + cleanup with onBinderDied and defer indication
+            // publication until after orphaned calls are torn down and the clean
+            // initial dataCallListChanged snapshot has been sent.
+            std::lock_guard<std::mutex> lock(*cleanup_mutex_);
+            bind_res = callbacks_.bind(in_resp, in_ind, /*publish_indication=*/false);
+            if (!bind_res.same_binder || bind_res.client_already_dead) {
+                int32_t cleaned = yasvara_rild_cleanup_slot_data_calls(slot_);
+                if (cleaned > 0) {
+                    __android_log_print(
+                        ANDROID_LOG_INFO, kLogTag,
+                        "setResponseFunctions rebind slot=%d cleaned %d orphaned call(s)",
+                        slot_, cleaned);
+                }
+            }
+        }
+        if (in_ind && !bind_res.client_already_dead) {
+            in_ind->dataCallListChanged(RadioIndicationType::UNSOLICITED, snapshotDataCalls());
+            callbacks_.publishIndication(in_ind, bind_res.generation);
+        }
         return ScopedAStatus::ok();
     }
 
@@ -157,13 +192,16 @@ class YasvaraRadioData final : public BnRadioData {
         const std::vector<std::string>& /*in_dnses*/, int32_t in_pduSessionId,
         const std::optional<SliceInfo>& /*in_sliceInfo*/,
         bool /*in_matchAllRuleAllowed*/) override {
+        // Capture client response proxy at RPC entry so a delayed completion never
+        // delivers an old in_serial to a restarted com.android.phone instance.
+        auto resp = getResponse();
         if (yasvara_rild_get_radio_state(slot_) != 10) {
             SetupDataCallResult res{};
             res.cause = DataCallFailCause::RADIO_POWER_OFF;
             res.suggestedRetryTime = -1;
             res.cid = -1;
             res.active = SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
-            if (auto resp = getResponse()) {
+            if (resp) {
                 resp->setupDataCallResponse(
                     makeResponseInfo(in_serial, RadioError::RADIO_NOT_AVAILABLE), res);
             }
@@ -176,7 +214,8 @@ class YasvaraRadioData final : public BnRadioData {
             (is_roaming && in_dataProfileInfo.roamingProtocol != PdpProtocolType::UNKNOWN)
                 ? in_dataProfileInfo.roamingProtocol
                 : in_dataProfileInfo.protocol;
-        int32_t cid = yasvara_rild_setup_data_call_ex(
+        int32_t per_call_fail_cause = static_cast<int32_t>(DataCallFailCause::ERROR_UNSPECIFIED);
+        int32_t cid = yasvara_rild_setup_data_call_v2(
             slot_,
             in_dataProfileInfo.apn.c_str(),
             static_cast<int32_t>(eff_protocol),
@@ -185,7 +224,8 @@ class YasvaraRadioData final : public BnRadioData {
             in_dataProfileInfo.password.c_str(),
             in_dataProfileInfo.profileId,
             mtu_v4,
-            mtu_v6);
+            mtu_v6,
+            &per_call_fail_cause);
         SetupDataCallResult res{};
         res.suggestedRetryTime = -1;
         if (cid >= 0) {
@@ -193,10 +233,10 @@ class YasvaraRadioData final : public BnRadioData {
             res.cid = cid;
             res.active = SetupDataCallResult::DATA_CONNECTION_STATUS_ACTIVE;
             res.type = PdpProtocolType::IPV4V6;
-            res.ifname = "rmnet_data" + std::to_string(cid % 8);
             res.mtuV4 = mtu_v4;
             res.mtuV6 = mtu_v6;
             res.pduSessionId = in_pduSessionId;
+            bool found_in_snapshot = false;
             // Prefer exact assigned rmnet_data interface and clamped MTUs from Rust engine.
             for (const auto& entry : snapshotDataCalls()) {
                 if (entry.cid == cid) {
@@ -209,18 +249,26 @@ class YasvaraRadioData final : public BnRadioData {
                     res.dnses = entry.dnses;
                     res.gateways = entry.gateways;
                     res.pcscf = entry.pcscf;
+                    found_in_snapshot = true;
                     break;
                 }
             }
-            if (res.addresses.empty() && res.dnses.empty() && res.gateways.empty()) {
+            if (!found_in_snapshot) {
+                populateDataCallNetInfo(res);
+                if (res.ifname.empty()) {
+                    res.ifname = "rmnet_data" + std::to_string(cid % 8);
+                }
+            } else if (res.addresses.empty() && res.dnses.empty() && res.gateways.empty()) {
                 populateDataCallNetInfo(res);
             }
             if (res.type != PdpProtocolType::IPV6 && res.mtuV4 <= 0) {
                 res.mtuV4 = kDefaultMtuV4;
             }
         } else {
-            const int32_t raw_cause =
-                (cid < -1) ? -cid : static_cast<int32_t>(DataCallFailCause::ERROR_UNSPECIFIED);
+            int32_t raw_cause = per_call_fail_cause;
+            if (raw_cause == 0) {
+                raw_cause = static_cast<int32_t>(DataCallFailCause::ERROR_UNSPECIFIED);
+            }
             res.cause = static_cast<DataCallFailCause>(raw_cause);
             // Return -1 (RETRY_DURATION_UNDEFINED) so Android DataRetryManager uses its
             // exponential backoff instead of hammering setupDataCall every 3s forever.
@@ -228,7 +276,7 @@ class YasvaraRadioData final : public BnRadioData {
             res.cid = -1;
             res.active = SetupDataCallResult::DATA_CONNECTION_STATUS_INACTIVE;
         }
-        if (auto resp = getResponse()) {
+        if (resp) {
             RadioError err = (cid >= 0 || res.cause != DataCallFailCause::NONE)
                                  ? RadioError::NONE
                                  : RadioError::GENERIC_FAILURE;
@@ -246,28 +294,37 @@ class YasvaraRadioData final : public BnRadioData {
 
     ScopedAStatus deactivateDataCall(int32_t in_serial, int32_t in_cid,
                                      DataRequestReason /*in_reason*/) override {
-        int32_t rc = yasvara_rild_deactivate_data_call_for_slot(slot_, in_cid);
-        if (auto resp = getResponse()) {
-            RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
+        auto resp = getResponse();
+        RadioError err = RadioError::NONE;
+        if (in_cid < 0) {
+            err = RadioError::INVALID_ARGUMENTS;
+        } else {
+            // Idempotent (matching stock libqcrilDataModule.so): if the modem/SSR already
+            // disconnected in_cid, return RadioError::NONE so Telephony cleanly clears state.
+            (void)yasvara_rild_deactivate_data_call_for_slot(slot_, in_cid);
+        }
+        if (resp) {
             resp->deactivateDataCallResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus getDataCallList(int32_t in_serial) override {
-        if (auto resp = getResponse()) {
+        auto resp = getResponse();
+        if (resp) {
             resp->getDataCallListResponse(makeResponseInfo(in_serial), snapshotDataCalls());
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus setDataAllowed(int32_t in_serial, bool in_allow) override {
+        auto resp = getResponse();
         int32_t rc = yasvara_rild_set_data_allowed(slot_, in_allow);
         RadioError err = RadioError::NONE;
         if (rc != 0) {
             err = (slot_ < 0 || rc == -1) ? RadioError::INVALID_ARGUMENTS : RadioError::MODEM_ERR;
         }
-        if (auto resp = getResponse()) {
+        if (resp) {
             resp->setDataAllowedResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
@@ -283,6 +340,7 @@ class YasvaraRadioData final : public BnRadioData {
 
     ScopedAStatus setInitialAttachApn(
         int32_t in_serial, const std::optional<DataProfileInfo>& in_info) override {
+        auto resp = getResponse();
         RadioError err = RadioError::NONE;
         if (in_info.has_value()) {
             int32_t rc = yasvara_rild_set_initial_attach_apn(
@@ -297,7 +355,7 @@ class YasvaraRadioData final : public BnRadioData {
                 err = RadioError::GENERIC_FAILURE;
             }
         }
-        if (auto resp = getResponse()) {
+        if (resp) {
             resp->setInitialAttachApnResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
@@ -371,16 +429,22 @@ class YasvaraRadioData final : public BnRadioData {
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus setUserDataEnabled(int32_t in_serial, bool /*in_enabled*/) override {
-        if (auto resp = getResponse()) {
-            resp->setUserDataEnabledResponse(makeResponseInfo(in_serial, RadioError::NONE));
+    ScopedAStatus setUserDataEnabled(int32_t in_serial, bool in_enabled) override {
+        auto resp = getResponse();
+        int32_t rc = yasvara_rild_set_user_data_enabled(slot_, in_enabled);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
+        if (resp) {
+            resp->setUserDataEnabledResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus setUserDataRoamingEnabled(int32_t in_serial, bool /*in_enabled*/) override {
-        if (auto resp = getResponse()) {
-            resp->setUserDataRoamingEnabledResponse(makeResponseInfo(in_serial, RadioError::NONE));
+    ScopedAStatus setUserDataRoamingEnabled(int32_t in_serial, bool in_enabled) override {
+        auto resp = getResponse();
+        int32_t rc = yasvara_rild_set_user_data_roaming_enabled(slot_, in_enabled);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
+        if (resp) {
+            resp->setUserDataRoamingEnabledResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
@@ -398,20 +462,13 @@ class YasvaraRadioData final : public BnRadioData {
     }
 
   private:
-    std::shared_ptr<IRadioDataResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
-    }
-
-    std::shared_ptr<IRadioDataIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioDataResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
     int32_t slot_;
-    std::mutex mutex_;
-    std::shared_ptr<IRadioDataResponse> response_;
-    std::shared_ptr<IRadioDataIndication> indication_;
+    std::shared_ptr<std::mutex> cleanup_mutex_;
+    ClientCallbackSlot<IRadioDataResponse, IRadioDataIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioData>, kNumSimSlots> g_data_services{};

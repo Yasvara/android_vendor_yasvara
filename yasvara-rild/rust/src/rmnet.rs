@@ -17,6 +17,35 @@ pub const RTM_DELADDR: u16 = 21;
 pub const RTM_GETADDR: u16 = 22;
 pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
+pub const RTM_NEWQDISC: u16 = 36;
+pub const RTM_NEWTFILTER: u16 = 44;
+pub const RTM_DELTFILTER: u16 = 45;
+
+/// Linux Traffic Control (`tc`) handles, attributes, and SM8735 hardware Low-Latency pipe priority.
+pub const TC_H_CLSACT: u32 = 0xFFFF_FFF1;
+pub const TC_H_CLSACT_HANDLE: u32 = 0xFFFF_0000;
+pub const TC_H_CLSACT_EGRESS: u32 = 0xFFFF_FFF3;
+pub const TC_ACT_PIPE: i32 = 3;
+pub const TC_U32_TERMINAL: u8 = 1;
+
+pub const TCA_KIND: u16 = 1;
+pub const TCA_OPTIONS: u16 = 2;
+pub const TCA_U32_SEL: u16 = 5;
+pub const TCA_U32_ACT: u16 = 7;
+pub const TCA_ACT_KIND: u16 = 1;
+pub const TCA_ACT_OPTIONS: u16 = 2;
+pub const TCA_SKBEDIT_PARMS: u16 = 2;
+pub const TCA_SKBEDIT_PRIORITY: u16 = 3;
+
+pub const ETH_P_IP: u16 = 0x0800;
+pub const ETH_P_IPV6: u16 = 0x86DD;
+
+/// SM8735 `datarmnet/core/rmnet_config.h` Low-Latency hardware pipe priority cookie:
+/// `RMNET_APS_MAJOR (0x9B6D) << 16 | RMNET_APS_LLB (0x0200) | RMNET_APS_LLC (0x0100) | prio 6`.
+/// Setting `skb->priority` to this value on `clsact` egress steers matching interactive
+/// packets (ICMP, DNS/DoT, VoIP/Gaming DSCP, pure TCP ACKs) directly onto SM8735's
+/// hardware IPA Low-Latency pipe (`epid=5`, `state_id=1`, `aggr_en=0`) + QMAPv5 `aps_prio=1`.
+pub const RMNET_APS_LL_PRIORITY: u32 = 0x9B6D_0306;
 
 /// Netlink message header flags.
 pub const NLM_F_REQUEST: u16 = 1;
@@ -139,12 +168,19 @@ const RTN_UNICAST: u8 = 1;
 const SOCK_DGRAM: i32 = 2;
 const SOCK_RAW: i32 = 3;
 const SOCK_CLOEXEC: i32 = 0x80000;
+const MSG_DONTWAIT: i32 = 0x40;
+const POLLIN: i16 = 0x0001;
+const POLLERR: i16 = 0x0008;
+const POLLNVAL: i16 = 0x0020;
+const NETLINK_RECV_TIMEOUT_MS: i32 = 2_000;
 const ENOENT: i32 = 2;
 const EINTR: i32 = 4;
 const EBADF: i32 = 9;
+const EAGAIN: i32 = 11;
 const EEXIST: i32 = 17;
 const ENODEV: i32 = 19;
 const EADDRNOTAVAIL: i32 = 99;
+const ETIMEDOUT: i32 = 110;
 
 const NLMSG_HDRLEN: usize = 16;
 const RTA_HDRLEN: usize = 4;
@@ -644,8 +680,17 @@ struct SockaddrNl {
     nl_groups: u32,
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod sys {
+    use super::PollFd;
     use core::ffi::c_void;
 
     unsafe extern "C" {
@@ -653,6 +698,7 @@ mod sys {
         pub fn bind(sockfd: i32, addr: *const c_void, addrlen: u32) -> i32;
         pub fn send(sockfd: i32, buf: *const c_void, len: usize, flags: i32) -> isize;
         pub fn recv(sockfd: i32, buf: *mut c_void, len: usize, flags: i32) -> isize;
+        pub fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
         pub fn close(fd: i32) -> i32;
         pub fn open(pathname: *const core::ffi::c_char, flags: i32, ...) -> i32;
         pub fn read(fd: i32, buf: *mut c_void, count: usize) -> isize;
@@ -702,6 +748,7 @@ mod sys {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod sys {
+    use super::PollFd;
     use core::ffi::c_void;
 
     pub unsafe fn socket(_domain: i32, _ty: i32, _protocol: i32) -> i32 {
@@ -714,6 +761,9 @@ mod sys {
         -1
     }
     pub unsafe fn recv(_sockfd: i32, _buf: *mut c_void, _len: usize, _flags: i32) -> isize {
+        -1
+    }
+    pub unsafe fn poll(_fds: *mut PollFd, _nfds: usize, _timeout: i32) -> i32 {
         -1
     }
     pub unsafe fn close(_fd: i32) -> i32 {
@@ -894,6 +944,212 @@ pub fn configure_ipv6_sysctls(ifname: &str) {
     let _ = write_ipv6_conf_sysctl(ifname, b"accept_ra", b"2\n");
 }
 
+fn write_sysfs_net_attr(ifname: &str, suffix: &[u8], value: &[u8]) -> bool {
+    if ifname.is_empty()
+        || ifname.len() >= 16
+        || ifname.as_bytes().iter().any(|&b| b == b'/' || b == 0)
+    {
+        return false;
+    }
+    let prefix = b"/sys/class/net/";
+    let total = prefix.len() + ifname.len() + suffix.len() + 1;
+    if total > 96 {
+        return false;
+    }
+    let mut path = [0u8; 96];
+    let mut off = 0usize;
+    path[off..off + prefix.len()].copy_from_slice(prefix);
+    off += prefix.len();
+    path[off..off + ifname.len()].copy_from_slice(ifname.as_bytes());
+    off += ifname.len();
+    path[off..off + suffix.len()].copy_from_slice(suffix);
+    off += suffix.len();
+    path[off] = 0;
+    write_proc_sysctl(&path[..off + 1], value)
+}
+
+/// Best-effort RPS pin for physical `rmnet_ipa0` (`02` = CPU 1, matching SM8735 `nicmd`
+/// and `rmnet_shs` `DEF_PHY_CPU = 1`). Silently no-ops if DAC forbids non-root writes.
+pub fn configure_rmnet_ipa0_rps() {
+    let _ = write_sysfs_net_attr("rmnet_ipa0", b"/queues/rx-0/rps_cpus", b"02\n");
+}
+
+/// Best-effort RPS/RFS setup for dynamic `rmnet_data*` VNDs (`7d` = CPUs 0,2,3,4,5,6 and
+/// `rps_flow_cnt = 4096`) so `rmnet_shs` multi-core RX steering wakes up on `NETDEV_UP`.
+pub fn configure_rmnet_rps(ifname: &str) {
+    let _ = write_sysfs_net_attr(ifname, b"/queues/rx-0/rps_cpus", b"7d\n");
+    let _ = write_sysfs_net_attr(ifname, b"/queues/rx-0/rps_flow_cnt", b"4096\n");
+}
+
+fn parse_sysfs_u64(raw: &[u8]) -> Option<u64> {
+    core::str::from_utf8(raw).ok()?.trim().parse::<u64>().ok()
+}
+
+fn read_sysfs_net_u64(ifname: &str, suffix: &[u8]) -> Option<u64> {
+    const O_RDONLY: i32 = 0;
+    const O_CLOEXEC: i32 = 0x80000;
+
+    if ifname.is_empty()
+        || ifname.len() >= 16
+        || ifname.as_bytes().iter().any(|&b| b == b'/' || b == 0)
+    {
+        return None;
+    }
+    let prefix = b"/sys/class/net/";
+    let total = prefix.len() + ifname.len() + suffix.len() + 1;
+    if total > 96 {
+        return None;
+    }
+    let mut path = [0u8; 96];
+    let mut off = 0usize;
+    path[off..off + prefix.len()].copy_from_slice(prefix);
+    off += prefix.len();
+    path[off..off + ifname.len()].copy_from_slice(ifname.as_bytes());
+    off += ifname.len();
+    path[off..off + suffix.len()].copy_from_slice(suffix);
+    off += suffix.len();
+    path[off] = 0;
+
+    let fd = unsafe { sys::open(path.as_ptr().cast(), O_RDONLY | O_CLOEXEC) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 32];
+    let n = unsafe { sys::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe {
+        sys::close(fd);
+    }
+    if n <= 0 {
+        return None;
+    }
+    parse_sysfs_u64(&buf[..n as usize])
+}
+
+/// Reads `/sys/class/net/<ifname>/statistics/{rx_packets,tx_packets}` for zero-overhead
+/// silent data-stall detection.
+pub fn read_iface_rx_tx_packets(ifname: &str) -> Option<(u64, u64)> {
+    let rx = read_sysfs_net_u64(ifname, b"/statistics/rx_packets")?;
+    let tx = read_sysfs_net_u64(ifname, b"/statistics/tx_packets")?;
+    Some((rx, tx))
+}
+
+/// Single `struct tc_u32_key` match specification (network byte order `mask`/`val` at `off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcU32Key {
+    pub mask_be: u32,
+    pub val_be: u32,
+    pub off: i32,
+}
+
+fn push_tcmsg(
+    buf: &mut Vec<u8>,
+    ifindex: u32,
+    handle: u32,
+    parent: u32,
+    info: u32,
+) {
+    buf.push(AF_UNSPEC);
+    buf.push(0); // pad1
+    buf.extend_from_slice(&0u16.to_ne_bytes()); // pad2
+    buf.extend_from_slice(&(ifindex as i32).to_ne_bytes());
+    buf.extend_from_slice(&handle.to_ne_bytes());
+    buf.extend_from_slice(&parent.to_ne_bytes());
+    buf.extend_from_slice(&info.to_ne_bytes());
+}
+
+/// Builds an idempotent `RTM_NEWQDISC` (`NLM_F_CREATE | NLM_F_EXCL`) attaching `clsact`
+/// on `ifindex`. Preserves any existing `clsact` filters (such as Android `netd`'s pref 6 BPF).
+pub fn build_rtm_newqdisc_clsact(ifindex: u32, seq: u32) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(64);
+    push_nlmsghdr(
+        &mut buf,
+        RTM_NEWQDISC,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+        seq,
+    );
+    push_tcmsg(&mut buf, ifindex, TC_H_CLSACT_HANDLE, TC_H_CLSACT, 0);
+    push_rtattr(&mut buf, TCA_KIND, b"clsact\0");
+    finalize_nlmsg(&mut buf);
+    buf
+}
+
+/// Builds an `RTM_DELTFILTER` clearing all `clsact` egress filters at `(prio, eth_proto)`
+/// without touching any other priority (such as Android `netd`'s `pref 6`).
+pub fn build_rtm_deltfilter_prio(
+    ifindex: u32,
+    prio: u16,
+    eth_proto: u16,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(48);
+    push_nlmsghdr(&mut buf, RTM_DELTFILTER, NLM_F_REQUEST | NLM_F_ACK, seq);
+    let info = (u32::from(prio) << 16) | u32::from(eth_proto.to_be());
+    push_tcmsg(&mut buf, ifindex, 0, TC_H_CLSACT_EGRESS, info);
+    finalize_nlmsg(&mut buf);
+    buf
+}
+
+/// Builds an `RTM_NEWTFILTER` attaching a `u32` + `skbedit priority <skb_priority> pipe`
+/// rule on `clsact` egress (`TC_H_CLSACT_EGRESS`) at `(prio, eth_proto)`.
+///
+/// Uses `TC_ACT_PIPE (3)` so subsequent filters (like Android `netd`'s pref 6 AccECN BPF)
+/// always execute on the packet right after `skb->priority` is stamped.
+pub fn build_rtm_newtfilter_u32_skbedit(
+    ifindex: u32,
+    prio: u16,
+    eth_proto: u16,
+    keys: &[TcU32Key],
+    skb_priority: u32,
+    seq: u32,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(192 + keys.len() * 16);
+    push_nlmsghdr(
+        &mut buf,
+        RTM_NEWTFILTER,
+        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE,
+        seq,
+    );
+    let info = (u32::from(prio) << 16) | u32::from(eth_proto.to_be());
+    push_tcmsg(&mut buf, ifindex, 0, TC_H_CLSACT_EGRESS, info);
+    push_rtattr(&mut buf, TCA_KIND, b"u32\0");
+    push_nested_rtattr(&mut buf, TCA_OPTIONS, |opts| {
+        // struct tc_u32_sel (16B header + nkeys * 16B struct tc_u32_key)
+        let mut sel = Vec::with_capacity(16 + keys.len() * 16);
+        sel.push(TC_U32_TERMINAL); // flags
+        sel.push(0); // offshift
+        sel.push(keys.len().min(u8::MAX as usize) as u8); // nkeys
+        sel.push(0); // alignment pad before __be16 offmask
+        sel.extend_from_slice(&0u16.to_ne_bytes()); // offmask
+        sel.extend_from_slice(&0u16.to_ne_bytes()); // off
+        sel.extend_from_slice(&0i16.to_ne_bytes()); // offoff
+        sel.extend_from_slice(&0i16.to_ne_bytes()); // hoff
+        sel.extend_from_slice(&0u32.to_ne_bytes()); // hmask
+        for k in keys.iter().take(u8::MAX as usize) {
+            sel.extend_from_slice(&k.mask_be.to_be_bytes());
+            sel.extend_from_slice(&k.val_be.to_be_bytes());
+            sel.extend_from_slice(&k.off.to_ne_bytes());
+            sel.extend_from_slice(&0i32.to_ne_bytes()); // offmask = 0
+        }
+        push_rtattr(opts, TCA_U32_SEL, &sel);
+
+        // TCA_U32_ACT -> slot 1 -> skbedit priority <skb_priority> TC_ACT_PIPE
+        push_nested_rtattr(opts, TCA_U32_ACT, |acts| {
+            push_nested_rtattr(acts, 1, |act1| {
+                push_rtattr(act1, TCA_ACT_KIND, b"skbedit\0");
+                push_nested_rtattr(act1, TCA_ACT_OPTIONS, |skbo| {
+                    // struct tc_skbedit = tc_gen (20 bytes): index, capab, action, refcnt, bindcnt
+                    let mut parms = [0u8; 20];
+                    parms[8..12].copy_from_slice(&TC_ACT_PIPE.to_ne_bytes());
+                    push_rtattr(skbo, TCA_SKBEDIT_PARMS, &parms);
+                    push_rtattr(skbo, TCA_SKBEDIT_PRIORITY, &skb_priority.to_ne_bytes());
+                });
+            });
+        });
+    });
+    finalize_nlmsg(&mut buf);
+    buf
+}
+
 /// Parses an `RTM_GETADDR` dump buffer and collects all `RT_SCOPE_UNIVERSE` (global)
 /// IPv4 and IPv6 addresses belonging to `target_ifindex`.
 fn parse_global_addrs_from_dump(
@@ -1044,6 +1300,54 @@ impl NetlinkRmnet {
         s
     }
 
+    /// Non-blocking-first bounded receive (`MSG_DONTWAIT` fast path with zero extra
+    /// `poll(2)` syscall when the kernel ACK/dump is already queued, falling back to
+    /// `poll(fd, NETLINK_RECV_TIMEOUT_MS)` so a dropped netlink reply can never deadlock).
+    fn recv_bounded(&self, buf: &mut [u8]) -> Result<usize, i32> {
+        loop {
+            let r = unsafe {
+                sys::recv(
+                    self.fd,
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    MSG_DONTWAIT,
+                )
+            };
+            if r >= 0 {
+                return Ok(r as usize);
+            }
+            let err = sys::last_errno();
+            if err == EINTR {
+                continue;
+            }
+            if err != EAGAIN {
+                return Err(err);
+            }
+            let mut pfd = PollFd {
+                fd: self.fd,
+                events: POLLIN,
+                revents: 0,
+            };
+            let prc = loop {
+                let n = unsafe { sys::poll(&mut pfd, 1, NETLINK_RECV_TIMEOUT_MS) };
+                if n < 0 {
+                    let perr = sys::last_errno();
+                    if perr == EINTR {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                break n;
+            };
+            if prc == 0 {
+                return Err(ETIMEDOUT);
+            }
+            if (pfd.revents & (POLLERR | POLLNVAL)) != 0 {
+                return Err(EBADF);
+            }
+        }
+    }
+
     /// Sends a serialized netlink message over the open socket and drains
     /// the `NLMSG_ERROR` ACK when `NLM_F_ACK` is set so kernel errors are
     /// propagated and `SO_RCVBUF` never leaks.
@@ -1067,26 +1371,15 @@ impl NetlinkRmnet {
             && (u16::from_ne_bytes([msg[6], msg[7]]) & NLM_F_ACK) != 0;
         if expects_ack {
             let mut ack = [0u8; 256];
-            loop {
-                let r = unsafe { sys::recv(self.fd, ack.as_mut_ptr().cast(), ack.len(), 0) };
-                if r < 0 {
-                    let err = sys::last_errno();
-                    if err == EINTR {
-                        continue;
-                    }
-                    return Err(err);
-                }
-                let rlen = r as usize;
-                if rlen >= NLMSG_HDRLEN + 4 {
-                    let msg_type = u16::from_ne_bytes([ack[4], ack[5]]);
-                    if msg_type == NLMSG_ERROR {
-                        let nl_err = i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]);
-                        if nl_err < 0 {
-                            return Err(-nl_err);
-                        }
+            let rlen = self.recv_bounded(&mut ack)?;
+            if rlen >= NLMSG_HDRLEN + 4 {
+                let msg_type = u16::from_ne_bytes([ack[4], ack[5]]);
+                if msg_type == NLMSG_ERROR {
+                    let nl_err = i32::from_ne_bytes([ack[16], ack[17], ack[18], ack[19]]);
+                    if nl_err < 0 {
+                        return Err(-nl_err);
                     }
                 }
-                break;
             }
         }
         Ok(sent)
@@ -1180,22 +1473,7 @@ impl NetlinkRmnet {
         let mut recv_buf = alloc::vec![0u8; 8192];
 
         loop {
-            let r = unsafe {
-                sys::recv(
-                    self.fd,
-                    recv_buf.as_mut_ptr().cast(),
-                    recv_buf.len(),
-                    0,
-                )
-            };
-            if r < 0 {
-                let err = sys::last_errno();
-                if err == EINTR {
-                    continue;
-                }
-                return Err(err);
-            }
-            let rlen = r as usize;
+            let rlen = self.recv_bounded(&mut recv_buf)?;
             if rlen < NLMSG_HDRLEN {
                 break;
             }
@@ -1253,11 +1531,127 @@ impl NetlinkRmnet {
         Ok(())
     }
 
-    /// Applies SM8735 default UL aggregation pipe `{16384, 32, 0, 1_000_000}` and
-    /// low-latency (LL) pipe `{0, 1, 0, 1_000_000, Some(1)}` best-effort.
+    /// Applies SM8735 tuned UL aggregation:
+    /// - Default bulk pipe: `{16384B, 32 pkt, 400 us}` (cuts UL tail jitter vs 1 ms default
+    ///   while preserving full 32-pkt/16KB aggregation on sustained 5G uploads).
+    /// - Hardware LL pipe (`state_id = 1`, `epid=5`): `{0, 1 pkt, 100 us}` (immediate flush).
     fn apply_default_ul_agg_params(&mut self, ifindex: u32, parent_ifindex: u32) {
-        let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 16384, 32, 0, 1_000_000, None);
-        let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 0, 1, 0, 1_000_000, Some(1));
+        let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 16384, 32, 0, 400_000, None);
+        let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 0, 1, 0, 100_000, Some(1));
+    }
+
+    /// Installs idempotent `clsact` egress `u32` + `skbedit priority 0x9B6D0306` rules on
+    /// `ifindex` at `pref 4` (IPv4) & `pref 5` (IPv6) with `TC_ACT_PIPE` (strictly before
+    /// Android `netd`'s `pref 6` BPF filter), steering latency-critical traffic onto SM8735's
+    /// hardware IPA Low-Latency data pipe (`epid=5`, `RMNET_APS_LLC | RMNET_APS_LLB`):
+    /// - ICMP / ICMPv6
+    /// - DNS (UDP/TCP 53) & DNS-over-TLS (TCP 853)
+    /// - VoIP / Gaming / Real-Time Interactive DSCP (`CS5`/`VA`/`EF` and `CS4`)
+    /// - Small TCP control / pure ACK packets (`< 64 B`, preventing ACK starvation under load)
+    ///
+    /// Returns the number of filters successfully installed (best-effort, non-fatal).
+    pub fn install_ll_egress_steering(&mut self, ifindex: u32) -> usize {
+        if self.fd < 0 || ifindex == 0 {
+            return 0;
+        }
+        // 1. Ensure `clsact` exists without disturbing existing `netd` filters (`EEXIST` ok).
+        let qseq = self.next_seq();
+        let qmsg = build_rtm_newqdisc_clsact(ifindex, qseq);
+        match self.send_msg(&qmsg) {
+            Ok(_) | Err(EEXIST) => {}
+            Err(_) => return 0,
+        }
+
+        // 2. Clear only our own pref 4 (IPv4) & pref 5 (IPv6) chains so re-runs never duplicate.
+        for (prio, proto) in [(4u16, ETH_P_IP), (5u16, ETH_P_IPV6)] {
+            let dseq = self.next_seq();
+            let dmsg = build_rtm_deltfilter_prio(ifindex, prio, proto, dseq);
+            let _ = self.send_msg(&dmsg);
+        }
+
+        // 3. Raw-IP Layer-3 match rules (ARPHRD_RAWIP: byte 0 = IP header byte 0).
+        const V4_RULES: &[&[TcU32Key]] = &[
+            // ICMP (proto == 1)
+            &[TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0001_0000, off: 8 }],
+            // DNS UDP dport 53 (IHL == 5, proto == 17, dport == 53)
+            &[
+                TcU32Key { mask_be: 0xFF00_0000, val_be: 0x4500_0000, off: 0 },
+                TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0011_0000, off: 8 },
+                TcU32Key { mask_be: 0x0000_FFFF, val_be: 0x0000_0035, off: 20 },
+            ],
+            // DNS TCP dport 53
+            &[
+                TcU32Key { mask_be: 0xFF00_0000, val_be: 0x4500_0000, off: 0 },
+                TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0006_0000, off: 8 },
+                TcU32Key { mask_be: 0x0000_FFFF, val_be: 0x0000_0035, off: 20 },
+            ],
+            // DoT TCP dport 853 (0x0355)
+            &[
+                TcU32Key { mask_be: 0xFF00_0000, val_be: 0x4500_0000, off: 0 },
+                TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0006_0000, off: 8 },
+                TcU32Key { mask_be: 0x0000_FFFF, val_be: 0x0000_0355, off: 20 },
+            ],
+            // VoIP / Gaming DSCP CS5(40)/VA(44)/EF(46): tos & 0xE0 == 0xA0
+            &[TcU32Key { mask_be: 0x00E0_0000, val_be: 0x00A0_0000, off: 0 }],
+            // Real-time interactive DSCP CS4(32): tos & 0xFC == 0x80
+            &[TcU32Key { mask_be: 0x00FC_0000, val_be: 0x0080_0000, off: 0 }],
+            // Small TCP control / pure ACK (IHL == 5, tot_len < 64, proto == 6)
+            &[
+                TcU32Key { mask_be: 0xFF00_FFC0, val_be: 0x4500_0000, off: 0 },
+                TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0006_0000, off: 8 },
+            ],
+        ];
+        const V6_RULES: &[&[TcU32Key]] = &[
+            // ICMPv6 (next_hdr == 58)
+            &[TcU32Key { mask_be: 0x0000_FF00, val_be: 0x0000_3A00, off: 4 }],
+            // DNS UDP dport 53 (next_hdr == 17, fixed 40B IPv6 header -> dport at off 40)
+            &[
+                TcU32Key { mask_be: 0x0000_FF00, val_be: 0x0000_1100, off: 4 },
+                TcU32Key { mask_be: 0x0000_FFFF, val_be: 0x0000_0035, off: 40 },
+            ],
+            // DoT TCP dport 853 (next_hdr == 6, dport == 853)
+            &[
+                TcU32Key { mask_be: 0x0000_FF00, val_be: 0x0000_0600, off: 4 },
+                TcU32Key { mask_be: 0x0000_FFFF, val_be: 0x0000_0355, off: 40 },
+            ],
+            // VoIP / Gaming DSCP CS5/VA/EF (TC bits 27..20: (tc & 0xE0) == 0xA0)
+            &[TcU32Key { mask_be: 0x0E00_0000, val_be: 0x0A00_0000, off: 0 }],
+            // Real-time interactive DSCP CS4 (TC bits 27..20: (tc & 0xFC) == 0x80)
+            &[TcU32Key { mask_be: 0x0FC0_0000, val_be: 0x0800_0000, off: 0 }],
+            // Small TCP control / pure ACK (payload_len < 64 && next_hdr == 6)
+            &[TcU32Key { mask_be: 0xFFC0_FF00, val_be: 0x0000_0600, off: 4 }],
+        ];
+
+        let mut installed = 0usize;
+        for keys in V4_RULES {
+            let seq = self.next_seq();
+            let msg = build_rtm_newtfilter_u32_skbedit(
+                ifindex,
+                4,
+                ETH_P_IP,
+                keys,
+                RMNET_APS_LL_PRIORITY,
+                seq,
+            );
+            if self.send_msg(&msg).is_ok() {
+                installed += 1;
+            }
+        }
+        for keys in V6_RULES {
+            let seq = self.next_seq();
+            let msg = build_rtm_newtfilter_u32_skbedit(
+                ifindex,
+                5,
+                ETH_P_IPV6,
+                keys,
+                RMNET_APS_LL_PRIORITY,
+                seq,
+            );
+            if self.send_msg(&msg).is_ok() {
+                installed += 1;
+            }
+        }
+        installed
     }
 
     /// Configures the physical `rmnet_ipa0` interface matching stock `nicmd`:
@@ -1333,6 +1727,7 @@ impl NetlinkRmnet {
             }
         }
 
+        configure_rmnet_ipa0_rps();
         Ok(ifindex)
     }
 
@@ -1396,28 +1791,65 @@ impl NetlinkRmnet {
         let nul_pos = name_bytes.iter().position(|&b| b == 0).unwrap_or(name_bytes.len());
         let ifname = core::str::from_utf8(&name_bytes[..nul_pos]).unwrap_or("rmnet_data0");
 
-        let seq = self.next_seq();
-        let msg = build_rtm_newlink_rmnet(parent_ifindex, ifname, mux_id, mtu, seq);
-        let ifindex = match self.send_msg(&msg) {
-            Ok(_) => iface_index(ifname).ok_or(ENODEV)?,
-            Err(EEXIST) => {
-                let existing_idx = iface_index(ifname).ok_or(EEXIST)?;
-                let _ = self.flush_iface_addrs(existing_idx);
-                if mtu > 0 {
-                    let mtu_seq = self.next_seq();
-                    let mtu_msg = build_rtm_setlink(existing_idx, false, mtu, mtu_seq);
-                    self.send_msg(&mtu_msg)?;
+        // Zero-overhead VND reuse (matching stock libnicm_internal.so): if `rmnet_dataN`
+        // already exists in the kernel, skip the doomed `RTM_NEWLINK(CREATE|EXCL)` roundtrip
+        // and directly flush stale global addresses + reset MTU while keeping the link DOWN.
+        let ifindex = if let Some(existing_idx) = iface_index(ifname) {
+            let _ = self.flush_iface_addrs(existing_idx);
+            let down_seq = self.next_seq();
+            let down_msg = build_rtm_setlink(existing_idx, false, mtu, down_seq);
+            self.send_msg(&down_msg)?;
+            existing_idx
+        } else {
+            let seq = self.next_seq();
+            let msg = build_rtm_newlink_rmnet(parent_ifindex, ifname, mux_id, mtu, seq);
+            match self.send_msg(&msg) {
+                Ok(_) => iface_index(ifname).ok_or(ENODEV)?,
+                Err(EEXIST) => {
+                    let existing_idx = iface_index(ifname).ok_or(EEXIST)?;
+                    let _ = self.flush_iface_addrs(existing_idx);
+                    let down_seq = self.next_seq();
+                    let down_msg = build_rtm_setlink(existing_idx, false, mtu, down_seq);
+                    self.send_msg(&down_msg)?;
+                    existing_idx
                 }
-                existing_idx
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
         };
 
         self.apply_default_ul_agg_params(ifindex, parent_ifindex);
+        let _ = self.install_ll_egress_steering(ifindex);
+        configure_rmnet_rps(ifname);
         Ok(ifindex)
     }
 
-    /// Deletes the virtual `rmnet_data*` interface identified by `ifindex`.
+    /// Cleanly tears down a call on `rmnet_data*` **without** issuing `RTM_DELLINK`:
+    /// removes known IPv4/IPv6 addresses, flushes any remaining global addresses, and
+    /// sets the link administratively `IFF_DOWN`.
+    ///
+    /// Matches stock `libnicm_internal.so` VND reuse (`rmnet_dataN` is only deleted on
+    /// modem SSR via [`Self::delete_rmnet_link`]), eliminating 3x kernel `synchronize_rcu()`
+    /// grace periods under global `rtnl_lock()`, `ifindex` churn in `netd`, and IPA
+    /// `mux_channel[]` / `rmnet_port` teardown hazards.
+    pub fn teardown_rmnet_iface(
+        &mut self,
+        ifindex: u32,
+        ip4: Option<([u8; 4], u8)>,
+        ip6: Option<([u8; 16], u8)>,
+    ) {
+        if let Some((addr, pfx)) = ip4 {
+            let _ = self.del_addr_v4(ifindex, addr, pfx);
+        }
+        if let Some((addr, pfx)) = ip6 {
+            let _ = self.del_addr_v6(ifindex, addr, pfx);
+        }
+        let _ = self.flush_iface_addrs(ifindex);
+        let seq = self.next_seq();
+        let down_msg = build_rtm_setlink(ifindex, false, 0, seq);
+        let _ = self.send_msg(&down_msg);
+    }
+
+    /// Deletes the virtual `rmnet_data*` interface identified by `ifindex` (use on SSR).
     pub fn delete_rmnet_link(&mut self, ifindex: u32) -> Result<(), i32> {
         let seq = self.next_seq();
         let msg = build_rtm_dellink(ifindex, seq);
@@ -1883,5 +2315,41 @@ mod tests {
         assert!(!iface_is_up("rmnet_data_nonexistent"));
         assert!(!iface_is_up(""));
         assert!(!iface_is_up("../lo"));
+    }
+
+    #[test]
+    fn test_build_tc_clsact_u32_skbedit_ll_pipe_and_sysfs_u64() {
+        let q = build_rtm_newqdisc_clsact(21, 700);
+        assert_eq!(read_u16(&q, 4), RTM_NEWQDISC);
+        assert_eq!(read_u32(&q, 20), 21); // tcm_ifindex
+        assert_eq!(read_u32(&q, 24), TC_H_CLSACT_HANDLE);
+        assert_eq!(read_u32(&q, 28), TC_H_CLSACT);
+        assert!(q.windows(7).any(|w| w == b"clsact\0"));
+
+        let del = build_rtm_deltfilter_prio(21, 4, ETH_P_IP, 701);
+        assert_eq!(read_u16(&del, 4), RTM_DELTFILTER);
+        assert_eq!(read_u32(&del, 28), TC_H_CLSACT_EGRESS);
+        assert_eq!(read_u32(&del, 32), (4u32 << 16) | u32::from(ETH_P_IP.to_be()));
+
+        let keys = [
+            TcU32Key { mask_be: 0xFF00_FFC0, val_be: 0x4500_0000, off: 0 },
+            TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0006_0000, off: 8 },
+        ];
+        let flt = build_rtm_newtfilter_u32_skbedit(21, 4, ETH_P_IP, &keys, RMNET_APS_LL_PRIORITY, 702);
+        assert_eq!(read_u16(&flt, 4), RTM_NEWTFILTER);
+        assert_eq!(read_u32(&flt, 28), TC_H_CLSACT_EGRESS);
+        assert_eq!(read_u32(&flt, 32), (4u32 << 16) | u32::from(ETH_P_IP.to_be()));
+        assert!(flt.windows(4).any(|w| w == b"u32\0"));
+        assert!(flt.windows(8).any(|w| w == b"skbedit\0"));
+        assert!(flt.windows(4).any(|w| w == RMNET_APS_LL_PRIORITY.to_ne_bytes()));
+        assert!(flt.windows(4).any(|w| w == TC_ACT_PIPE.to_ne_bytes()));
+        // Verify u32 key mask/val encoded big-endian
+        assert!(flt.windows(4).any(|w| w == 0xFF00_FFC0u32.to_be_bytes()));
+        assert!(flt.windows(4).any(|w| w == 0x4500_0000u32.to_be_bytes()));
+
+        assert_eq!(parse_sysfs_u64(b"18120\n"), Some(18120));
+        assert_eq!(parse_sysfs_u64(b"0\r\n"), Some(0));
+        assert_eq!(parse_sysfs_u64(b"bad"), None);
+        assert_eq!(read_iface_rx_tx_packets("../lo"), None);
     }
 }

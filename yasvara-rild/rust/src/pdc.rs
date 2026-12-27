@@ -453,7 +453,7 @@ impl PdcManager {
             if let Some(entry) = self
                 .configs
                 .iter()
-                .find(|c| contains_ascii_icase(&c.description, kw))
+                .find(|c| matches_carrier_keyword(&c.description, kw))
             {
                 return Some(entry);
             }
@@ -495,16 +495,62 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     })
 }
 
+/// Matches `needle` against an MCFG description string case-insensitively.
+/// Short keywords (<= 3 ASCII bytes, e.g. `"tri"`, `"xl"`, `"ais"`) require token
+/// boundaries (start/end or non-alphanumeric separator) so `"tri"` never false-matches
+/// `"Austria_Commercial"` or `"Electric"`.
+fn matches_carrier_keyword(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    if needle.len() > 3 {
+        return contains_ascii_icase(haystack, needle);
+    }
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    for start in 0..=hb.len() - nb.len() {
+        let matched = hb[start..start + nb.len()]
+            .iter()
+            .zip(nb.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b.to_ascii_lowercase());
+        if matched {
+            let left_ok = start == 0 || !hb[start - 1].is_ascii_alphanumeric();
+            let right_ok =
+                start + nb.len() == hb.len() || !hb[start + nb.len()].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn carrier_keywords_for_plmn(mcc: u16, mnc: u16) -> &'static [&'static str] {
     match (mcc, mnc) {
-        // Indonesia (510)
+        // Indonesia (510) — verified against SM8735 MPSS MCFG_TRL descriptors
         (510, 10) => &["telkomsel", "tsel"],
         (510, 1) => &["indosat", "im3"],
-        (510, 11) => &["xl_id", "xlaxiata", "axiata", "xl"],
-        (510, 9) | (510, 28) => &["smartfren"],
-        (510, 89) => &["hutchison", "3id", "tri_id", "three_id"],
+        (510, 11) => &["axiata_idn", "xl_id", "xlaxiata", "axiata", "xl"],
+        (510, 9) | (510, 28) => &["smartfren_vowifi", "smartfren"],
+        (510, 89) => &["tri", "hutchison", "3id", "tri_id", "three_id"],
+        // Philippines (515) — verified against SM8735 MPSS MCFG_TRL descriptors
+        (515, 66) => &["dito_ph", "dito"],
+        (515, 2) => &["globe_philippines", "globe_ph", "globe"],
+        (515, 3) => &["smart_ph", "smart_philippines"],
+        // Saudi Arabia (420) — exact SA suffixes avoid matching BH/IQ/JO/KW configs
+        (420, 1) => &["stc_sa", "stc_ksa"],
+        (420, 3) => &["mobily_sa", "mobily"],
+        (420, 4) => &["zain_sa", "zain_ksa"],
+        // GCC / Middle East (424 AE, 427 QA, 422 OM, 419 KW)
+        (424, 2) => &["etisalat_ae"],
+        (424, 3) => &["du_ae"],
+        (427, 1) => &["ooredoo_qa"],
+        (422, 3) => &["ooredoo_om"],
+        (419, 2) => &["zain_kuwait", "zain_kw"],
+        (419, 3) => &["ooredoo_kw"],
+        (419, 4) => &["stc_kuw", "kuw_commercial"],
         // India (404/405)
-        (405, 840..=874) => &["rjil", "jio"],
+        (405, 840..=874) => &["rjil", "jio", "reliance"],
         (404, 10) | (404, 40) | (404, 45) | (404, 49) => &["airtel"],
         // SEA neighbors
         (525, 1) => &["singtel"],
@@ -514,8 +560,6 @@ fn carrier_keywords_for_plmn(mcc: u16, mnc: u16) -> &'static [&'static str] {
         (502, 16) => &["digi"],
         (520, 3) => &["ais"],
         (520, 4) => &["truemove", "true"],
-        (515, 2) => &["globe"],
-        (515, 3) => &["smart"],
         _ => &[],
     }
 }
@@ -545,5 +589,44 @@ mod tests {
 
         let unknown = mgr.match_config_for_plmn(999, 99).unwrap();
         assert_eq!(unknown.config_id, alloc::vec![0xAA, 0x01]);
+    }
+
+    #[test]
+    fn matches_ph_ksa_and_id_mbns_without_false_substring_collisions() {
+        let mut mgr = PdcManager::new();
+        for (id, desc) in [
+            (1u8, "ROW_Commercial"),
+            (2, "A1_Austria_Commercial"),
+            (3, "TRI"),
+            (4, "Axiata_IDN_Commercial"),
+            (5, "DITO_PH_Commercial"),
+            (6, "Globe_Philippines"),
+            (7, "Smart_Cambodia_Commercial"),
+            (8, "Smart_PH_Commercial"),
+            (9, "STC_BH_Commercial"),
+            (10, "STC_SA_Commercial"),
+            (11, "Zain_IQ_Commercial"),
+            (12, "Zain_SA_Commercial"),
+            (13, "Mobily_SA_Commercial"),
+        ] {
+            mgr.configs.push(PdcConfigEntry {
+                config_id: alloc::vec![id],
+                description: String::from(desc),
+                version: 1,
+                info_queried: true,
+            });
+        }
+
+        // Token-bounded "tri" matches "TRI" (id=3) and NEVER "A1_Austria_Commercial" (id=2).
+        assert_eq!(mgr.match_config_for_plmn(510, 89).unwrap().config_id, alloc::vec![3]);
+        assert_eq!(mgr.match_config_for_plmn(510, 11).unwrap().config_id, alloc::vec![4]);
+        assert_eq!(mgr.match_config_for_plmn(515, 66).unwrap().config_id, alloc::vec![5]);
+        assert_eq!(mgr.match_config_for_plmn(515, 2).unwrap().config_id, alloc::vec![6]);
+        // Smart PH (51503) matches Smart_PH (id=8), never Smart_Cambodia (id=7).
+        assert_eq!(mgr.match_config_for_plmn(515, 3).unwrap().config_id, alloc::vec![8]);
+        // KSA stc (42001) & Zain (42004) match SA variants, never BH/IQ.
+        assert_eq!(mgr.match_config_for_plmn(420, 1).unwrap().config_id, alloc::vec![10]);
+        assert_eq!(mgr.match_config_for_plmn(420, 4).unwrap().config_id, alloc::vec![12]);
+        assert_eq!(mgr.match_config_for_plmn(420, 3).unwrap().config_id, alloc::vec![13]);
     }
 }

@@ -68,16 +68,15 @@ class YasvaraRadioModem final : public BnRadioModem {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioModemResponse>& in_resp,
         const std::shared_ptr<IRadioModemIndication>& in_ind) override {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            response_ = in_resp;
-            indication_ = in_ind;
-        }
-        if (in_ind) {
+        // Hold off publishing indication_ to qrtr_thread until rilConnected() and initial
+        // radioStateChanged() are sent, preventing out-of-order unsolicited indications.
+        ClientBindResult bind_res = callbacks_.bind(in_resp, in_ind, /*publish_indication=*/false);
+        if (in_ind && !bind_res.client_already_dead) {
             in_ind->rilConnected(RadioIndicationType::UNSOLICITED);
             in_ind->radioStateChanged(
                 RadioIndicationType::UNSOLICITED,
                 mapRadioState(yasvara_rild_get_radio_state(slot_)));
+            callbacks_.publishIndication(in_ind, bind_res.generation);
         }
         return ScopedAStatus::ok();
     }
@@ -85,6 +84,7 @@ class YasvaraRadioModem final : public BnRadioModem {
     ScopedAStatus setRadioPower(int32_t in_serial, bool in_powerOn,
                                 bool /*in_forEmergencyCall*/,
                                 bool /*in_preferredForEmergencyCall*/) override {
+        auto resp = getResponse();
         int32_t new_state = yasvara_rild_set_radio_power(slot_, in_powerOn ? 1 : 0);
         RadioError err = RadioError::NONE;
         if (new_state == static_cast<int32_t>(RadioState::UNAVAILABLE)) {
@@ -93,7 +93,6 @@ class YasvaraRadioModem final : public BnRadioModem {
             // DMS transition in progress; return NONE so SST does not permanently abort.
             notifyRadioStateChanged(new_state);
         }
-        auto resp = getResponse();
         if (resp) {
             resp->setRadioPowerResponse(makeResponseInfo(in_serial, err));
         }
@@ -101,8 +100,9 @@ class YasvaraRadioModem final : public BnRadioModem {
     }
 
     ScopedAStatus enableModem(int32_t in_serial, bool in_on) override {
+        auto resp = getResponse();
         int32_t new_state = yasvara_rild_set_radio_power(slot_, in_on ? 1 : 0);
-        if (auto resp = getResponse()) {
+        if (resp) {
             RadioError err = (new_state == static_cast<int32_t>(RadioState::UNAVAILABLE))
                                  ? RadioError::MODEM_ERR
                                  : RadioError::NONE;
@@ -259,8 +259,9 @@ class YasvaraRadioModem final : public BnRadioModem {
     }
 
     ScopedAStatus requestShutdown(int32_t in_serial) override {
+        auto resp = getResponse();
         yasvara_rild_set_radio_power(slot_, 0);
-        if (auto resp = getResponse()) {
+        if (resp) {
             resp->requestShutdownResponse(makeResponseInfo(in_serial));
         }
         return ScopedAStatus::ok();
@@ -279,20 +280,16 @@ class YasvaraRadioModem final : public BnRadioModem {
     }
 
   private:
-    std::shared_ptr<IRadioModemResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioModemResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
-    std::shared_ptr<IRadioModemIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioModemIndication> getIndication() const {
+        return callbacks_.getIndication();
     }
 
     int32_t slot_;
-    std::mutex mutex_;
-    std::shared_ptr<IRadioModemResponse> response_;
-    std::shared_ptr<IRadioModemIndication> indication_;
+    ClientCallbackSlot<IRadioModemResponse, IRadioModemIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioModem>, kNumSimSlots> g_modem_services{};

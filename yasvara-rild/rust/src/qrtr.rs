@@ -424,6 +424,41 @@ pub fn poll_fds_u64(fds: &[i32], timeout_ms: i32) -> Result<u64, i32> {
     }
 }
 
+/// Sends a raw QMI payload on `fd` using a single non-blocking `MSG_DONTWAIT` `sendto`
+/// (retrying only `EINTR`, never sleeping in `poll_writable`). Safe to call under brief
+/// lock while the owning socket is verified alive — eliminates raw-FD-after-unlock ABA
+/// without ever stalling `RUNTIME.lock()`.
+pub fn send_qmi_nonblocking_fd(fd: i32, endpoint: QrtrEndpoint, payload: &[u8]) -> Result<(), i32> {
+    if fd < 0 {
+        return Err(EBADF);
+    }
+    let dest = SockAddrQrtr {
+        sq_family: AF_QIPCRTR as u16,
+        sq_node: endpoint.node,
+        sq_port: endpoint.port,
+    };
+    loop {
+        let sent = unsafe {
+            sendto(
+                fd,
+                payload.as_ptr(),
+                payload.len(),
+                MSG_DONTWAIT,
+                &dest,
+                size_of::<SockAddrQrtr>() as u32,
+            )
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let err = last_errno();
+        if err == EINTR {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 /// Sends a raw QMI payload on a cloned QRTR `fd` to `endpoint` without holding any runtime lock.
 ///
 /// Retries on `EINTR` and performs bounded `POLLOUT` backoff on `EAGAIN`.

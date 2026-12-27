@@ -21,14 +21,15 @@ namespace {
 
 constexpr const char* kLogTag = "yasvara_rild";
 std::atomic<bool> g_running{true};
-int g_shutdown_efd = -1;
+std::atomic<int> g_shutdown_efd{-1};
 
 // Async-signal-safe handler: sets flag and wakes main() from poll() via eventfd.
 void handleSignal(int) {
     g_running.store(false, std::memory_order_relaxed);
-    if (g_shutdown_efd >= 0) {
+    int fd = g_shutdown_efd.load(std::memory_order_acquire);
+    if (fd >= 0) {
         uint64_t one = 1;
-        ssize_t ignored = ::write(g_shutdown_efd, &one, sizeof(one));
+        ssize_t ignored = ::write(fd, &one, sizeof(one));
         (void)ignored;
     }
 }
@@ -79,6 +80,9 @@ void drainIndications() {
             case YASVARA_IND_USSD:
                 yasvara::rild::dispatchRadioVoiceUssdIndication(ind.slot);
                 break;
+            case YASVARA_IND_LINK_CAPACITY_ESTIMATE_CHANGED:
+                yasvara::rild::dispatchRadioLinkCapacityIndication(ind.slot, ind.arg0, ind.arg1);
+                break;
             default:
                 break;
         }
@@ -88,11 +92,12 @@ void drainIndications() {
 }  // namespace
 
 int main() {
-    g_shutdown_efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
-    if (g_shutdown_efd < 0) {
+    int efd = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (efd < 0) {
         __android_log_print(ANDROID_LOG_ERROR, kLogTag, "eventfd() failed: %d", errno);
         return 1;
     }
+    g_shutdown_efd.store(efd, std::memory_order_release);
 
     installSignalHandlers();
 
@@ -136,13 +141,13 @@ int main() {
 
     // Block main thread with 0% CPU until SIGTERM or SIGINT signals g_shutdown_efd.
     struct pollfd pfd {};
-    pfd.fd = g_shutdown_efd;
+    pfd.fd = efd;
     pfd.events = POLLIN;
     while (g_running.load(std::memory_order_relaxed)) {
         int prc = ::poll(&pfd, 1, -1);
         if (prc > 0 && (pfd.revents & POLLIN)) {
             uint64_t val = 0;
-            ssize_t ignored = ::read(g_shutdown_efd, &val, sizeof(val));
+            ssize_t ignored = ::read(efd, &val, sizeof(val));
             (void)ignored;
             break;
         }
@@ -152,12 +157,15 @@ int main() {
     }
 
     g_running.store(false, std::memory_order_relaxed);
+    yasvara_rild_shutdown_notify();
     if (qrtr_thread.joinable()) {
         qrtr_thread.join();
     }
 
-    ::close(g_shutdown_efd);
-    g_shutdown_efd = -1;
+    int close_fd = g_shutdown_efd.exchange(-1, std::memory_order_acq_rel);
+    if (close_fd >= 0) {
+        ::close(close_fd);
+    }
 
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "yasvara_rild exiting cleanly");
     return 0;

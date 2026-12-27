@@ -91,9 +91,7 @@ class YasvaraRadioSim final : public BnRadioSim {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioSimResponse>& in_resp,
         const std::shared_ptr<IRadioSimIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        (void)callbacks_.bind(in_resp, in_ind);
         return ScopedAStatus::ok();
     }
 
@@ -256,6 +254,7 @@ class YasvaraRadioSim final : public BnRadioSim {
         return ScopedAStatus::ok();
     }
     ScopedAStatus getImsiForApp(int32_t in_serial, const std::string& in_aid) override {
+        auto r = getResponse();
         std::array<char, 32> imsi_buf{};
         int32_t rc = yasvara_rild_get_imsi(
             slot_, in_aid.c_str(), imsi_buf.data(), static_cast<int32_t>(imsi_buf.size()));
@@ -265,7 +264,7 @@ class YasvaraRadioSim final : public BnRadioSim {
             bool present = (yasvara_rild_get_sim_card_state(slot_) == CardStatus::STATE_PRESENT);
             err = present ? RadioError::SIM_ERR : RadioError::INVALID_SIM_STATE;
         }
-        if (auto r = getResponse()) {
+        if (r) {
             r->getImsiForAppResponse(makeResponseInfo(in_serial, err), imsi);
         }
         return ScopedAStatus::ok();
@@ -317,6 +316,7 @@ class YasvaraRadioSim final : public BnRadioSim {
         return ScopedAStatus::ok();
     }
     ScopedAStatus iccIoForApp(int32_t in_serial, const IccIo& in_iccIo) override {
+        auto r = getResponse();
         int32_t sw1 = 0;
         int32_t sw2 = 0;
         std::array<char, 1024> resp_hex{};
@@ -342,13 +342,14 @@ class YasvaraRadioSim final : public BnRadioSim {
             res.simResponse = std::string(resp_hex.data());
             err = RadioError::NONE;
         }
-        if (auto r = getResponse()) {
+        if (r) {
             r->iccIoForAppResponse(makeResponseInfo(in_serial, err), res);
         }
         return ScopedAStatus::ok();
     }
     ScopedAStatus iccOpenLogicalChannel(int32_t in_serial, const std::string& in_aid,
                                         int32_t in_p2) override {
+        auto r = getResponse();
         int32_t channel_id = 0;
         std::array<uint8_t, 512> resp_buf{};
         int32_t resp_len = 0;
@@ -367,11 +368,12 @@ class YasvaraRadioSim final : public BnRadioSim {
         } else if (rc == -3) {
             err = RadioError::MISSING_RESOURCE;
         }
-        if (auto r = getResponse())
+        if (r)
             r->iccOpenLogicalChannelResponse(makeResponseInfo(in_serial, err), channel_id, sel_resp);
         return ScopedAStatus::ok();
     }
     ScopedAStatus iccTransmitApduBasicChannel(int32_t in_serial, const SimApdu& in_msg) override {
+        auto r = getResponse();
         int32_t sw1 = 0, sw2 = 0;
         std::array<char, 1024> resp_hex{};
         int32_t rc = yasvara_rild_icc_transmit_apdu(
@@ -385,11 +387,12 @@ class YasvaraRadioSim final : public BnRadioSim {
             res.simResponse = std::string(resp_hex.data());
             err = RadioError::NONE;
         }
-        if (auto r = getResponse())
+        if (r)
             r->iccTransmitApduBasicChannelResponse(makeResponseInfo(in_serial, err), res);
         return ScopedAStatus::ok();
     }
     ScopedAStatus iccTransmitApduLogicalChannel(int32_t in_serial, const SimApdu& in_msg) override {
+        auto r = getResponse();
         int32_t sw1 = 0, sw2 = 0;
         std::array<char, 1024> resp_hex{};
         int32_t rc = yasvara_rild_icc_transmit_apdu(
@@ -403,13 +406,14 @@ class YasvaraRadioSim final : public BnRadioSim {
             res.simResponse = std::string(resp_hex.data());
             err = RadioError::NONE;
         }
-        if (auto r = getResponse())
+        if (r)
             r->iccTransmitApduLogicalChannelResponse(makeResponseInfo(in_serial, err), res);
         return ScopedAStatus::ok();
     }
     ScopedAStatus requestIccSimAuthentication(int32_t in_serial, int32_t in_authContext,
                                               const std::string& in_authData,
                                               const std::string& in_aid) override {
+        auto r = getResponse();
         int32_t sw1 = 0, sw2 = 0;
         std::array<char, 1024> resp_b64{};
         int32_t rc = yasvara_rild_icc_sim_authentication(
@@ -423,7 +427,7 @@ class YasvaraRadioSim final : public BnRadioSim {
             res.simResponse = std::string(resp_b64.data());
             err = RadioError::NONE;
         }
-        if (auto r = getResponse())
+        if (r)
             r->requestIccSimAuthenticationResponse(makeResponseInfo(in_serial, err), res);
         return ScopedAStatus::ok();
     }
@@ -550,20 +554,16 @@ class YasvaraRadioSim final : public BnRadioSim {
     }
 
   private:
-    std::shared_ptr<IRadioSimResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioSimResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
-    std::shared_ptr<IRadioSimIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioSimIndication> getIndication() const {
+        return callbacks_.getIndication();
     }
 
     int32_t slot_;
-    std::mutex mutex_;
-    std::shared_ptr<IRadioSimResponse> response_;
-    std::shared_ptr<IRadioSimIndication> indication_;
+    ClientCallbackSlot<IRadioSimResponse, IRadioSimIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioSim>, kNumSimSlots> g_sim_services{};

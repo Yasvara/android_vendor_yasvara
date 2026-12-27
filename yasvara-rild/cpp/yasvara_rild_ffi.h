@@ -23,6 +23,7 @@ extern "C" {
 #define YASVARA_IND_UICC_APPLICATIONS_ENABLEMENT_CHANGED 9
 #define YASVARA_IND_MODEM_RESET 10
 #define YASVARA_IND_USSD 11
+#define YASVARA_IND_LINK_CAPACITY_ESTIMATE_CHANGED 12
 
 #define YASVARA_MAX_DATA_CALLS 20
 #define YASVARA_MAX_VOICE_CALLS 7
@@ -111,9 +112,34 @@ typedef struct YasvaraNetworkOperator {
     int32_t rat;
 } YasvaraNetworkOperator;
 
+typedef struct YasvaraRildCaScell {
+    int32_t pci;
+    int32_t earfcn;
+    int32_t bandwidth_khz;
+    int32_t activated;
+} YasvaraRildCaScell;
+
+typedef struct YasvaraRildAbiSizes {
+    uint32_t indication;
+    uint32_t data_call;
+    uint32_t data_call_net_info;
+    uint32_t voice_call;
+    uint32_t sim_app;
+    uint32_t card_status;
+    uint32_t signal;
+    uint32_t network_operator;
+    uint32_t phonebook_capacity;
+    uint32_t call_forward_info;
+    uint32_t ca_scell;
+} YasvaraRildAbiSizes;
+
 // Core lifecycle & QRTR event loop
 int32_t yasvara_rild_init(void);
 int32_t yasvara_rild_poll_once(int32_t timeout_ms);
+int32_t yasvara_rild_poll_events(int32_t timeout_ms);
+void yasvara_rild_register_data_call_callback(void (*cb)(int32_t));
+void yasvara_rild_shutdown_notify(void);
+void yasvara_rild_get_abi_sizes(YasvaraRildAbiSizes* out_sizes);
 int32_t yasvara_rild_pop_indication(YasvaraRildIndication* out_ind);
 uint32_t yasvara_rild_indication_dropped_count(void);
 
@@ -204,6 +230,23 @@ int32_t yasvara_rild_get_cell_identity(int32_t slot,
                                        int64_t* out_cid,
                                        int32_t* out_endc,
                                        int32_t* out_dcnr);
+
+int32_t yasvara_rild_get_cell_rf_info(int32_t slot,
+                                      int32_t* out_pci,
+                                      int32_t* out_channel);
+
+int32_t yasvara_rild_get_cell_bandwidth_and_ca(int32_t slot,
+                                               int32_t* out_bandwidth_khz,
+                                               int32_t* out_lte_ca_active,
+                                               YasvaraRildCaScell* out_scells,
+                                               int32_t max_scells,
+                                               int32_t* out_scell_count);
+
+int32_t yasvara_rild_get_lte_vops_supported(int32_t slot);
+int32_t yasvara_rild_set_link_capacity_criteria(int32_t slot,
+                                                int32_t hysteresis_ms,
+                                                int32_t hysteresis_dl_kbps,
+                                                int32_t hysteresis_ul_kbps);
 int32_t yasvara_rild_setup_data_call(int32_t slot,
                                      const char* apn,
                                      int32_t mtu_v4,
@@ -217,6 +260,16 @@ int32_t yasvara_rild_setup_data_call_ex(int32_t slot,
                                         int32_t profile_id,
                                         int32_t mtu_v4,
                                         int32_t mtu_v6);
+int32_t yasvara_rild_setup_data_call_v2(int32_t slot,
+                                        const char* apn,
+                                        int32_t protocol,
+                                        int32_t auth_type,
+                                        const char* user,
+                                        const char* password,
+                                        int32_t profile_id,
+                                        int32_t mtu_v4,
+                                        int32_t mtu_v6,
+                                        int32_t* out_fail_cause);
 int32_t yasvara_rild_set_initial_attach_apn(int32_t slot,
                                             const char* apn,
                                             int32_t protocol,
@@ -226,12 +279,16 @@ int32_t yasvara_rild_set_initial_attach_apn(int32_t slot,
                                             int32_t profile_id);
 int32_t yasvara_rild_deactivate_data_call(int32_t cid);
 int32_t yasvara_rild_deactivate_data_call_for_slot(int32_t slot, int32_t cid);
+int32_t yasvara_rild_cleanup_slot_data_calls(int32_t slot);
+int32_t yasvara_rild_get_last_data_call_fail_cause(int32_t slot);
 int32_t yasvara_rild_active_data_calls(void);
 int32_t yasvara_rild_get_data_calls(int32_t slot,
                                     YasvaraRildDataCall* out_calls,
                                     int32_t max_calls);
 int32_t yasvara_rild_get_data_call_net_info(int32_t cid, YasvaraRildDataCallNetInfo* out_info);
 int32_t yasvara_rild_set_data_allowed(int32_t slot, bool allowed);
+int32_t yasvara_rild_set_user_data_enabled(int32_t slot, bool enabled);
+int32_t yasvara_rild_set_user_data_roaming_enabled(int32_t slot, bool enabled);
 int32_t yasvara_rild_set_indication_filter(int32_t slot, int32_t filter);
 int32_t yasvara_rild_is_roaming(int32_t slot);
 

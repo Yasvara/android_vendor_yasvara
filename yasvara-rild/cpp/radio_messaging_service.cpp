@@ -48,7 +48,7 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
 
     void notifyNewSms() {
         auto ind = getIndication();
-        if (!ind) {
+        if (!ind || !AIBinder_isAlive(ind->asBinder().get())) {
             return;
         }
         std::array<uint8_t, 272> raw_pdu{};
@@ -65,13 +65,12 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioMessagingResponse>& in_resp,
         const std::shared_ptr<IRadioMessagingIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        (void)callbacks_.bind(in_resp, in_ind);
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus sendSms(int32_t in_serial, const GsmSmsMessage& in_message) override {
+        auto r = getResponse();
         int32_t msg_ref = -1;
         int32_t err_code = -1;
         int32_t radio_err = yasvara_rild_sms_send_ex(
@@ -86,13 +85,14 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
             res.messageRef = -1;
             res.errorCode = err_code;
         }
-        if (auto r = getResponse()) {
+        if (r) {
             r->sendSmsResponse(makeResponseInfo(in_serial, err), res);
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus sendSmsExpectMore(int32_t in_serial, const GsmSmsMessage& in_message) override {
+        auto r = getResponse();
         int32_t msg_ref = -1;
         int32_t err_code = -1;
         int32_t radio_err = yasvara_rild_sms_send_expect_more_ex(
@@ -107,7 +107,7 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
             res.messageRef = -1;
             res.errorCode = err_code;
         }
-        if (auto r = getResponse()) {
+        if (r) {
             r->sendSmsExpectMoreResponse(makeResponseInfo(in_serial, err), res);
         }
         return ScopedAStatus::ok();
@@ -207,13 +207,14 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
         return ScopedAStatus::ok();
     }
     ScopedAStatus sendImsSms(int32_t in_serial, const ImsSmsMessage& in_message) override {
+        auto r = getResponse();
         SendSmsResult res{};
         res.messageRef = -1;
         res.ackPDU = "";
         res.errorCode = -1;
 
         if (in_message.gsmMessage.empty()) {
-            if (auto r = getResponse()) {
+            if (r) {
                 r->sendImsSmsResponse(
                     makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED), res);
             }
@@ -239,7 +240,7 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
             res.messageRef = -1;
             res.errorCode = out_err_code;
         }
-        if (auto r = getResponse()) {
+        if (r) {
             r->sendImsSmsResponse(makeResponseInfo(in_serial, err), res);
         }
         return ScopedAStatus::ok();
@@ -286,20 +287,16 @@ class YasvaraRadioMessaging final : public BnRadioMessaging {
     }
 
   private:
-    std::shared_ptr<IRadioMessagingResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioMessagingResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
-    std::shared_ptr<IRadioMessagingIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioMessagingIndication> getIndication() const {
+        return callbacks_.getIndication();
     }
 
     int32_t slot_;
-    std::mutex mutex_;
-    std::shared_ptr<IRadioMessagingResponse> response_;
-    std::shared_ptr<IRadioMessagingIndication> indication_;
+    ClientCallbackSlot<IRadioMessagingResponse, IRadioMessagingIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioMessaging>, kNumSimSlots> g_messaging_services{};

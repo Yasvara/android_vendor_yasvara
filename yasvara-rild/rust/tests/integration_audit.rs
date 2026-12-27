@@ -3,21 +3,30 @@
 use core::ffi::c_char;
 use core::mem::size_of;
 use core::ptr;
+use std::sync::{Arc, Barrier, Mutex};
+use std::thread;
 use yasvara_rild_rs::ffi::{
-    yasvara_rild_active_data_calls, yasvara_rild_deactivate_data_call, yasvara_rild_get_data_calls,
+    yasvara_rild_active_data_calls, yasvara_rild_cleanup_slot_data_calls,
+    yasvara_rild_deactivate_data_call, yasvara_rild_get_abi_sizes, yasvara_rild_get_data_calls,
     yasvara_rild_get_num_slots, yasvara_rild_get_radio_state, yasvara_rild_get_reg_state,
     yasvara_rild_get_signal, yasvara_rild_get_sim_card_state, yasvara_rild_get_voice_calls,
     yasvara_rild_indication_dropped_count, yasvara_rild_init, yasvara_rild_is_emergency_number,
-    yasvara_rild_poll_once, yasvara_rild_pop_indication, yasvara_rild_set_radio_power,
-    yasvara_rild_setup_data_call, yasvara_rild_sms_send, yasvara_rild_voice_answer,
+    yasvara_rild_poll_once, yasvara_rild_pop_indication, yasvara_rild_set_indication_filter,
+    yasvara_rild_set_radio_power, yasvara_rild_set_user_data_enabled,
+    yasvara_rild_set_user_data_roaming_enabled, yasvara_rild_setup_data_call,
+    yasvara_rild_shutdown_notify, yasvara_rild_sms_send, yasvara_rild_voice_answer,
     yasvara_rild_voice_dial, yasvara_rild_voice_get_mute, yasvara_rild_voice_hangup,
-    yasvara_rild_voice_set_mute, RildDataCall, RildVoiceCall,
+    yasvara_rild_voice_set_mute, RildAbiSizes, RildDataCall, RildVoiceCall,
 };
 use yasvara_rild_rs::indications::{IndicationKind, RildIndication};
 use yasvara_rild_rs::modem_sim::RadioState;
+use yasvara_rild_rs::network_data::yasvara_rild_get_last_data_call_fail_cause;
+
+static ITEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
 fn integration_radio_power_pushes_indication_and_drains_cleanly() {
+    let _guard = ITEST_LOCK.lock().unwrap();
     assert_eq!(yasvara_rild_init(), 0);
     assert_eq!(yasvara_rild_get_num_slots(), 2);
 
@@ -44,6 +53,7 @@ fn integration_radio_power_pushes_indication_and_drains_cleanly() {
 
 #[test]
 fn integration_data_and_voice_call_list_snapshots_and_indications() {
+    let _guard = ITEST_LOCK.lock().unwrap();
     assert_eq!(size_of::<RildDataCall>(), 52);
     assert_eq!(size_of::<RildVoiceCall>(), 80);
 
@@ -158,4 +168,65 @@ fn integration_data_and_voice_call_list_snapshots_and_indications() {
         -1
     );
     assert_eq!(unsafe { yasvara_rild_get_signal(5, ptr::null_mut(), ptr::null_mut()) }, -1);
+}
+
+#[test]
+fn integration_multithreaded_ffi_stress_and_abi_parity() {
+    let _guard = ITEST_LOCK.lock().unwrap();
+    assert_eq!(yasvara_rild_init(), 0);
+
+    // Verify all 11 FFI struct ABI sizes.
+    let mut abi = RildAbiSizes {
+        indication: 0,
+        data_call: 0,
+        data_call_net_info: 0,
+        voice_call: 0,
+        sim_app: 0,
+        card_status: 0,
+        signal: 0,
+        network_operator: 0,
+        phonebook_capacity: 0,
+        call_forward_info: 0,
+        ca_scell: 0,
+    };
+    unsafe { yasvara_rild_get_abi_sizes(&mut abi) };
+    assert_eq!(abi.indication, 16);
+    assert_eq!(abi.data_call, 52);
+    assert_eq!(abi.data_call_net_info, 1168);
+    assert_eq!(abi.voice_call, 80);
+    assert_eq!(abi.sim_app, 144);
+    assert_eq!(abi.card_status, 1400);
+    assert_eq!(abi.signal, 40);
+    assert_eq!(abi.network_operator, 120);
+    assert_eq!(abi.phonebook_capacity, 40);
+    assert_eq!(abi.call_forward_info, 84);
+    assert_eq!(abi.ca_scell, 16);
+
+    // Hammer the global FFI runtime concurrently from 8 threads (mirroring the 8 Binder workers).
+    let barrier = Arc::new(Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for tid in 0..8usize {
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let slot = (tid % 2) as i32;
+            let mut calls = [RildDataCall::default(); 8];
+            let mut ind = RildIndication::EMPTY;
+            for i in 0..200i32 {
+                assert_eq!(yasvara_rild_set_indication_filter(slot, if i % 2 == 0 { 0x1F } else { 0x01 }), 0);
+                assert!(yasvara_rild_cleanup_slot_data_calls(slot) >= 0);
+                let _ = yasvara_rild_get_last_data_call_fail_cause(slot);
+                let n = unsafe { yasvara_rild_get_data_calls(slot, calls.as_mut_ptr(), 8) };
+                assert!(n >= 0);
+                let _ = yasvara_rild_set_user_data_enabled(slot, i % 2 == 0);
+                let _ = yasvara_rild_set_user_data_roaming_enabled(slot, i % 3 == 0);
+                let _ = unsafe { yasvara_rild_pop_indication(&mut ind) };
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    yasvara_rild_shutdown_notify();
+    assert_eq!(yasvara_rild_active_data_calls(), 0);
 }

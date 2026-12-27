@@ -53,7 +53,7 @@ class YasvaraRadioVoice final : public BnRadioVoice {
 
     void notifyUssd() {
         auto ind = getIndication();
-        if (!ind) {
+        if (!ind || !AIBinder_isAlive(ind->asBinder().get())) {
             return;
         }
         int32_t mode_raw = 0;
@@ -119,9 +119,7 @@ class YasvaraRadioVoice final : public BnRadioVoice {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioVoiceResponse>& in_resp,
         const std::shared_ptr<IRadioVoiceIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        (void)callbacks_.bind(in_resp, in_ind);
         return ScopedAStatus::ok();
     }
 
@@ -480,21 +478,18 @@ class YasvaraRadioVoice final : public BnRadioVoice {
     }
 
   private:
-    std::shared_ptr<IRadioVoiceResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioVoiceResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
-    std::shared_ptr<IRadioVoiceIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioVoiceIndication> getIndication() const {
+        return callbacks_.getIndication();
     }
 
     int32_t slot_;
     std::mutex mutex_;
     bool vonr_enabled_ = true;
-    std::shared_ptr<IRadioVoiceResponse> response_;
-    std::shared_ptr<IRadioVoiceIndication> indication_;
+    ClientCallbackSlot<IRadioVoiceResponse, IRadioVoiceIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioVoice>, kNumSimSlots> g_voice_services{};

@@ -33,6 +33,7 @@ pub enum IndicationKind {
     UiccApplicationsEnablementChanged = 9,
     ModemReset = 10,
     Ussd = 11,
+    LinkCapacityEstimateChanged = 12,
 }
 
 impl IndicationKind {
@@ -52,6 +53,7 @@ impl IndicationKind {
             9 => Some(Self::UiccApplicationsEnablementChanged),
             10 => Some(Self::ModemReset),
             11 => Some(Self::Ussd),
+            12 => Some(Self::LinkCapacityEstimateChanged),
             _ => None,
         }
     }
@@ -407,13 +409,14 @@ mod tests {
         assert_eq!(IndicationKind::UiccApplicationsEnablementChanged as i32, 9);
         assert_eq!(IndicationKind::ModemReset as i32, 10);
         assert_eq!(IndicationKind::Ussd as i32, 11);
+        assert_eq!(IndicationKind::LinkCapacityEstimateChanged as i32, 12);
 
-        for raw in 0..=11 {
+        for raw in 0..=12 {
             let kind = IndicationKind::from_i32(raw).expect("valid discriminant");
             assert_eq!(kind.as_i32(), raw);
         }
         assert_eq!(IndicationKind::from_i32(-1), None);
-        assert_eq!(IndicationKind::from_i32(12), None);
+        assert_eq!(IndicationKind::from_i32(13), None);
     }
 
     #[test]

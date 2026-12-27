@@ -6,20 +6,18 @@
 //! host `cargo test` execution.
 
 use alloc::vec::Vec;
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, CStr};
-use core::hint::spin_loop;
-use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::fast_mutex::FastMutex;
 use crate::indications::{IndicationKind, IndicationQueue, MtSmsPduQueue, RildIndication};
 use crate::modem_sim::{
-    self, CardState, ModemSimEngine, QmiDispatchEvent, RadioState, NUM_SIM_SLOTS, UIM_EF_ICCID,
-    UIM_EF_IMSI, UIM_PATH_MF,
+    self, CardState, IccIoResultData, ModemSimEngine, QmiDispatchEvent, RadioState, NUM_SIM_SLOTS,
+    UIM_EF_ICCID, UIM_EF_IMSI, UIM_PATH_MF,
 };
 use crate::network_data::{
-    DataCallParams, NetworkDataEngine, NetworkSignal, OperatorInfo, RadioTech, RegState,
-    MAX_DATA_CALLS, MAX_SIM_SLOTS,
+    self, DataCallParams, DetachedDataCall, NetworkDataEngine, NetworkSignal, OperatorInfo,
+    RadioTech, RegState, RildDataCallNetInfo, WdsDeferredWork, MAX_DATA_CALLS, MAX_SIM_SLOTS,
 };
 use crate::pdc::{self, PdcAction, PdcManager, PDC_CONFIG_TYPE_MODEM_SW};
 use crate::qmi_codecs::{self, QMI_CTRL_IND, QMI_CTRL_RESP};
@@ -76,8 +74,6 @@ const QMI_WMS_BIND_SUBSCRIPTION: u16 = 0x004C;
 const QMI_VOICE_BIND_SUBSCRIPTION: u16 = 0x0044;
 /// QMI `DSD_BIND_SUBSCRIPTION` (`0x0027`) message ID (TLV `0x01: u32 LE = slot + 1`).
 const QMI_DSD_BIND_SUBSCRIPTION: u16 = 0x0027;
-/// QMI `WDS_SET_EVENT_REPORT` (`0x0001`) message ID (dormancy TLV `0x13: u8`).
-const QMI_WDS_SET_EVENT_REPORT: u16 = 0x0001;
 /// QMI `NAS_PERFORM_NETWORK_SCAN` (`0x0021`) message ID.
 const QMI_NAS_PERFORM_NETWORK_SCAN: u16 = 0x0021;
 /// Maximum automatic retries for failed `*_BIND_SUBSCRIPTION` requests.
@@ -126,65 +122,8 @@ fn encode_dsd_bind_subscription(txn: u16, slot: usize) -> Vec<u8> {
 }
 
 fn encode_wds_set_event_report(txn: u16, filter: i32) -> Vec<u8> {
-    let dormancy_on = u8::from(filter < 0 || (filter & 0x04) != 0);
-    let mut b = qmi_codecs::StackTlvBuilder::<16>::new_request(txn, QMI_WDS_SET_EVENT_REPORT);
-    b.push_u8(0x13, dormancy_on); // report_dormancy_status
-    b.finish_vec()
-}
-
-/// Minimal `no_std`-compatible spin lock for synchronizing the global runtime.
-struct SpinLock<T> {
-    locked: AtomicBool,
-    data: UnsafeCell<T>,
-}
-
-unsafe impl<T: Send> Send for SpinLock<T> {}
-unsafe impl<T: Send> Sync for SpinLock<T> {}
-
-struct SpinLockGuard<'a, T> {
-    lock: &'a SpinLock<T>,
-}
-
-impl<T> SpinLock<T> {
-    const fn new(value: T) -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            data: UnsafeCell::new(value),
-        }
-    }
-
-    fn lock(&self) -> SpinLockGuard<'_, T> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            while self.locked.load(Ordering::Relaxed) {
-                spin_loop();
-            }
-        }
-        SpinLockGuard { lock: self }
-    }
-}
-
-impl<T> Deref for SpinLockGuard<'_, T> {
-    type Target = T;
-
-    fn deref(&self) -> &Self::Target {
-        unsafe { &*self.lock.data.get() }
-    }
-}
-
-impl<T> DerefMut for SpinLockGuard<'_, T> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe { &mut *self.lock.data.get() }
-    }
-}
-
-impl<T> Drop for SpinLockGuard<'_, T> {
-    fn drop(&mut self) {
-        self.lock.locked.store(false, Ordering::Release);
-    }
+    let dormancy_on = filter < 0 || (filter & 0x04) != 0;
+    qmi_codecs::encode_wds_set_event_report(txn, dormancy_on)
 }
 
 /// Per-SIM-slot dedicated QRTR client sockets (each bound via QMI `*_BIND_SUBSCRIPTION`).
@@ -294,6 +233,7 @@ pub struct RildRuntime {
     probed_svcs: u16,
     dms_reset_sent: bool,
     ssr_in_progress: bool,
+    ssr_gen: u64,
     desired_radio_on: [bool; NUM_SIM_SLOTS],
     /// Ring buffer of `(txn_id, op_mode, recorded_ms)` for `DMS_SET_OPERATING_MODE (0x002E)` tracking.
     pending_dms_txns: [(u16, u8, u64); 16],
@@ -317,6 +257,8 @@ pub struct RildRuntime {
     indication_filter: [i32; NUM_SIM_SLOTS],
     preferred_data_modem: u8,
     data_allowed: [bool; NUM_SIM_SLOTS],
+    user_data_enabled: [bool; NUM_SIM_SLOTS],
+    user_data_roaming_enabled: [bool; NUM_SIM_SLOTS],
     data_call_list_cb: Option<extern "C" fn(i32)>,
     provisioned_slots: [bool; NUM_SIM_SLOTS],
     imsi_req_sent: [bool; NUM_SIM_SLOTS],
@@ -332,16 +274,33 @@ pub struct RildRuntime {
     /// Ring buffer of completed QMI_UIM response `txn_id`s dispatched by the poll thread.
     completed_uim_txns: [u16; 32],
     completed_uim_cursor: usize,
+    /// Per-transaction `icc_io` result ring buffer keyed by `txn_id` so concurrent
+    /// `iccIOForApp` RPCs and background `EF_ICCID`/`EF_IMSI` reads never clobber each other.
+    pending_icc_io_results: [(u16, Option<IccIoResultData>); 16],
+    pending_icc_io_cursor: usize,
     last_nas_poll_ms: u64,
     nas_fast_poll_ticks: u8,
-    /// Last emitted `(lte_rsrp, lte_rsrq, nr5g_rsrp, gsm_rssi)` per slot for hysteresis deduplication.
-    last_emitted_signal: [(i32, i32, i32, i32); NUM_SIM_SLOTS],
+    /// Last emitted `(lte_rsrp, lte_rsrq, nr5g_rsrp, gsm_rssi, wcdma_rssi)` per slot for hysteresis deduplication.
+    last_emitted_signal: [(i32, i32, i32, i32, i32); NUM_SIM_SLOTS],
     /// Last `(mcc, mnc)` queried via `NAS_GET_PLMN_NAME`/`NAS_GET_SERVING_SYSTEM` per slot to avoid 3s spam.
     plmn_name_queried: [(u16, u16); NUM_SIM_SLOTS],
     /// Bounded retry count for `NAS_GET_PLMN_NAME` per slot when `alpha_long` is still empty.
     plmn_name_retries: [u8; NUM_SIM_SLOTS],
     /// QMI PDC (`0x24`) carrier MBN discovery & activation state machine.
     pdc: PdcManager,
+    /// Last monotonic timestamp when `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` was polled.
+    last_lce_poll_ms: u64,
+    /// Last emitted `(dl_kbps, ul_kbps)` per slot for hysteresis deduplication.
+    last_emitted_lce: [(i32, i32); NUM_SIM_SLOTS],
+    /// Android `setLinkCapacityReportingCriteria` hysteresis interval (ms) per slot.
+    lce_hysteresis_ms: [u32; NUM_SIM_SLOTS],
+    /// Android `setLinkCapacityReportingCriteria` DL/UL kbps deltas per slot.
+    lce_hysteresis_dl_kbps: [i32; NUM_SIM_SLOTS],
+    lce_hysteresis_ul_kbps: [i32; NUM_SIM_SLOTS],
+    /// Last monotonic timestamp when silent data-stall TX/RX counters were sampled.
+    last_stall_check_ms: u64,
+    /// Per-slot silent data-stall watchdog state: `(cid, last_rx, last_tx, tx_only_ticks, last_recovery_ms)`.
+    stall_tracker: [(i32, u64, u64, u8, u64); NUM_SIM_SLOTS],
 }
 
 impl RildRuntime {
@@ -410,6 +369,7 @@ impl RildRuntime {
             probed_svcs: 0,
             dms_reset_sent: false,
             ssr_in_progress: false,
+            ssr_gen: 0,
             desired_radio_on: [false; NUM_SIM_SLOTS],
             pending_dms_txns: [(0, 0, 0); 16],
             pending_dms_cursor: 0,
@@ -432,6 +392,8 @@ impl RildRuntime {
             indication_filter: [-1; NUM_SIM_SLOTS],
             preferred_data_modem: 0,
             data_allowed: [true, false],
+            user_data_enabled: [true, true],
+            user_data_roaming_enabled: [false, false],
             data_call_list_cb: None,
             provisioned_slots: [false; NUM_SIM_SLOTS],
             imsi_req_sent: [false; NUM_SIM_SLOTS],
@@ -445,12 +407,21 @@ impl RildRuntime {
             pending_uim_cursor: 0,
             completed_uim_txns: [0; 32],
             completed_uim_cursor: 0,
+            pending_icc_io_results: core::array::from_fn(|_| (0, None)),
+            pending_icc_io_cursor: 0,
             last_nas_poll_ms: 0,
             nas_fast_poll_ticks: 0,
-            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
+            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
             plmn_name_retries: [0; NUM_SIM_SLOTS],
             pdc: PdcManager::new(),
+            last_lce_poll_ms: 0,
+            last_emitted_lce: [(-1, -1); NUM_SIM_SLOTS],
+            lce_hysteresis_ms: [5_000; NUM_SIM_SLOTS],
+            lce_hysteresis_dl_kbps: [500; NUM_SIM_SLOTS],
+            lce_hysteresis_ul_kbps: [500; NUM_SIM_SLOTS],
+            last_stall_check_ms: 0,
+            stall_tracker: [(-1, 0, 0, 0, 0); NUM_SIM_SLOTS],
         }
     }
 
@@ -471,6 +442,7 @@ impl RildRuntime {
             probed_svcs: 0,
             dms_reset_sent: false,
             ssr_in_progress: false,
+            ssr_gen: 0,
             desired_radio_on: [false; NUM_SIM_SLOTS],
             pending_dms_txns: [(0, 0, 0); 16],
             pending_dms_cursor: 0,
@@ -493,6 +465,8 @@ impl RildRuntime {
             indication_filter: [-1; NUM_SIM_SLOTS],
             preferred_data_modem: 0,
             data_allowed: [true, false],
+            user_data_enabled: [true, true],
+            user_data_roaming_enabled: [false, false],
             data_call_list_cb: None,
             provisioned_slots: [false; NUM_SIM_SLOTS],
             imsi_req_sent: [false; NUM_SIM_SLOTS],
@@ -506,12 +480,21 @@ impl RildRuntime {
             pending_uim_cursor: 0,
             completed_uim_txns: [0; 32],
             completed_uim_cursor: 0,
+            pending_icc_io_results: core::array::from_fn(|_| (0, None)),
+            pending_icc_io_cursor: 0,
             last_nas_poll_ms: 0,
             nas_fast_poll_ticks: 0,
-            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
+            last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
             plmn_name_retries: [0; NUM_SIM_SLOTS],
             pdc: PdcManager::new(),
+            last_lce_poll_ms: 0,
+            last_emitted_lce: [(-1, -1); NUM_SIM_SLOTS],
+            lce_hysteresis_ms: [5_000; NUM_SIM_SLOTS],
+            lce_hysteresis_dl_kbps: [500; NUM_SIM_SLOTS],
+            lce_hysteresis_ul_kbps: [500; NUM_SIM_SLOTS],
+            last_stall_check_ms: 0,
+            stall_tracker: [(-1, 0, 0, 0, 0); NUM_SIM_SLOTS],
         }
     }
 
@@ -814,17 +797,38 @@ impl RildRuntime {
     }
 
     /// Polls NAS state for `slot` using `NAS_GET_SYS_INFO (0x004D)` exclusively
-    /// (never legacy `NAS_GET_SERVING_SYSTEM 0x0024`), plus `NAS_GET_SIG_INFO (0x004F)` when in service.
+    /// (never legacy `NAS_GET_SERVING_SYSTEM 0x0024`), plus `NAS_GET_SIG_INFO (0x004F)`,
+    /// `NAS_GET_CELL_LOCATION_INFO (0x0043)`, `NAS_GET_RF_BAND_INFO (0x0031)`, and
+    /// `NAS_GET_LTE_CPHY_CA_INFO (0x00AC)` when in service so EARFCN/NRARFCN/PCI,
+    /// channel bandwidth (kHz), and LTE CA SCells stay populated.
     fn poll_nas_slot(&mut self, nas_ep: qrtr::QrtrEndpoint, slot: usize) {
         let t_sys = self.alloc_qmi_txn();
         let req_sys = modem_sim::encode_nas_get_sys_info(t_sys);
         let slot_registered = self.is_slot_registered(slot);
+        let is_lte = self
+            .modem_sim
+            .get_reg_state(slot)
+            .is_some_and(|r| r.rat == 14 || r.rat == 19);
         if self.slot_socks[slot].nas.fd() >= 0 {
             let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_sys);
             if slot_registered {
                 let t_sig = self.alloc_qmi_txn();
                 let req_sig = modem_sim::encode_nas_get_sig_info(t_sig);
                 let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_sig);
+
+                let t_cell = self.alloc_qmi_txn();
+                let req_cell = modem_sim::encode_nas_get_cell_location_info(t_cell);
+                let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_cell);
+
+                let t_rf = self.alloc_qmi_txn();
+                let req_rf = modem_sim::encode_nas_get_rf_band_info(t_rf);
+                let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_rf);
+
+                if is_lte {
+                    let t_ca = self.alloc_qmi_txn();
+                    let req_ca = modem_sim::encode_nas_get_lte_cphy_ca_info(t_ca);
+                    let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_ca);
+                }
             }
         }
     }
@@ -864,13 +868,59 @@ impl RildRuntime {
         processed
     }
 
-    /// Performs full modem SSR cleanup when any core modem QMI service
-    /// (`DMS=2`, `NAS=3`, `UIM=11`, `WDS=1`, `DSD=42`) departs via `DEL_SERVER` or `BYE`.
-    fn handle_modem_ssr(&mut self) {
-        if self.ssr_in_progress {
+    fn slot_sock_fd(&self, service_id: u8, slot: usize) -> i32 {
+        if slot >= NUM_SIM_SLOTS {
+            return -1;
+        }
+        match service_id {
+            qmi_codecs::QMI_SVC_UIM => self.uim_sock.fd(),
+            qmi_codecs::QMI_SVC_NAS => self.slot_socks[slot].nas.fd(),
+            qmi_codecs::QMI_SVC_DMS => self.slot_socks[slot].dms.fd(),
+            qmi_codecs::QMI_SVC_WDS => self.slot_socks[slot].wds.fd(),
+            qmi_codecs::QMI_SVC_WMS => self.slot_socks[slot].wms.fd(),
+            qmi_codecs::QMI_SVC_VOICE => self.slot_socks[slot].voice.fd(),
+            svc if svc == QMI_SVC_DSD as u8 => self.slot_socks[slot].dsd.fd(),
+            svc if svc == qmi_ims::QMI_SVC_IMSA as u8 => self.slot_socks[slot].imsa.fd(),
+            svc if svc == qmi_ims::QMI_SVC_IMSS as u8 => self.slot_socks[slot].imss.fd(),
+            _ => -1,
+        }
+    }
+
+    fn record_icc_io_result(&mut self, txn_id: u16, res: IccIoResultData) {
+        if txn_id == 0 {
             return;
         }
+        let idx = self.pending_icc_io_cursor % self.pending_icc_io_results.len();
+        self.pending_icc_io_results[idx] = (txn_id, Some(res));
+        self.pending_icc_io_cursor = self.pending_icc_io_cursor.wrapping_add(1);
+    }
+
+    fn take_icc_io_result(&mut self, txn_id: u16) -> Option<IccIoResultData> {
+        if txn_id == 0 {
+            return None;
+        }
+        for entry in &mut self.pending_icc_io_results {
+            if entry.0 == txn_id {
+                entry.0 = 0;
+                return entry.1.take();
+            }
+        }
+        None
+    }
+
+    /// Performs full modem SSR cleanup when any core modem QMI service
+    /// (`DMS=2`, `NAS=3`, `UIM=11`, `WDS=1`, `DSD=42`) departs via `DEL_SERVER` or `BYE`.
+    ///
+    /// Detaches all active data calls without running blocking Netlink/socket teardown
+    /// under `RUNTIME.lock()`; caller tears them down via
+    /// [`NetworkDataEngine::teardown_detached_call_blocking`] +
+    /// [`network_data::reset_wda_hardware_state_if_older_than`] completely outside the lock.
+    fn handle_modem_ssr(&mut self) -> (Vec<DetachedDataCall>, Option<u32>) {
+        if self.ssr_in_progress {
+            return (Vec::new(), None);
+        }
         self.ssr_in_progress = true;
+        self.ssr_gen = self.ssr_gen.wrapping_add(1);
         log_rild("Modem SSR detected: purging data calls, resetting state, closing per-slot QMI sockets");
 
         // 1. Emit ModemReset + RadioStateChanged(UNAVAILABLE) on all slots.
@@ -889,9 +939,12 @@ impl RildRuntime {
             ));
         }
 
-        // 2. Purge dead data_calls / rmnet_dataN / WDS sockets.
+        // 2. Detach dead data_calls / rmnet_dataN / WDS sockets for unlocked teardown,
+        //    and atomically invalidate WDA/DPM hardware state epoch (returned so post-lock
+        //    cleanup never double-bumps or destroys a newly created post-SSR DPM socket).
+        let ssr_wda_epoch = network_data::bump_wda_ssr_epoch();
         let had_data_calls = self.network_data.active_data_call_count() > 0;
-        let _ = self.network_data.cleanup_on_ssr();
+        let detached_calls = self.network_data.take_all_data_calls_for_ssr();
         self.network_data.wda_initialized = false;
         if had_data_calls {
             for s in 0..NUM_SIM_SLOTS {
@@ -943,15 +996,27 @@ impl RildRuntime {
         self.pending_uim_txns = [(0, 0, 0, 0, 0); 64];
         self.completed_uim_txns = [0; 32];
         self.completed_uim_cursor = 0;
+        for entry in &mut self.pending_icc_io_results {
+            entry.0 = 0;
+            entry.1 = None;
+        }
+        self.pending_icc_io_cursor = 0;
         self.plmn_name_queried = [(0, 0); NUM_SIM_SLOTS];
         self.plmn_name_retries = [0; NUM_SIM_SLOTS];
         self.pdc.reset();
+        self.last_lce_poll_ms = 0;
+        self.last_emitted_lce = [(-1, -1); NUM_SIM_SLOTS];
+        self.last_stall_check_ms = 0;
+        self.stall_tracker = [(-1, 0, 0, 0, 0); NUM_SIM_SLOTS];
 
-        // 5. Explicitly close() all per-slot QMI sockets and UIM socket (never reuse stale FDs).
+        // 5. Explicitly close() all per-slot QMI sockets and UIM socket (never reuse stale FDs),
+        //    and wake any UIM futex waiters immediately so they do not sleep until timeout.
         self.uim_sock.close_and_reset();
         for s in 0..NUM_SIM_SLOTS {
             self.slot_socks[s].close_all();
         }
+        futex_wake_uim();
+        (detached_calls, Some(ssr_wda_epoch))
     }
 
     /// Reopens fresh per-slot QMI sockets and UIM socket when `QRTR_TYPE_NEW_SERVER`
@@ -1137,7 +1202,8 @@ impl RildRuntime {
                 if (0..NUM_SIM_SLOTS)
                     .all(|s| self.slot_socks[s].wds.fd() < 0 || self.wds_bind_ok[s])
                 {
-                    self.probed_svcs |= 0x80;
+                    // Distinct bit 0x200 so WDS never collides with QMI_SVC_PDC (0x80).
+                    self.probed_svcs |= 0x200;
                 }
                 if let Some(wds_ep) = self.qrtr.registry.lookup(QMI_SVC_WDS) {
                     self.send_wds_init_for_slot(wds_ep, slot);
@@ -1182,6 +1248,34 @@ impl RildRuntime {
                     .all(|s| self.slot_socks[s].dsd.fd() < 0 || self.dsd_bind_ok[s])
                 {
                     self.probed_svcs |= 0x100;
+                }
+                // Sync cached user mobile-data & roaming settings AND register unsolicited
+                // QMI_DSD_SYSTEM_STATUS_CHANGE (0x0025 -> 0x0026 IND) + initial GET_SYSTEM_STATUS (0x0024).
+                if ack_ok {
+                    if let Some(dsd_ep) = self.qrtr.registry.lookup(QMI_SVC_DSD) {
+                        let dsd_fd = self.slot_socks[slot].dsd.fd();
+                        if dsd_fd >= 0 {
+                            let txn = self.alloc_qmi_txn();
+                            let req = qmi_codecs::encode_dsd_notify_data_settings(
+                                txn,
+                                Some(self.user_data_enabled[slot]),
+                                Some(self.user_data_roaming_enabled[slot]),
+                            );
+                            let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, dsd_ep, &req);
+
+                            let filter = self.indication_filter[slot];
+                            let full_so = filter < 0 || (filter & 0x12) != 0;
+                            let t_chg = self.alloc_qmi_txn();
+                            let req_chg = qmi_codecs::encode_dsd_system_status_change(
+                                t_chg, full_so, true,
+                            );
+                            let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, dsd_ep, &req_chg);
+
+                            let t_get = self.alloc_qmi_txn();
+                            let req_get = qmi_codecs::encode_dsd_get_system_status(t_get);
+                            let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, dsd_ep, &req_get);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -1603,6 +1697,16 @@ impl RildRuntime {
                         .dispatch_qmi_payload(service_id, slot, hdr.msg_id, payload)
                 };
                 if service_id == qmi_codecs::QMI_SVC_UIM && hdr.ctrl_flags == QMI_CTRL_RESP {
+                    if let Some(
+                        QmiDispatchEvent::IccIoCompleted { slot: s, .. }
+                        | QmiDispatchEvent::IccidUpdated { slot: s }
+                        | QmiDispatchEvent::ImsiUpdated { slot: s },
+                    ) = ev_opt
+                    {
+                        if let Some(res) = self.modem_sim.get_last_icc_io(s).cloned() {
+                            self.record_icc_io_result(hdr.txn_id, res);
+                        }
+                    }
                     self.mark_uim_txn_completed(hdr.txn_id);
                 }
 
@@ -1907,7 +2011,95 @@ impl RildRuntime {
                                 let rat = radio_tech_from_i32(reg.rat);
                                 let prev_net = self.network_data.get_reg_state(slot);
                                 self.network_data.update_registration(slot, voice, data, rat);
-                                if hdr.ctrl_flags == QMI_CTRL_IND || prev_net != (voice, data, rat) {
+                                let in_service = Self::is_reg_in_service(reg.voice_reg, reg.data_reg);
+                                let was_in_service = matches!(
+                                    prev_net.0,
+                                    RegState::RegHome | RegState::RegRoaming
+                                ) || matches!(
+                                    prev_net.1,
+                                    RegState::RegHome | RegState::RegRoaming
+                                );
+                                if !in_service {
+                                    self.network_data
+                                        .update_signal(slot, NetworkSignal::default());
+                                    self.network_data.set_operator(
+                                        slot,
+                                        OperatorInfo {
+                                            alpha_long: alloc::string::String::new(),
+                                            alpha_short: alloc::string::String::new(),
+                                            numeric: alloc::string::String::new(),
+                                        },
+                                    );
+                                    self.plmn_name_queried[slot] = (0, 0);
+                                    self.plmn_name_retries[slot] = 0;
+                                    if was_in_service || self.last_emitted_signal[slot].0 != i32::MIN {
+                                        self.last_emitted_signal[slot] =
+                                            (i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN);
+                                        self.indications.push(RildIndication::new(
+                                            IndicationKind::SignalStrengthChanged,
+                                            slot as i32,
+                                            0,
+                                            0,
+                                        ));
+                                    }
+                                } else if !was_in_service
+                                    || (!reg.pci_valid && reg.earfcn_or_arfcn == 0)
+                                    || (reg.bandwidth_khz == 0
+                                        && (reg.rat == 14 || reg.rat == 19 || reg.rat == 20))
+                                {
+                                    // Newly registered (e.g. post-APM / OOS recovery) or missing RF cell/BW info:
+                                    // query cell location (0x0043), RF band/BW (0x0031), LTE CA (0x00AC), and
+                                    // signal strength (0x004F) immediately so bars/band/bandwidth appear in <50ms.
+                                    if let Some(nas_ep) = self.qrtr.registry.lookup(QMI_SVC_NAS) {
+                                        if self.slot_socks[slot].nas.fd() >= 0 {
+                                            if !was_in_service
+                                                || (!reg.pci_valid && reg.earfcn_or_arfcn == 0)
+                                            {
+                                                let t_cell = self.alloc_qmi_txn();
+                                                let req_cell =
+                                                    modem_sim::encode_nas_get_cell_location_info(
+                                                        t_cell,
+                                                    );
+                                                let _ = self.slot_socks[slot]
+                                                    .nas
+                                                    .send_qmi(nas_ep, &req_cell);
+                                            }
+                                            if !was_in_service || reg.bandwidth_khz == 0 {
+                                                let t_rf = self.alloc_qmi_txn();
+                                                let req_rf =
+                                                    modem_sim::encode_nas_get_rf_band_info(t_rf);
+                                                let _ = self.slot_socks[slot]
+                                                    .nas
+                                                    .send_qmi(nas_ep, &req_rf);
+                                                if reg.rat == 14 || reg.rat == 19 {
+                                                    let t_ca = self.alloc_qmi_txn();
+                                                    let req_ca =
+                                                        modem_sim::encode_nas_get_lte_cphy_ca_info(
+                                                            t_ca,
+                                                        );
+                                                    let _ = self.slot_socks[slot]
+                                                        .nas
+                                                        .send_qmi(nas_ep, &req_ca);
+                                                }
+                                            }
+                                            if !was_in_service {
+                                                let t_sig = self.alloc_qmi_txn();
+                                                let req_sig =
+                                                    modem_sim::encode_nas_get_sig_info(t_sig);
+                                                let _ = self.slot_socks[slot]
+                                                    .nas
+                                                    .send_qmi(nas_ep, &req_sig);
+                                            }
+                                        }
+                                    }
+                                }
+                                if hdr.ctrl_flags == QMI_CTRL_IND
+                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_CELL_LOCATION_INFO
+                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_RF_BAND_INFO
+                                    || hdr.msg_id == modem_sim::QMI_NAS_RF_BAND_INFO_IND
+                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_LTE_CPHY_CA_INFO
+                                    || prev_net != (voice, data, rat)
+                                {
                                     self.indications.push(RildIndication::new(
                                         IndicationKind::NetworkStateChanged,
                                         slot as i32,
@@ -2010,12 +2202,18 @@ impl RildRuntime {
                                 || (s.lte_rsrp - prev.0).abs() >= 2
                                 || (s.lte_rsrq - prev.1).abs() >= 2
                                 || (s.nr5g_rsrp - prev.2).abs() >= 2
-                                || (s.gsm_rssi - prev.3).abs() >= 2;
+                                || (s.gsm_rssi - prev.3).abs() >= 2
+                                || (s.wcdma_rssi - prev.4).abs() >= 2;
                             let prev_nr_active = (-140..=-44).contains(&prev.2);
                             let curr_nr_active = (-140..=-44).contains(&s.nr5g_rsrp);
                             if changed || prev_nr_active != curr_nr_active {
-                                self.last_emitted_signal[slot] =
-                                    (s.lte_rsrp, s.lte_rsrq, s.nr5g_rsrp, s.gsm_rssi);
+                                self.last_emitted_signal[slot] = (
+                                    s.lte_rsrp,
+                                    s.lte_rsrq,
+                                    s.nr5g_rsrp,
+                                    s.gsm_rssi,
+                                    s.wcdma_rssi,
+                                );
                                 self.indications.push(RildIndication::new(
                                     IndicationKind::SignalStrengthChanged,
                                     slot as i32,
@@ -2065,6 +2263,47 @@ impl RildRuntime {
                     &mut self.indications,
                     &mut self.mt_sms,
                 );
+            }
+            svc if svc == QMI_SVC_DSD as u8 => {
+                if matches!(
+                    hdr.msg_id,
+                    qmi_codecs::QMI_DSD_GET_SYSTEM_STATUS | qmi_codecs::QMI_DSD_SYSTEM_STATUS_IND
+                ) {
+                    if let Some(st) = qmi_codecs::decode_dsd_system_status(payload) {
+                        if let Some(reason) = st.null_bearer_reason {
+                            if reason != 0 && self.network_data.active_data_call_count() > 0 {
+                                log_rild(&alloc::format!(
+                                    "QMI_DSD slot={} null_bearer_reason=0x{:x}",
+                                    slot, reason
+                                ));
+                            }
+                        }
+                        if self.modem_sim.apply_dsd_system_status(slot, &st) {
+                            self.indications.push(RildIndication::new(
+                                IndicationKind::NetworkStateChanged,
+                                slot as i32,
+                                0,
+                                0,
+                            ));
+                        }
+                        // If DSD signals LTE CA active before CPHY_CA SCell details arrive,
+                        // issue a single non-blocking 0x00AC query to fetch exact SCell EARFCN/BW.
+                        let need_ca_details = st.has_lte_ca()
+                            && self.modem_sim.get_reg_state(slot).is_some_and(|r| {
+                                (r.rat == 14 || r.rat == 19) && r.ca_scells.is_empty()
+                            });
+                        if need_ca_details && self.nas_bind_ok[slot] {
+                            let nas_fd = self.slot_socks[slot].nas.fd();
+                            if nas_fd >= 0 {
+                                if let Some(nas_ep) = self.qrtr.registry.lookup(QMI_SVC_NAS) {
+                                    let t_ca = self.alloc_qmi_txn();
+                                    let req_ca = modem_sim::encode_nas_get_lte_cphy_ca_info(t_ca);
+                                    let _ = qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_ca);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             svc if svc == QMI_SVC_PDC as u8 => {
                 let actions = self.pdc.handle_frame(frame);
@@ -2145,16 +2384,23 @@ fn reg_state_from_i32(raw: i32) -> RegState {
 
 fn radio_tech_from_i32(raw: i32) -> RadioTech {
     match raw {
-        1 => RadioTech::Gsm,
+        1 => RadioTech::Gprs,
+        2 => RadioTech::Edge,
         3 => RadioTech::Umts,
+        9 => RadioTech::Hsdpa,
+        10 => RadioTech::Hsupa,
+        11 => RadioTech::Hspa,
         14 => RadioTech::Lte,
+        15 => RadioTech::Hspap,
+        16 => RadioTech::Gsm,
         18 => RadioTech::Iwlan,
+        19 => RadioTech::LteCa,
         20 => RadioTech::Nr,
         _ => RadioTech::Unknown,
     }
 }
 
-static RUNTIME: SpinLock<Option<RildRuntime>> = SpinLock::new(None);
+static RUNTIME: FastMutex<Option<RildRuntime>> = FastMutex::new(None);
 
 fn with_runtime<R, F: FnOnce(&mut RildRuntime) -> R>(f: F) -> R {
     let mut guard = RUNTIME.lock();
@@ -2202,6 +2448,7 @@ fn parse_hex_path(path: &str) -> Vec<u16> {
 /// service lookups for DMS, NAS, WDS, WDA, UIM, VOICE, and WMS.
 #[no_mangle]
 pub extern "C" fn yasvara_rild_init() -> i32 {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
     let runtime = RildRuntime::init_live_or_offline();
     let mut guard = RUNTIME.lock();
     *guard = Some(runtime);
@@ -2298,7 +2545,7 @@ pub extern "C" fn yasvara_rild_poll_events(timeout_ms: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
     const BASE_FD_COUNT: usize = 18;
-    let (fds, active_wds_fds) = with_runtime(|rt| {
+    let (fds, active_wds_fds, ssr_gen_snap) = with_runtime(|rt| {
         let mut all_fds = Vec::with_capacity(BASE_FD_COUNT + 16);
         all_fds.extend_from_slice(&[
             rt.qrtr.fd(),
@@ -2320,18 +2567,13 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
             rt.slot_socks[0].imss.fd(),
             rt.slot_socks[1].imss.fd(),
         ]);
-        let wds_fds: Vec<i32> = rt
-            .network_data
-            .active_wds_fds()
-            .into_iter()
-            .map(|(_, _, fd)| fd)
-            .collect();
-        for &wfd in &wds_fds {
+        let wds_fds = rt.network_data.active_wds_fds();
+        for &(_, _, _, wfd) in &wds_fds {
             if all_fds.len() < 64 {
                 all_fds.push(wfd);
             }
         }
-        (all_fds, wds_fds)
+        (all_fds, wds_fds, rt.ssr_gen)
     });
     if fds.iter().all(|&fd| fd < 0) {
         return 0;
@@ -2344,224 +2586,418 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
         Err(errno) => return -errno,
     };
 
-    let (processed, pending_binds, data_call_cb_slots) = with_runtime(|rt| {
-        let mut processed = 0i32;
-        let mut data_changed = false;
+    let (
+        processed,
+        pending_binds,
+        data_call_cb_slots,
+        ssr_wda_epoch,
+        ssr_detached,
+        wds_deferred,
+        stall_candidates,
+        poll_now_ms,
+    ) = with_runtime(|rt| {
+            let mut processed = 0i32;
+            let mut notify_slots = [false; NUM_SIM_SLOTS];
+            let mut ssr_triggered = rt.ssr_gen != ssr_gen_snap;
+            let mut ssr_wda_epoch: Option<u32> = None;
+            let mut ssr_detached: Vec<DetachedDataCall> = Vec::new();
+            let mut wds_deferred: Vec<WdsDeferredWork> = Vec::new();
 
-        // Index 0: control / discovery QRTR socket
-        if (ready_mask & (1u64 << 0)) != 0 && rt.qrtr.fd() == fds[0] {
-            let mut buf = [0u8; QRTR_RX_BUF_SIZE];
-            for _ in 0..32 {
-                match rt.qrtr.recv_nonblocking(&mut buf) {
-                    Ok((len, src)) => {
-                        processed = 1;
-                        if src.sq_port == QRTR_PORT_CTRL {
-                            if let Some((cmd, ep)) = QrtrSocket::parse_ctrl_packet(&buf[..len]) {
-                                match cmd {
-                                    QRTR_TYPE_BYE => {
-                                        rt.handle_modem_ssr();
-                                    }
-                                    QRTR_TYPE_DEL_SERVER
-                                        if qrtr::is_core_modem_service(ep.service) =>
-                                    {
-                                        rt.handle_modem_ssr();
-                                    }
-                                    QRTR_TYPE_DEL_SERVER => {
-                                        if ep.service == QMI_SVC_VOICE {
-                                            rt.probed_svcs &= !0x08;
-                                            rt.voice_bind_sent = [false; NUM_SIM_SLOTS];
-                                            rt.voice_bind_ok = [false; NUM_SIM_SLOTS];
-                                        } else if ep.service == QMI_SVC_WMS {
-                                            rt.probed_svcs &= !0x10;
-                                            rt.wms_bind_sent = [false; NUM_SIM_SLOTS];
-                                            rt.wms_bind_ok = [false; NUM_SIM_SLOTS];
-                                        } else if ep.service == QMI_SVC_IMSA {
-                                            rt.probed_svcs &= !0x20;
-                                            for s in 0..NUM_SIM_SLOTS {
-                                                rt.ims_state.reset_slot(s);
+            // Index 0: control / discovery QRTR socket
+            if (ready_mask & (1u64 << 0)) != 0 && rt.qrtr.fd() == fds[0] {
+                let mut buf = [0u8; QRTR_RX_BUF_SIZE];
+                for _ in 0..32 {
+                    match rt.qrtr.recv_nonblocking(&mut buf) {
+                        Ok((len, src)) => {
+                            processed = 1;
+                            if src.sq_port == QRTR_PORT_CTRL {
+                                if let Some((cmd, ep)) = QrtrSocket::parse_ctrl_packet(&buf[..len]) {
+                                    match cmd {
+                                        QRTR_TYPE_BYE => {
+                                            ssr_triggered = true;
+                                            let (calls, ep_opt) = rt.handle_modem_ssr();
+                                            ssr_detached.extend(calls);
+                                            if ep_opt.is_some() {
+                                                ssr_wda_epoch = ep_opt;
                                             }
-                                        } else if ep.service == QMI_SVC_IMSS {
-                                            rt.probed_svcs &= !0x40;
-                                        } else if ep.service == QMI_SVC_WDA {
-                                            rt.network_data.wda_initialized = false;
                                         }
-                                    }
-                                    QRTR_TYPE_NEW_SERVER
-                                        if !(ep.service == 0
-                                            && ep.instance == 0
-                                            && ep.node == 0
-                                            && ep.port == 0) =>
-                                    {
-                                        if rt.ssr_in_progress
-                                            && qrtr::is_core_modem_service(ep.service)
+                                        QRTR_TYPE_DEL_SERVER
+                                            if qrtr::is_core_modem_service(ep.service) =>
                                         {
-                                            log_rild(&alloc::format!(
-                                                "QRTR SSR recovery: NEW_SERVER svc=0x{:02X} reopening fresh per-slot sockets",
-                                                ep.service
-                                            ));
-                                            rt.reopen_sockets_after_ssr();
-                                            rt.ssr_in_progress = false;
+                                            ssr_triggered = true;
+                                            let (calls, ep_opt) = rt.handle_modem_ssr();
+                                            ssr_detached.extend(calls);
+                                            if ep_opt.is_some() {
+                                                ssr_wda_epoch = ep_opt;
+                                            }
                                         }
+                                        QRTR_TYPE_DEL_SERVER => {
+                                            if ep.service == QMI_SVC_VOICE {
+                                                rt.probed_svcs &= !0x08;
+                                                rt.voice_bind_sent = [false; NUM_SIM_SLOTS];
+                                                rt.voice_bind_ok = [false; NUM_SIM_SLOTS];
+                                            } else if ep.service == QMI_SVC_WMS {
+                                                rt.probed_svcs &= !0x10;
+                                                rt.wms_bind_sent = [false; NUM_SIM_SLOTS];
+                                                rt.wms_bind_ok = [false; NUM_SIM_SLOTS];
+                                            } else if ep.service == QMI_SVC_IMSA {
+                                                rt.probed_svcs &= !0x20;
+                                                for s in 0..NUM_SIM_SLOTS {
+                                                    rt.ims_state.reset_slot(s);
+                                                }
+                                            } else if ep.service == QMI_SVC_IMSS {
+                                                rt.probed_svcs &= !0x40;
+                                            } else if ep.service == QMI_SVC_WDA {
+                                                rt.network_data.wda_initialized = false;
+                                                ssr_wda_epoch =
+                                                    Some(network_data::bump_wda_ssr_epoch());
+                                            }
+                                        }
+                                        QRTR_TYPE_NEW_SERVER
+                                            if !(ep.service == 0
+                                                && ep.instance == 0
+                                                && ep.node == 0
+                                                && ep.port == 0) =>
+                                        {
+                                            if rt.ssr_in_progress
+                                                && qrtr::is_core_modem_service(ep.service)
+                                            {
+                                                log_rild(&alloc::format!(
+                                                    "QRTR SSR recovery: NEW_SERVER svc=0x{:02X} reopening fresh per-slot sockets",
+                                                    ep.service
+                                                ));
+                                                rt.reopen_sockets_after_ssr();
+                                                rt.ssr_in_progress = false;
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    _ => {}
+                                }
+                                rt.probe_discovered_services();
+                            } else if let Some(svc) = rt.service_for_addr(src) {
+                                rt.dispatch_qmi_frame(svc, 0, &buf[..len]);
+                            }
+                        }
+                        Err(ETIMEDOUT) | Err(EBADF) => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            // Skip stale pre-SSR socket FDs in this iteration if SSR fired above.
+            if !ssr_triggered {
+                // Index 1: dedicated UIM socket
+                if (ready_mask & (1u64 << 1)) != 0 && rt.uim_sock.fd() == fds[1] {
+                    processed |= rt.drain_dedicated_socket(qmi_codecs::QMI_SVC_UIM, 0);
+                }
+
+                // Indices 2..18: per-slot dedicated NAS, DMS, WDS, WMS, VOICE, DSD, IMSA, IMSS sockets
+                let slot_map: [(usize, u8, usize); 16] = [
+                    (2, qmi_codecs::QMI_SVC_NAS, 0),
+                    (3, qmi_codecs::QMI_SVC_NAS, 1),
+                    (4, qmi_codecs::QMI_SVC_DMS, 0),
+                    (5, qmi_codecs::QMI_SVC_DMS, 1),
+                    (6, qmi_codecs::QMI_SVC_WDS, 0),
+                    (7, qmi_codecs::QMI_SVC_WDS, 1),
+                    (8, qmi_codecs::QMI_SVC_WMS, 0),
+                    (9, qmi_codecs::QMI_SVC_WMS, 1),
+                    (10, qmi_codecs::QMI_SVC_VOICE, 0),
+                    (11, qmi_codecs::QMI_SVC_VOICE, 1),
+                    (12, QMI_SVC_DSD as u8, 0),
+                    (13, QMI_SVC_DSD as u8, 1),
+                    (14, qmi_ims::QMI_SVC_IMSA as u8, 0),
+                    (15, qmi_ims::QMI_SVC_IMSA as u8, 1),
+                    (16, qmi_ims::QMI_SVC_IMSS as u8, 0),
+                    (17, qmi_ims::QMI_SVC_IMSS as u8, 1),
+                ];
+                for (idx, svc, slot) in slot_map {
+                    if (ready_mask & (1u64 << idx)) != 0 && rt.slot_sock_fd(svc, slot) == fds[idx]
+                    {
+                        processed |= rt.drain_dedicated_socket(svc, slot);
+                    }
+                }
+
+                // Indices 18..64: active per-PDN WDS IPv4/IPv6 sockets verified by (cid, call_token, fd)
+                for (offset, &(cid_idx, call_token, ip_family, wds_fd)) in
+                    active_wds_fds.iter().enumerate()
+                {
+                    let poll_idx = BASE_FD_COUNT + offset;
+                    if poll_idx >= 64 {
+                        break;
+                    }
+                    if wds_fd >= 0 && (ready_mask & (1u64 << poll_idx)) != 0 {
+                        let outcome = rt.network_data.handle_wds_socket_event(
+                            cid_idx,
+                            call_token,
+                            ip_family == qmi_codecs::WDS_IP_FAMILY_V6,
+                            wds_fd,
+                        );
+                        if outcome.received {
+                            processed = 1;
+                        }
+                        if let Some((lce_slot, dl_kbps, ul_kbps)) = outcome.link_capacity {
+                            processed = 1;
+                            // Reject legacy carrier placeholder rates (e.g. 5 kbps / 1 kbps on
+                            // LTE/NR) so we never feed bogus dial-up estimates into Android's
+                            // LinkBandwidthEstimator.
+                            let is_high_speed_rat = rt
+                                .modem_sim
+                                .get_reg_state(lce_slot)
+                                .is_some_and(|r| matches!(r.rat, 14 | 19 | 20));
+                            let min_valid_dl = if is_high_speed_rat { 1_000 } else { 32 };
+                            if lce_slot < NUM_SIM_SLOTS && dl_kbps >= min_valid_dl {
+                                let (prev_dl, prev_ul) = rt.last_emitted_lce[lce_slot];
+                                let dl_hyst = rt.lce_hysteresis_dl_kbps[lce_slot].max(100);
+                                let ul_hyst = rt.lce_hysteresis_ul_kbps[lce_slot].max(100);
+                                if prev_dl < 0
+                                    || (dl_kbps - prev_dl).abs() >= dl_hyst
+                                    || (ul_kbps - prev_ul).abs() >= ul_hyst
+                                {
+                                    rt.last_emitted_lce[lce_slot] = (dl_kbps, ul_kbps);
+                                    log_rild(&alloc::format!(
+                                        "WDS LinkCapacityEstimate slot={} dl={}kbps ul={}kbps",
+                                        lce_slot, dl_kbps, ul_kbps
+                                    ));
+                                    rt.indications.push(RildIndication::new(
+                                        IndicationKind::LinkCapacityEstimateChanged,
+                                        lce_slot as i32,
+                                        dl_kbps,
+                                        ul_kbps,
+                                    ));
                                 }
                             }
-                            rt.probe_discovered_services();
-                        } else if let Some(svc) = rt.service_for_addr(src) {
-                            rt.dispatch_qmi_frame(svc, 0, &buf[..len]);
+                        }
+                        if let Some(s) = outcome.notify_slot {
+                            processed = 1;
+                            if s < NUM_SIM_SLOTS {
+                                notify_slots[s] = true;
+                            }
+                        }
+                        if !matches!(outcome.deferred, WdsDeferredWork::None) {
+                            processed = 1;
+                            wds_deferred.push(outcome.deferred);
                         }
                     }
-                    Err(ETIMEDOUT) | Err(EBADF) => break,
-                    Err(_) => break,
                 }
             }
-        }
 
-        // Index 1: dedicated UIM socket
-        if (ready_mask & (1u64 << 1)) != 0 && rt.uim_sock.fd() == fds[1] {
-            processed |= rt.drain_dedicated_socket(qmi_codecs::QMI_SVC_UIM, 0);
-        }
-
-        // Indices 2..18: per-slot dedicated NAS, DMS, WDS, WMS, VOICE, DSD, IMSA, IMSS sockets
-        let slot_map: [(usize, u8, usize); 16] = [
-            (2, qmi_codecs::QMI_SVC_NAS, 0),
-            (3, qmi_codecs::QMI_SVC_NAS, 1),
-            (4, qmi_codecs::QMI_SVC_DMS, 0),
-            (5, qmi_codecs::QMI_SVC_DMS, 1),
-            (6, qmi_codecs::QMI_SVC_WDS, 0),
-            (7, qmi_codecs::QMI_SVC_WDS, 1),
-            (8, qmi_codecs::QMI_SVC_WMS, 0),
-            (9, qmi_codecs::QMI_SVC_WMS, 1),
-            (10, qmi_codecs::QMI_SVC_VOICE, 0),
-            (11, qmi_codecs::QMI_SVC_VOICE, 1),
-            (12, QMI_SVC_DSD as u8, 0),
-            (13, QMI_SVC_DSD as u8, 1),
-            (14, qmi_ims::QMI_SVC_IMSA as u8, 0),
-            (15, qmi_ims::QMI_SVC_IMSA as u8, 1),
-            (16, qmi_ims::QMI_SVC_IMSS as u8, 0),
-            (17, qmi_ims::QMI_SVC_IMSS as u8, 1),
-        ];
-        for (idx, svc, slot) in slot_map {
-            if (ready_mask & (1u64 << idx)) != 0 {
-                processed |= rt.drain_dedicated_socket(svc, slot);
+            let mut cb_opt = None;
+            let any_data_changed = notify_slots.iter().any(|&c| c);
+            if any_data_changed {
+                let active = rt.network_data.active_data_call_count() as i32;
+                for (s, &changed) in notify_slots.iter().enumerate() {
+                    if changed {
+                        rt.indications.push(RildIndication::new(
+                            IndicationKind::DataCallListChanged,
+                            s as i32,
+                            -1,
+                            active,
+                        ));
+                    }
+                }
+                cb_opt = rt.data_call_list_cb;
             }
-        }
 
-        // Indices 18..64: active per-PDN WDS IPv4/IPv6 sockets from NetworkDataEngine
-        for (offset, &wds_fd) in active_wds_fds.iter().enumerate() {
-            let poll_idx = BASE_FD_COUNT + offset;
-            if poll_idx >= 64 {
-                break;
-            }
-            if wds_fd >= 0 && (ready_mask & (1u64 << poll_idx)) != 0 {
-                processed = 1;
-                if rt.network_data.handle_wds_socket_readable(wds_fd) {
-                    data_changed = true;
+            // Periodic DMS operating-mode poll (~2s, bounded) while radio is desired ON
+            // and DMS has not yet reached ONLINE (0x00).
+            let now = monotonic_ms();
+            rt.evict_stale_pending_txns(now);
+
+            if rt.desired_radio_on.iter().any(|&on| on)
+                && rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE
+                && rt.dms_poll_attempts < 30
+            {
+                if let Some(dms_ep) = rt.qrtr.registry.lookup(QMI_SVC_DMS) {
+                    if now.saturating_sub(rt.last_dms_poll_ms) >= 2_000 {
+                        rt.last_dms_poll_ms = now;
+                        rt.dms_poll_attempts += 1;
+                        rt.send_dms_get_op_mode(dms_ep, 0);
+                    }
                 }
             }
-        }
 
-        let mut cb_opt = None;
-        if data_changed {
-            let active = rt.network_data.active_data_call_count() as i32;
+            // Periodic NAS + pending-SIM poll on timeout or steady cadence.
+            // Only fast-poll (3s) for up to 10 ticks (~30s) when an ENABLED & PRESENT SIM
+            // is not yet registered; disabled or persistently out-of-service SIMs settle to
+            // a low-overhead 30s keepalive (unsolicited NAS_SYS_INFO_IND / NAS_SIG_INFO_IND
+            // already push real-time changes immediately).
+            let mut any_enabled_present = false;
+            let mut all_enabled_registered = true;
             for s in 0..NUM_SIM_SLOTS {
-                rt.indications.push(RildIndication::new(
-                    IndicationKind::DataCallListChanged,
-                    s as i32,
-                    -1,
-                    active,
-                ));
-            }
-            cb_opt = rt.data_call_list_cb;
-        }
-
-        // Periodic DMS operating-mode poll (~2s, bounded) while radio is desired ON
-        // and DMS has not yet reached ONLINE (0x00).
-        let now = monotonic_ms();
-        rt.evict_stale_pending_txns(now);
-
-        if rt.desired_radio_on.iter().any(|&on| on)
-            && rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE
-            && rt.dms_poll_attempts < 30
-        {
-            if let Some(dms_ep) = rt.qrtr.registry.lookup(QMI_SVC_DMS) {
-                if now.saturating_sub(rt.last_dms_poll_ms) >= 2_000 {
-                    rt.last_dms_poll_ms = now;
-                    rt.dms_poll_attempts += 1;
-                    rt.send_dms_get_op_mode(dms_ep, 0);
-                }
-            }
-        }
-
-        // Periodic NAS + pending-SIM poll on timeout or steady cadence.
-        // Only fast-poll (3s) for up to 10 ticks (~30s) when an ENABLED & PRESENT SIM
-        // is not yet registered; disabled or persistently out-of-service SIMs settle to
-        // a low-overhead 30s keepalive (unsolicited NAS_SYS_INFO_IND / NAS_SIG_INFO_IND
-        // already push real-time changes immediately).
-        let mut any_enabled_present = false;
-        let mut all_enabled_registered = true;
-        for s in 0..NUM_SIM_SLOTS {
-            let present_and_enabled = rt.modem_sim.are_uicc_applications_enabled(s)
-                && rt
-                    .modem_sim
-                    .get_sim_slot(s)
-                    .is_some_and(|info| info.card_state == CardState::Present);
-            if present_and_enabled {
-                any_enabled_present = true;
-                let (v, d, _) = rt.network_data.get_reg_state(s);
-                let slot_reg = matches!(v, RegState::RegHome | RegState::RegRoaming)
-                    || matches!(d, RegState::RegHome | RegState::RegRoaming);
-                if !slot_reg {
-                    all_enabled_registered = false;
-                }
-            }
-        }
-        let needs_fast_poll =
-            any_enabled_present && !all_enabled_registered && rt.nas_fast_poll_ticks < 10;
-        if all_enabled_registered {
-            rt.nas_fast_poll_ticks = 0;
-        }
-        let interval = if rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE || !needs_fast_poll {
-            30_000
-        } else {
-            3_000
-        };
-        if now.saturating_sub(rt.last_nas_poll_ms) >= interval {
-            rt.last_nas_poll_ms = now;
-            if needs_fast_poll {
-                rt.nas_fast_poll_ticks = rt.nas_fast_poll_ticks.saturating_add(1);
-            }
-            if rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE {
-                if let Some(nas_ep) = rt.qrtr.registry.lookup(QMI_SVC_NAS) {
-                    for s in 0..NUM_SIM_SLOTS {
-                        if rt.nas_bind_ok[s] && rt.modem_sim.are_uicc_applications_enabled(s) {
-                            rt.poll_nas_slot(nas_ep, s);
-                        }
+                let present_and_enabled = rt.modem_sim.are_uicc_applications_enabled(s)
+                    && rt
+                        .modem_sim
+                        .get_sim_slot(s)
+                        .is_some_and(|info| info.card_state == CardState::Present);
+                if present_and_enabled {
+                    any_enabled_present = true;
+                    let (v, d, _) = rt.network_data.get_reg_state(s);
+                    let slot_reg = matches!(v, RegState::RegHome | RegState::RegRoaming)
+                        || matches!(d, RegState::RegHome | RegState::RegRoaming);
+                    if !slot_reg {
+                        all_enabled_registered = false;
                     }
                 }
             }
-            if let Some(uim_ep) = rt.qrtr.registry.lookup(QMI_SVC_UIM) {
-                let any_detected = (0..NUM_SIM_SLOTS).any(|s| {
-                    rt.modem_sim.are_uicc_applications_enabled(s)
-                        && rt.modem_sim.get_sim_slot(s).map_or(false, |info| {
-                            info.card_state == CardState::Present
-                                && info
-                                    .applications
-                                    .iter()
-                                    .any(|a| a.app_state == modem_sim::AppState::Detected)
-                        })
-                });
-                if any_detected {
-                    let t3 = rt.alloc_qmi_txn();
-                    let _ = rt.send_uim_qmi(uim_ep, &modem_sim::encode_uim_get_card_status(t3));
+            let needs_fast_poll =
+                any_enabled_present && !all_enabled_registered && rt.nas_fast_poll_ticks < 10;
+            if all_enabled_registered {
+                rt.nas_fast_poll_ticks = 0;
+            }
+            let interval =
+                if rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE || !needs_fast_poll {
+                    30_000
+                } else {
+                    3_000
+                };
+            if now.saturating_sub(rt.last_nas_poll_ms) >= interval {
+                rt.last_nas_poll_ms = now;
+                if needs_fast_poll {
+                    rt.nas_fast_poll_ticks = rt.nas_fast_poll_ticks.saturating_add(1);
                 }
-                rt.maybe_fetch_missing_iccids(uim_ep);
+                if rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE {
+                    if let Some(nas_ep) = rt.qrtr.registry.lookup(QMI_SVC_NAS) {
+                        for s in 0..NUM_SIM_SLOTS {
+                            if rt.nas_bind_ok[s] && rt.modem_sim.are_uicc_applications_enabled(s) {
+                                rt.poll_nas_slot(nas_ep, s);
+                            }
+                        }
+                    }
+                }
+                if let Some(uim_ep) = rt.qrtr.registry.lookup(QMI_SVC_UIM) {
+                    let any_detected = (0..NUM_SIM_SLOTS).any(|s| {
+                        rt.modem_sim.are_uicc_applications_enabled(s)
+                            && rt.modem_sim.get_sim_slot(s).map_or(false, |info| {
+                                info.card_state == CardState::Present
+                                    && info
+                                        .applications
+                                        .iter()
+                                        .any(|a| a.app_state == modem_sim::AppState::Detected)
+                            })
+                    });
+                    if any_detected {
+                        let t3 = rt.alloc_qmi_txn();
+                        let _ = rt.send_uim_qmi(uim_ep, &modem_sim::encode_uim_get_card_status(t3));
+                    }
+                    rt.maybe_fetch_missing_iccids(uim_ep);
+                }
+            }
+
+            // Periodic Link Capacity Estimate poll (`QMI_WDS_GET_CURRENT_CHANNEL_RATE 0x0023`):
+            // zero overhead when screen-off, dormant, or on Wi-Fi (only fires when `lce_on`
+            // and an active non-dormant data call exists on the slot).
+            let min_lce_ms = u64::from(
+                rt.lce_hysteresis_ms
+                    .iter()
+                    .copied()
+                    .min()
+                    .unwrap_or(5_000)
+                    .clamp(3_000, 30_000),
+            );
+            if now.saturating_sub(rt.last_lce_poll_ms) >= min_lce_ms {
+                rt.last_lce_poll_ms = now;
+                for s in 0..NUM_SIM_SLOTS {
+                    let filter = rt.indication_filter[s];
+                    let lce_on = filter < 0 || (filter & 0x08) != 0;
+                    if lce_on && rt.is_slot_registered(s) {
+                        let _ = rt.network_data.poll_channel_rate_for_slot_nonblocking(s);
+                    }
+                }
+            }
+
+            // Collect active non-IMS data interfaces every 4s for silent data-stall sampling
+            // OUTSIDE `RUNTIME.lock()` (avoids any sysfs open/read latency under SpinLock).
+            let stall_candidates = if now.saturating_sub(rt.last_stall_check_ms) >= 4_000 {
+                rt.last_stall_check_ms = now;
+                let mut cands = rt.network_data.active_default_ifaces();
+                cands.retain(|(s, _, _)| rt.is_slot_registered(*s));
+                cands
+            } else {
+                Vec::new()
+            };
+
+            let pending_binds = rt.collect_pending_binds();
+            (
+                processed,
+                pending_binds,
+                cb_opt.map(|cb| (cb, notify_slots)),
+                ssr_wda_epoch,
+                ssr_detached,
+                wds_deferred,
+                stall_candidates,
+                now,
+            )
+        });
+
+    // Proactive silent data-stall watchdog (sysfs counter reads run unlocked):
+    // triggers only when TX increases by >=4 packets with 0 RX packets across 2 consecutive
+    // 4-second windows (~8s) while IN_SERVICE (zero false positives on Wi-Fi or idle).
+    if !stall_candidates.is_empty() {
+        let mut sampled: Vec<(usize, i32, alloc::string::String, u64, u64)> =
+            Vec::with_capacity(stall_candidates.len());
+        for (slot, cid, ifname) in stall_candidates {
+            if let Some((rx, tx)) = crate::rmnet::read_iface_rx_tx_packets(&ifname) {
+                sampled.push((slot, cid, ifname, rx, tx));
             }
         }
+        if !sampled.is_empty() {
+            with_runtime(|rt| {
+                for (slot, cid, ifname, rx, tx) in sampled {
+                    if slot >= NUM_SIM_SLOTS {
+                        continue;
+                    }
+                    let tr = &mut rt.stall_tracker[slot];
+                    if tr.0 != cid || rx < tr.1 || tx < tr.2 {
+                        *tr = (cid, rx, tx, 0, tr.4);
+                        continue;
+                    }
+                    let rx_delta = rx - tr.1;
+                    let tx_delta = tx - tr.2;
+                    tr.1 = rx;
+                    tr.2 = tx;
+                    if rx_delta > 0 {
+                        tr.3 = 0;
+                    } else if tx_delta >= 4 {
+                        tr.3 = tr.3.saturating_add(1);
+                        if tr.3 >= 2 && poll_now_ms.saturating_sub(tr.4) >= 20_000 {
+                            tr.3 = 0;
+                            tr.4 = poll_now_ms;
+                            log_rild(&alloc::format!(
+                                "Silent data-stall detected slot={} cid={} iface={} (tx_delta={}, rx_delta=0); probing WDS bearer",
+                                slot, cid, ifname, tx_delta
+                            ));
+                            let _ = rt
+                                .network_data
+                                .kick_stall_recovery_for_call_nonblocking(slot, cid);
+                        }
+                    }
+                }
+            });
+        }
+    }
 
-        let pending_binds = rt.collect_pending_binds();
-        (processed, pending_binds, cb_opt)
-    });
+    // Execute all blocking SSR & WDS Netlink/QMI teardowns completely OUTSIDE RUNTIME.lock(),
+    // tracking exact per-mux refcount releases (never collapsing duplicate mux releases via OR).
+    let mut cleared_mux_counts = [0u8; network_data::RMNET_IFACE_COUNT];
+    for d in ssr_detached {
+        let bit = NetworkDataEngine::teardown_detached_call_blocking(d, true);
+        NetworkDataEngine::add_mux_mask_counts(&mut cleared_mux_counts, bit);
+    }
+    if let Some(ep) = ssr_wda_epoch {
+        network_data::reset_wda_hardware_state_if_older_than(ep);
+    }
+    for work in wds_deferred {
+        let bit = NetworkDataEngine::execute_wds_deferred_work_blocking(work, |cid, tok| {
+            with_runtime(|rt| rt.network_data.is_call_token_active(cid, tok))
+        });
+        NetworkDataEngine::add_mux_mask_counts(&mut cleared_mux_counts, bit);
+    }
+    if cleared_mux_counts.iter().any(|&c| c > 0) {
+        with_runtime(|rt| {
+            rt.network_data
+                .finish_mux_teardown_counts(&cleared_mux_counts);
+        });
+    }
 
     // Execute synchronous BIND_SUBSCRIPTION handshakes completely OUTSIDE RUNTIME.lock().
     if !pending_binds.is_empty() {
@@ -2569,9 +3005,11 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
     }
 
     // Invoke registered dataCallListChanged callback immediately OUTSIDE RUNTIME.lock().
-    if let Some(cb) = data_call_cb_slots {
-        for s in 0..NUM_SIM_SLOTS {
-            cb(s as i32);
+    if let Some((cb, slots_mask)) = data_call_cb_slots {
+        for (s, &changed) in slots_mask.iter().enumerate() {
+            if changed {
+                cb(s as i32);
+            }
         }
     }
 
@@ -2580,6 +3018,9 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
 
 /// Sets radio power for `slot` (`on != 0` powers on, `on == 0` powers off).
 ///
+/// When powering off (`on == 0`), cleanly tears down all active data calls on `slot`
+/// outside `RUNTIME.lock()` so no `rmnet_dataN` links or WDS sockets linger across
+/// Airplane Mode toggles.
 /// Also transmits a `QMI_DMS_SET_OPERATING_MODE` request over QRTR if the DMS
 /// service endpoint has been discovered. Returns the resulting `RadioState` as `i32`.
 #[no_mangle]
@@ -2587,11 +3028,58 @@ pub extern "C" fn yasvara_rild_set_radio_power(slot: i32, on: i32) -> i32 {
     let Ok(slot_idx) = usize::try_from(slot) else {
         return RadioState::Unavailable as i32;
     };
+    let power_on = on != 0;
+
+    // When powering off, tear down active data calls FIRST while the modem is still
+    // ONLINE so `WDS_STOP_NETWORK_INTERFACE` ACKs cleanly instead of timing out in LPM.
+    if !power_on && slot_idx < MAX_SIM_SLOTS {
+        let detached = with_runtime(|rt| rt.network_data.take_slot_data_calls(slot_idx));
+        if !detached.is_empty() {
+            let mut mux_counts = [0u8; network_data::RMNET_IFACE_COUNT];
+            for d in detached {
+                let bit = NetworkDataEngine::teardown_detached_call_blocking(d, false);
+                NetworkDataEngine::add_mux_mask_counts(&mut mux_counts, bit);
+            }
+            with_runtime(|rt| {
+                rt.network_data.finish_mux_teardown_counts(&mux_counts);
+                let active = rt.network_data.active_data_call_count() as i32;
+                rt.indications.push(RildIndication::new(
+                    IndicationKind::DataCallListChanged,
+                    slot,
+                    -1,
+                    active,
+                ));
+            });
+        }
+    }
+
     with_runtime(|rt| {
-        let power_on = on != 0;
         if slot_idx < NUM_SIM_SLOTS {
             rt.desired_radio_on[slot_idx] = power_on;
             rt.modem_sim.radio_power_requested[slot_idx] = power_on;
+            if !power_on {
+                rt.modem_sim.clear_slot_radio_off(slot_idx);
+                rt.network_data.update_registration(
+                    slot_idx,
+                    RegState::NotRegMtNotSearching,
+                    RegState::NotRegMtNotSearching,
+                    RadioTech::Unknown,
+                );
+                rt.network_data
+                    .update_signal(slot_idx, NetworkSignal::default());
+                rt.network_data.set_operator(
+                    slot_idx,
+                    OperatorInfo {
+                        alpha_long: alloc::string::String::new(),
+                        alpha_short: alloc::string::String::new(),
+                        numeric: alloc::string::String::new(),
+                    },
+                );
+                rt.last_emitted_signal[slot_idx] =
+                    (i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN);
+                rt.plmn_name_queried[slot_idx] = (0, 0);
+                rt.plmn_name_retries[slot_idx] = 0;
+            }
         }
         if power_on {
             rt.dms_online_retries = 0;
@@ -2722,10 +3210,188 @@ pub unsafe extern "C" fn yasvara_rild_get_signal(
     0
 }
 
-/// Sets up a cellular data call on `slot` for `apn` with full profile parameters
-/// (`protocol`, `auth_type`, `user`, `password`, `profile_id`, `mtu_v4`, `mtu_v6`).
-/// Releases the global `RUNTIME` spin lock while blocking on QMI WDA/WDS/Netlink bring-up.
-/// Returns the allocated CID (`>= 0`), or `-1` on failure.
+/// Sets up a cellular data call on `slot` for `apn` with full profile parameters and
+/// writes the exact per-call AIDL `DataCallFailCause` into `out_fail_cause` (when non-null),
+/// eliminating concurrent same-slot fail-cause cache races.
+///
+/// - Deduplicates active protocol-compatible `(slot, apn)` calls when `rmnet_dataN` is
+///   still healthy `IFF_UP` (matching stock `ConnectedState::handleEvent` `0x2b238c`),
+///   or tears down and replaces stale DOWN calls cleanly outside `RUNTIME.lock()`.
+/// - Reserves a slot/mux with **zero** syscalls under `RUNTIME.lock()` using exclusive
+///   per-mux reference counts (`mux_in_use`).
+/// - Rejects commit and tears down unlocked if client death, radio-off, or SSR
+///   incremented `slot_epoch[slot]` while blocking QMI/Netlink setup was in flight.
+/// - Returns the allocated CID (`>= 0`), or `-1` on failure.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_setup_data_call_v2(
+    slot: i32,
+    apn: *const c_char,
+    protocol: i32,
+    auth_type: i32,
+    user: *const c_char,
+    password: *const c_char,
+    profile_id: i32,
+    mtu_v4: i32,
+    mtu_v6: i32,
+    out_fail_cause: *mut i32,
+) -> i32 {
+    if !out_fail_cause.is_null() {
+        *out_fail_cause = network_data::DATA_CALL_FAIL_ERROR_UNSPECIFIED;
+    }
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    let apn_str = cstr_to_str(apn).unwrap_or("");
+    let user_str = cstr_to_str(user).unwrap_or("");
+    let pass_str = cstr_to_str(password).unwrap_or("");
+
+    // 1. Check for an existing active call on (slot, apn).
+    //    - If protocol-compatible AND kernel link is UP: deduplicate and reuse existing CID.
+    //    - If stale (link DOWN) OR protocol-incompatible (e.g. v6-only vs requested v4-only):
+    //      detach and tear down unlocked FIRST so the modem never rejects the replacement PDN
+    //      with WDS verbose_cer=(2, 236) CALL_ALREADY_PRESENT.
+    let existing = with_runtime(|rt| {
+        rt.network_data
+            .find_active_call_for_apn_with_compat(slot_idx, apn_str, protocol)
+    });
+    if let Some((existing_cid, existing_tok, iface_name, has_live_wds, proto_ok)) = existing {
+        let link_healthy = !has_live_wds || crate::rmnet::iface_is_up(&iface_name);
+        if proto_ok && link_healthy {
+            if !out_fail_cause.is_null() {
+                *out_fail_cause = network_data::DATA_CALL_FAIL_NONE;
+            }
+            return existing_cid;
+        }
+        let stale = with_runtime(|rt| {
+            rt.network_data
+                .take_data_call_by_token(existing_cid, existing_tok)
+        });
+        if let Some(detached) = stale {
+            let bit = NetworkDataEngine::teardown_detached_call_blocking(detached, false);
+            with_runtime(|rt| {
+                rt.network_data.finish_mux_teardown(bit);
+            });
+        }
+    }
+
+    // 2. Probe kernel rmnet_data0..7 IFF_UP bitmask OUTSIDE RUNTIME.lock().
+    let up_mask = NetworkDataEngine::probe_rmnet_up_mask();
+
+    // 3. Reserve CID + exclusive free mux with ZERO syscalls under RUNTIME.lock().
+    let reserve_res = with_runtime(|rt| {
+        if rt.ssr_in_progress {
+            let cause = network_data::DATA_CALL_FAIL_ERROR_UNSPECIFIED;
+            rt.network_data.set_last_fail_cause(slot_idx, cause);
+            return Err(cause);
+        }
+        let report_dormancy =
+            rt.indication_filter[slot_idx] < 0 || (rt.indication_filter[slot_idx] & 0x04) != 0;
+        match rt.network_data.reserve_data_call_slot_ex(
+            slot_idx,
+            apn_str,
+            mtu_v4,
+            mtu_v6,
+            up_mask,
+            report_dormancy,
+        ) {
+            Some(res) => Ok(res),
+            None => {
+                let cause = rt.network_data.last_fail_cause(slot_idx);
+                // Matching stock CallManager::handleCallEventMessage (0x28651c): notify
+                // framework of current live data calls when all rmnet resources are busy.
+                let active = rt.network_data.active_data_call_count() as i32;
+                rt.indications.push(RildIndication::new(
+                    IndicationKind::DataCallListChanged,
+                    slot,
+                    -1,
+                    active,
+                ));
+                Err(cause)
+            }
+        }
+    });
+    let reserved = match reserve_res {
+        Ok(r) => r,
+        Err(cause) => {
+            if !out_fail_cause.is_null() {
+                *out_fail_cause = cause;
+            }
+            return -1;
+        }
+    };
+    let cid = reserved.cid;
+    let call_token = reserved.call_token;
+    let mux_id = reserved.mux_id;
+    let params = DataCallParams {
+        apn: apn_str,
+        protocol,
+        auth_type,
+        user: user_str,
+        password: pass_str,
+        profile_id,
+        mtu_v4,
+        mtu_v6,
+    };
+
+    // 4. Execute blocking QMI WDA/WDS + Netlink setup completely OUTSIDE RUNTIME.lock().
+    let completed = NetworkDataEngine::bring_up_data_call_blocking(reserved, &params);
+
+    // 5. Commit (guarded by slot_epoch + call_token) or rollback/teardown unlocked.
+    let commit_res = with_runtime(|rt| match completed {
+        Ok(done) => match rt.network_data.commit_data_call(done) {
+            Ok(committed_cid) => {
+                let active = rt.network_data.active_data_call_count() as i32;
+                rt.indications.push(RildIndication::new(
+                    IndicationKind::DataCallListChanged,
+                    slot,
+                    committed_cid,
+                    active,
+                ));
+                Ok(committed_cid)
+            }
+            Err(aborted) => Err((Some(aborted), network_data::DATA_CALL_FAIL_ERROR_UNSPECIFIED)),
+        },
+        Err(fail_cause) => {
+            rt.network_data
+                .rollback_data_call_slot(cid, call_token, mux_id, fail_cause);
+            Err((None, fail_cause))
+        }
+    });
+
+    match commit_res {
+        Ok(committed_cid) => {
+            if !out_fail_cause.is_null() {
+                *out_fail_cause = network_data::DATA_CALL_FAIL_NONE;
+            }
+            committed_cid
+        }
+        Err((Some(aborted), cause)) => {
+            log_rild(&alloc::format!(
+                "setupDataCall slot={} cid={} aborted mid-flight (client death/SSR/radio off); tearing down unlocked",
+                slot, aborted.cid
+            ));
+            let bit = NetworkDataEngine::teardown_detached_call_blocking(aborted, false);
+            with_runtime(|rt| {
+                rt.network_data.finish_mux_teardown(bit);
+            });
+            if !out_fail_cause.is_null() {
+                *out_fail_cause = cause;
+            }
+            -1
+        }
+        Err((None, cause)) => {
+            if !out_fail_cause.is_null() {
+                *out_fail_cause = cause;
+            }
+            -1
+        }
+    }
+}
+
+/// Backward-compatible wrapper around [`yasvara_rild_setup_data_call_v2`].
 #[no_mangle]
 pub unsafe extern "C" fn yasvara_rild_setup_data_call_ex(
     slot: i32,
@@ -2738,44 +3404,18 @@ pub unsafe extern "C" fn yasvara_rild_setup_data_call_ex(
     mtu_v4: i32,
     mtu_v6: i32,
 ) -> i32 {
-    let Ok(slot_idx) = usize::try_from(slot) else {
-        return -1;
-    };
-    let apn_str = cstr_to_str(apn).unwrap_or("");
-    let user_str = cstr_to_str(user).unwrap_or("");
-    let pass_str = cstr_to_str(password).unwrap_or("");
-    let reserved = with_runtime(|rt| rt.network_data.reserve_data_call_slot(slot_idx, mtu_v4, mtu_v6));
-    let Some(reserved) = reserved else {
-        return -1;
-    };
-    let cid = reserved.cid;
-    let params = DataCallParams {
-        apn: apn_str,
+    yasvara_rild_setup_data_call_v2(
+        slot,
+        apn,
         protocol,
         auth_type,
-        user: user_str,
-        password: pass_str,
+        user,
+        password,
         profile_id,
         mtu_v4,
         mtu_v6,
-    };
-    let completed = NetworkDataEngine::bring_up_data_call_blocking(reserved, &params);
-    with_runtime(|rt| {
-        if let Some(done) = completed {
-            let committed_cid = rt.network_data.commit_data_call(done);
-            let active = rt.network_data.active_data_call_count() as i32;
-            rt.indications.push(RildIndication::new(
-                IndicationKind::DataCallListChanged,
-                slot,
-                committed_cid,
-                active,
-            ));
-            committed_cid
-        } else {
-            rt.network_data.rollback_data_call_slot(cid);
-            -1
-        }
-    })
+        core::ptr::null_mut(),
+    )
 }
 
 /// Sets up a cellular data call on `slot` for `apn` with IPv4/IPv6 MTUs (default IPV4V6, no auth).
@@ -2831,28 +3471,32 @@ pub unsafe extern "C" fn yasvara_rild_set_initial_attach_apn(
     }
 }
 
-/// Deactivates the active data call identified by `cid`.
+/// Deactivates the active data call identified by `cid`, running blocking QMI STOP
+/// and Netlink teardown completely outside `RUNTIME.lock()`.
 /// Returns `0` on success or `-1` if `cid` is not active.
 #[no_mangle]
 pub extern "C" fn yasvara_rild_deactivate_data_call(cid: i32) -> i32 {
+    let detached = with_runtime(|rt| rt.network_data.take_data_call(cid, None));
+    let Some(detached) = detached else {
+        return -1;
+    };
+    let slot = detached.slot as i32;
+    let mux_bit = NetworkDataEngine::teardown_detached_call_blocking(detached, false);
     with_runtime(|rt| {
-        let slot = rt.network_data.get_data_call_slot(cid).unwrap_or(0) as i32;
-        if rt.network_data.deactivate_data_call(cid) {
-            let active = rt.network_data.active_data_call_count() as i32;
-            rt.indications.push(RildIndication::new(
-                IndicationKind::DataCallListChanged,
-                slot,
-                cid,
-                active,
-            ));
-            0
-        } else {
-            -1
-        }
-    })
+        rt.network_data.finish_mux_teardown(mux_bit);
+        let active = rt.network_data.active_data_call_count() as i32;
+        rt.indications.push(RildIndication::new(
+            IndicationKind::DataCallListChanged,
+            slot,
+            cid,
+            active,
+        ));
+    });
+    0
 }
 
-/// Deactivates the active data call identified by `cid` only if it belongs to `slot`.
+/// Deactivates the active data call identified by `cid` only if it belongs to `slot`,
+/// executing QMI STOP and Netlink teardown completely outside `RUNTIME.lock()`.
 /// Returns `0` on success or `-1` if `slot` is invalid, `cid` is not active, or `cid`
 /// does not belong to `slot`.
 #[no_mangle]
@@ -2863,23 +3507,64 @@ pub extern "C" fn yasvara_rild_deactivate_data_call_for_slot(slot: i32, cid: i32
     if slot_idx >= MAX_SIM_SLOTS {
         return -1;
     }
+    let detached = with_runtime(|rt| rt.network_data.take_data_call(cid, Some(slot_idx)));
+    let Some(detached) = detached else {
+        return -1;
+    };
+    let mux_bit = NetworkDataEngine::teardown_detached_call_blocking(detached, false);
     with_runtime(|rt| {
-        if rt.network_data.get_data_call_slot(cid) != Some(slot_idx) {
-            return -1;
+        rt.network_data.finish_mux_teardown(mux_bit);
+        let active = rt.network_data.active_data_call_count() as i32;
+        rt.indications.push(RildIndication::new(
+            IndicationKind::DataCallListChanged,
+            slot,
+            cid,
+            active,
+        ));
+    });
+    0
+}
+
+/// Tears down ALL active and in-flight data calls belonging to `slot` (invoked on
+/// Binder client death or `setResponseFunctions` rebind, matching stock
+/// `DataModule::handleClientDisconnectedMessage` -> `CallManager::cleanAllCalls`).
+///
+/// Bumps `slot_epoch[slot]` under `RUNTIME.lock()` so any concurrent in-flight
+/// `setupDataCall` cannot commit after cleanup, executes all QMI STOP + Netlink
+/// `teardown_rmnet_iface` operations outside `RUNTIME.lock()`, and clears `mux_tearing_down`.
+/// Returns the number of torn-down calls (`>= 0`), or `-1` if `slot` is invalid.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_cleanup_slot_data_calls(slot: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    let detached = with_runtime(|rt| rt.network_data.take_slot_data_calls(slot_idx));
+    let count = detached.len() as i32;
+    if count > 0 {
+        log_rild(&alloc::format!(
+            "Cleaning up {} data call(s) on slot={} (client death/rebind)",
+            count, slot
+        ));
+        let mut mux_counts = [0u8; network_data::RMNET_IFACE_COUNT];
+        for d in detached {
+            let bit = NetworkDataEngine::teardown_detached_call_blocking(d, false);
+            NetworkDataEngine::add_mux_mask_counts(&mut mux_counts, bit);
         }
-        if rt.network_data.deactivate_data_call(cid) {
+        with_runtime(|rt| {
+            rt.network_data.finish_mux_teardown_counts(&mux_counts);
             let active = rt.network_data.active_data_call_count() as i32;
             rt.indications.push(RildIndication::new(
                 IndicationKind::DataCallListChanged,
                 slot,
-                cid,
+                -1,
                 active,
             ));
-            0
-        } else {
-            -1
-        }
-    })
+        });
+    }
+    count
 }
 
 /// C-ABI snapshot of an active data call (`YasvaraRildDataCall`, 52 bytes).
@@ -2963,6 +3648,10 @@ pub unsafe extern "C" fn yasvara_rild_get_data_calls(
                 continue;
             }
             if let Some(rec) = rt.network_data.get_data_call(cid) {
+                // Never expose uncommitted in-flight setup placeholders (active == 0).
+                if rec.active == 0 {
+                    continue;
+                }
                 let entry = RildDataCall {
                     cid: rec.cid,
                     slot,
@@ -3760,6 +4449,8 @@ fn monotonic_ms() -> u64 {
 static UIM_RESP_SEQ: AtomicU32 = AtomicU32::new(0);
 /// Set once `yasvara_rild_poll_once` begins draining `uim_sock` on the event-loop thread.
 static POLL_THREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Set during daemon shutdown so UIM futex waiters exit immediately instead of waiting until deadline.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_arch = "aarch64")]
 const SYS_FUTEX: isize = 98;
@@ -3779,7 +4470,7 @@ struct FutexTimespec {
 
 #[inline]
 fn futex_wake_uim() {
-    UIM_RESP_SEQ.fetch_add(1, Ordering::Release);
+    UIM_RESP_SEQ.fetch_add(1, Ordering::SeqCst);
     extern "C" {
         fn syscall(num: isize, ...) -> isize;
     }
@@ -3824,7 +4515,13 @@ fn transact_uim_sync_unlocked(
     expected_txn: u16,
     timeout_ms: u64,
 ) -> bool {
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return false;
+    }
     let target = with_runtime(|rt| {
+        if rt.ssr_in_progress {
+            return None;
+        }
         let ep = rt.qrtr.registry.lookup(QMI_SVC_UIM)?;
         let use_uim_sock = rt.uim_sock.fd() >= 0;
         let fd = if use_uim_sock {
@@ -3836,13 +4533,12 @@ fn transact_uim_sync_unlocked(
             return None;
         }
         rt.clear_completed_uim_txn(expected_txn);
-        Some((fd, ep, use_uim_sock))
+        Some((fd, ep, use_uim_sock, rt.ssr_gen))
     });
-    let Some((fd, ep, use_uim_sock)) = target else {
+    let Some((fd, ep, use_uim_sock, ssr_gen_snap)) = target else {
         return false;
     };
 
-    let mut seq = UIM_RESP_SEQ.load(Ordering::Acquire);
     if qrtr::send_qmi_fd(fd, ep, req_frame).is_err() {
         return false;
     }
@@ -3850,8 +4546,25 @@ fn transact_uim_sync_unlocked(
     let deadline = monotonic_ms().saturating_add(timeout_ms);
     let mut buf = [0u8; QRTR_RX_BUF_SIZE];
     loop {
-        if with_runtime(|rt| rt.has_completed_uim_txn(expected_txn)) {
+        // Load futex sequence with SeqCst BEFORE observing SHUTDOWN_REQUESTED / RUNTIME state
+        // so any concurrent completion, SSR, or shutdown that writes state then calls
+        // `futex_wake_uim()` (SeqCst fetch_add) is guaranteed to make `futex_wait_uim(seq)`
+        // return EAGAIN immediately with zero lost wakeups on ARM64.
+        let seq = UIM_RESP_SEQ.load(Ordering::SeqCst);
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            return false;
+        }
+        let (done, aborted) = with_runtime(|rt| {
+            (
+                rt.has_completed_uim_txn(expected_txn),
+                rt.ssr_in_progress || rt.ssr_gen != ssr_gen_snap,
+            )
+        });
+        if done {
             return true;
+        }
+        if aborted {
+            return false;
         }
         let now = monotonic_ms();
         if now >= deadline {
@@ -3862,13 +4575,7 @@ fn transact_uim_sync_unlocked(
         // When the dedicated poll thread is active, leave it as the sole reader of `uim_sock`
         // and sleep on `UIM_RESP_SEQ` via private futex (zero socket race, microsecond wakeup).
         if POLL_THREAD_ACTIVE.load(Ordering::Acquire) {
-            let cur = UIM_RESP_SEQ.load(Ordering::Acquire);
-            if cur != seq {
-                seq = cur;
-                continue;
-            }
             futex_wait_uim(seq, rem_ms);
-            seq = UIM_RESP_SEQ.load(Ordering::Acquire);
             continue;
         }
 
@@ -4050,7 +4757,6 @@ pub unsafe extern "C" fn yasvara_rild_icc_io(
             txn,
         )?;
         let has_uim = rt.qrtr.registry.lookup(QMI_SVC_UIM).is_some();
-        rt.modem_sim.clear_last_icc_io(slot_idx);
         if let Some((hdr, _)) = qmi_codecs::decode_frame(&frame) {
             rt.record_uim_txn(txn, hdr.msg_id, slot_idx, file_id as u16);
         }
@@ -4065,8 +4771,7 @@ pub unsafe extern "C" fn yasvara_rild_icc_io(
 
     with_runtime(|rt| {
         if let Some(res) = rt
-            .modem_sim
-            .get_last_icc_io(slot_idx)
+            .take_icc_io_result(txn)
             .filter(|r| r.sw1 != 0 || r.sw2 != 0 || !r.data.is_empty())
         {
             if res.qmi_error != 0 || file_id == 0x6F40 || file_id == 0x6FAD {
@@ -4286,7 +4991,11 @@ pub unsafe extern "C" fn yasvara_rild_get_operator(
             write_cstr(out_long, long_len, &op.alpha_long);
             write_cstr(out_short, short_len, &op.alpha_short);
             write_cstr(out_numeric, num_len, &op.numeric);
-        } else if let Some(op) = rt.network_data.get_operator(slot_idx) {
+        } else if let Some(op) = rt
+            .network_data
+            .get_operator(slot_idx)
+            .filter(|o| !o.alpha_long.is_empty() || !o.alpha_short.is_empty() || !o.numeric.is_empty())
+        {
             write_cstr(out_long, long_len, &op.alpha_long);
             write_cstr(out_short, short_len, &op.alpha_short);
             write_cstr(out_numeric, num_len, &op.numeric);
@@ -4741,6 +5450,136 @@ pub unsafe extern "C" fn yasvara_rild_get_cell_identity(
     })
 }
 
+/// Retrieves RF cell parameters (`pci` or `-1` when unavailable, `earfcn`/`nrarfcn`/`arfcn`
+/// or `0` when unavailable) from `NAS_GET_CELL_LOCATION_INFO` (`0x0043`) for `slot`.
+/// Returns `0` on success or `-1` if `slot` is out of range.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_get_cell_rf_info(
+    slot: i32,
+    out_pci: *mut i32,
+    out_channel: *mut i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| {
+        if let Some(reg) = rt.modem_sim.get_reg_state(slot_idx) {
+            if !out_pci.is_null() {
+                *out_pci = if reg.pci_valid {
+                    i32::from(reg.pci)
+                } else {
+                    -1
+                };
+            }
+            if !out_channel.is_null() {
+                *out_channel = i32::try_from(reg.earfcn_or_arfcn).unwrap_or(0);
+            }
+        } else {
+            if !out_pci.is_null() {
+                *out_pci = -1;
+            }
+            if !out_channel.is_null() {
+                *out_channel = 0;
+            }
+        }
+        0
+    })
+}
+
+/// C-ABI snapshot of a configured/activated LTE CA secondary carrier (`YasvaraRildCaScell`, 16 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RildCaScell {
+    pub pci: i32,
+    pub earfcn: i32,
+    pub bandwidth_khz: i32,
+    pub activated: i32,
+}
+
+/// Retrieves serving cell downlink bandwidth (in kHz, `0` if unavailable), active LTE-CA flag,
+/// and configured LTE CA secondary component carriers (`0x0031` / `0x0066` / `0x00AC`) for `slot`.
+/// Returns `0` on success or `-1` if `slot` is out of range.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_get_cell_bandwidth_and_ca(
+    slot: i32,
+    out_bandwidth_khz: *mut i32,
+    out_lte_ca_active: *mut i32,
+    out_scells: *mut RildCaScell,
+    max_scells: i32,
+    out_scell_count: *mut i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| {
+        if let Some(reg) = rt.modem_sim.get_reg_state(slot_idx) {
+            if !out_bandwidth_khz.is_null() {
+                *out_bandwidth_khz = i32::try_from(reg.bandwidth_khz).unwrap_or(0);
+            }
+            if !out_lte_ca_active.is_null() {
+                *out_lte_ca_active = i32::from(reg.lte_ca_active);
+            }
+            let cap = if out_scells.is_null() || max_scells <= 0 {
+                0usize
+            } else {
+                max_scells as usize
+            };
+            let n = reg.ca_scells.len().min(cap);
+            for (i, sc) in reg.ca_scells.iter().take(n).enumerate() {
+                *out_scells.add(i) = RildCaScell {
+                    pci: if sc.pci <= 503 { i32::from(sc.pci) } else { -1 },
+                    earfcn: i32::try_from(sc.earfcn).unwrap_or(0),
+                    bandwidth_khz: i32::try_from(sc.bandwidth_khz).unwrap_or(0),
+                    activated: i32::from(sc.activated),
+                };
+            }
+            if !out_scell_count.is_null() {
+                *out_scell_count = n as i32;
+            }
+        } else {
+            if !out_bandwidth_khz.is_null() {
+                *out_bandwidth_khz = 0;
+            }
+            if !out_lte_ca_active.is_null() {
+                *out_lte_ca_active = 0;
+            }
+            if !out_scell_count.is_null() {
+                *out_scell_count = 0;
+            }
+        }
+        0
+    })
+}
+
+/// Returns LTE IMS VoPS support for `slot` (`1` = supported or modem omitted TLV `0x22`,
+/// `0` = modem explicitly reported unsupported via `NAS_GET_SYS_INFO` TLV `0x22 = 0`,
+/// `-1` = invalid slot).
+#[no_mangle]
+pub extern "C" fn yasvara_rild_get_lte_vops_supported(slot: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| {
+        match rt
+            .modem_sim
+            .get_reg_state(slot_idx)
+            .and_then(|r| r.lte_vops_supported)
+        {
+            Some(false) => 0,
+            _ => 1,
+        }
+    })
+}
+
 /// Retrieves physical SIM slot status (`card_state`, `logical_slot`, `port_active`, `iccid`, `atr`, `eid`)
 /// for `slot`. Returns `0` on success or `-1` if `slot` is out of range.
 #[no_mangle]
@@ -5061,8 +5900,9 @@ pub unsafe extern "C" fn yasvara_rild_send_ims_sms(
 
 /// Persists Android's `IndicationFilter` bitmask for `slot` and applies it immediately
 /// to the modem via `NAS_INDICATION_REGISTER (0x0003)` (TLVs `0x13=0`, `0x18`, `0x19`,
-/// `0x1E`, `0x20`, `0x28`) and `WDS_SET_EVENT_REPORT (0x0001)` (dormancy TLV `0x13`),
-/// sending both requests outside the global `RUNTIME` `SpinLock`.
+/// `0x1E`, `0x20`, `0x28`), control `WDS_SET_EVENT_REPORT (0x0001)` (dormancy TLV `0x13`),
+/// AND all active per-call WDS sockets (`WDS_SET_EVENT_REPORT` + async `WDS_GET_DORMANCY_STATUS`
+/// when dormancy reporting is enabled), sending all requests outside `RUNTIME.lock()`.
 ///
 /// The cached filter is also automatically re-applied after modem SSR recovery.
 /// Returns `0` on success or `-1` on invalid `slot`.
@@ -5074,37 +5914,174 @@ pub extern "C" fn yasvara_rild_set_indication_filter(slot: i32, filter: i32) -> 
     if slot_idx >= NUM_SIM_SLOTS {
         return -1;
     }
-    let (nas_job, wds_job) = with_runtime(|rt| {
+    let dormancy_on = filter < 0 || (filter & 0x04) != 0;
+    // Use single non-blocking MSG_DONTWAIT sendto while sockets are verified alive under
+    // lock: zero raw-FD-after-unlock ABA and zero POLLOUT sleep stall.
+    with_runtime(|rt| {
         rt.indication_filter[slot_idx] = filter;
         let nas_fd = rt.slot_socks[slot_idx].nas.fd();
-        let nas_ep = rt.qrtr.registry.lookup(QMI_SVC_NAS);
-        let nas_job = if nas_fd >= 0 {
-            nas_ep.map(|ep| {
+        if nas_fd >= 0 {
+            if let Some(ep) = rt.qrtr.registry.lookup(QMI_SVC_NAS) {
                 let txn = rt.alloc_qmi_txn();
-                (nas_fd, ep, modem_sim::encode_nas_indication_register_with_filter(txn, filter))
-            })
-        } else {
-            None
-        };
+                let req = modem_sim::encode_nas_indication_register_with_filter(txn, filter);
+                let _ = qrtr::send_qmi_nonblocking_fd(nas_fd, ep, &req);
+            }
+        }
         let wds_fd = rt.slot_socks[slot_idx].wds.fd();
-        let wds_ep = rt.qrtr.registry.lookup(QMI_SVC_WDS);
-        let wds_job = if wds_fd >= 0 {
-            wds_ep.map(|ep| {
+        if wds_fd >= 0 {
+            if let Some(ep) = rt.qrtr.registry.lookup(QMI_SVC_WDS) {
                 let txn = rt.alloc_qmi_txn();
-                (wds_fd, ep, encode_wds_set_event_report(txn, filter))
-            })
-        } else {
-            None
-        };
-        (nas_job, wds_job)
+                let req = encode_wds_set_event_report(txn, filter);
+                let _ = qrtr::send_qmi_nonblocking_fd(wds_fd, ep, &req);
+            }
+        }
+        let dsd_fd = rt.slot_socks[slot_idx].dsd.fd();
+        if dsd_fd >= 0 && rt.dsd_bind_ok[slot_idx] {
+            if let Some(ep) = rt.qrtr.registry.lookup(QMI_SVC_DSD) {
+                let full_so = filter < 0 || (filter & 0x12) != 0;
+                let txn = rt.alloc_qmi_txn();
+                let req = qmi_codecs::encode_dsd_system_status_change(txn, full_so, true);
+                let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, ep, &req);
+            }
+        }
+        rt.network_data
+            .apply_wds_dormancy_for_slot_nonblocking(slot_idx, dormancy_on);
     });
-    if let Some((fd, ep, req)) = nas_job {
-        let _ = qrtr::send_qmi_fd(fd, ep, &req);
+    0
+}
+
+/// Configures Android `IRadioNetwork::setLinkCapacityReportingCriteria` hysteresis
+/// thresholds for `slot` (clamped safely to `[3_000, 30_000]` ms and `>= 100` kbps) and
+/// triggers an immediate best-effort `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` query.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_set_link_capacity_criteria(
+    slot: i32,
+    hysteresis_ms: i32,
+    hysteresis_dl_kbps: i32,
+    hysteresis_ul_kbps: i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
     }
-    if let Some((fd, ep, req)) = wds_job {
-        let _ = qrtr::send_qmi_fd(fd, ep, &req);
+    let clamped_ms = if hysteresis_ms <= 0 {
+        5_000u32
+    } else {
+        (hysteresis_ms as u32).clamp(3_000, 30_000)
+    };
+    let clamped_dl = hysteresis_dl_kbps.clamp(100, 1_000_000);
+    let clamped_ul = hysteresis_ul_kbps.clamp(100, 1_000_000);
+    with_runtime(|rt| {
+        rt.lce_hysteresis_ms[slot_idx] = clamped_ms;
+        rt.lce_hysteresis_dl_kbps[slot_idx] = clamped_dl;
+        rt.lce_hysteresis_ul_kbps[slot_idx] = clamped_ul;
+        rt.last_emitted_lce[slot_idx] = (-1, -1);
+        let _ = rt.network_data.poll_channel_rate_for_slot_nonblocking(slot_idx);
+    });
+    0
+}
+
+/// Notifies modem QMI DSD (`QMI_DSD_NOTIFY_DATA_SETTINGS 0x0034`, `TLV 0x10`) of the
+/// user's mobile data enable/disable setting on `slot` completely outside `RUNTIME.lock()`.
+/// Uses the cached DSD endpoint (zero redundant 500ms QRTR discovery stall) and is also
+/// re-synced automatically when `QMI_SVC_DSD` finishes binding at boot or post-SSR.
+/// Returns `0` on success (or pre-discovery/offline), or `-1` on invalid `slot`.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_set_user_data_enabled(slot: i32, enabled: bool) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    let dsd_ep_opt = with_runtime(|rt| {
+        rt.user_data_enabled[slot_idx] = enabled;
+        rt.qrtr.registry.lookup(QMI_SVC_DSD)
+    });
+    if let Some(dsd_ep) = dsd_ep_opt {
+        let _ = NetworkDataEngine::notify_dsd_data_settings_blocking(
+            slot_idx,
+            dsd_ep,
+            Some(enabled),
+            None,
+        );
     }
     0
+}
+
+/// Notifies modem QMI DSD (`QMI_DSD_NOTIFY_DATA_SETTINGS 0x0034`, `TLV 0x11`) of the
+/// user's data roaming enable/disable setting on `slot` completely outside `RUNTIME.lock()`.
+/// Returns `0` on success (or pre-discovery/offline), or `-1` on invalid `slot`.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_set_user_data_roaming_enabled(slot: i32, enabled: bool) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -1;
+    }
+    let dsd_ep_opt = with_runtime(|rt| {
+        rt.user_data_roaming_enabled[slot_idx] = enabled;
+        rt.qrtr.registry.lookup(QMI_SVC_DSD)
+    });
+    if let Some(dsd_ep) = dsd_ep_opt {
+        let _ = NetworkDataEngine::notify_dsd_data_settings_blocking(
+            slot_idx,
+            dsd_ep,
+            None,
+            Some(enabled),
+        );
+    }
+    0
+}
+
+/// Signals daemon shutdown so UIM futex waiters wake and abort promptly.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_shutdown_notify() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    POLL_THREAD_ACTIVE.store(false, Ordering::SeqCst);
+    futex_wake_uim();
+}
+
+/// C-ABI struct-size parity table returned by [`yasvara_rild_get_abi_sizes`] for
+/// runtime Rust <-> C++ ABI verification (`yasvara_rild_abi_check`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RildAbiSizes {
+    pub indication: u32,
+    pub data_call: u32,
+    pub data_call_net_info: u32,
+    pub voice_call: u32,
+    pub sim_app: u32,
+    pub card_status: u32,
+    pub signal: u32,
+    pub network_operator: u32,
+    pub phonebook_capacity: u32,
+    pub call_forward_info: u32,
+    pub ca_scell: u32,
+}
+
+/// Writes `core::mem::size_of::<T>()` for all 11 `#[repr(C)]` FFI structs into `out_sizes`.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_get_abi_sizes(out_sizes: *mut RildAbiSizes) {
+    if out_sizes.is_null() {
+        return;
+    }
+    *out_sizes = RildAbiSizes {
+        indication: core::mem::size_of::<RildIndication>() as u32,
+        data_call: core::mem::size_of::<RildDataCall>() as u32,
+        data_call_net_info: core::mem::size_of::<RildDataCallNetInfo>() as u32,
+        voice_call: core::mem::size_of::<RildVoiceCall>() as u32,
+        sim_app: core::mem::size_of::<RildSimApp>() as u32,
+        card_status: core::mem::size_of::<RildCardStatus>() as u32,
+        signal: core::mem::size_of::<RildSignal>() as u32,
+        network_operator: core::mem::size_of::<YasvaraNetworkOperator>() as u32,
+        phonebook_capacity: core::mem::size_of::<RildPhonebookCapacity>() as u32,
+        call_forward_info: core::mem::size_of::<RildCallForwardInfo>() as u32,
+        ca_scell: core::mem::size_of::<RildCaScell>() as u32,
+    };
 }
 
 /// Returns `1` if `slot`'s actual modem NAS registration is roaming (`REG_ROAMING == 5`),
@@ -7176,7 +8153,7 @@ mod tests {
 
         // Trigger SSR
         while rt.indications.pop().is_some() {}
-        rt.handle_modem_ssr();
+        let _ = rt.handle_modem_ssr();
 
         assert!(rt.ssr_in_progress);
         assert_eq!(rt.modem_sim.last_dms_op_mode, 0xFF);
@@ -7412,5 +8389,302 @@ mod tests {
         let s0 = rt.ims_state.slot(0).unwrap();
         assert!(s0.is_ims_registered());
         assert_eq!(s0.reg_network, qmi_ims::ImsRatType::Wwan);
+    }
+
+    #[test]
+    fn ffi_cleanup_slot_placeholder_filter_radio_off_abi_pdc_and_icc_io_isolation() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        assert_eq!(yasvara_rild_init(), 0);
+
+        // 1. Verify ABI size export matches all 11 #[repr(C)] structs exactly.
+        let mut sz = RildAbiSizes {
+            indication: 0,
+            data_call: 0,
+            data_call_net_info: 0,
+            voice_call: 0,
+            sim_app: 0,
+            card_status: 0,
+            signal: 0,
+            network_operator: 0,
+            phonebook_capacity: 0,
+            call_forward_info: 0,
+            ca_scell: 0,
+        };
+        unsafe { yasvara_rild_get_abi_sizes(&mut sz) };
+        assert_eq!(sz.indication, 16);
+        assert_eq!(sz.data_call, 52);
+        assert_eq!(sz.data_call_net_info, 1168);
+        assert_eq!(sz.voice_call, 80);
+        assert_eq!(sz.sim_app, 144);
+        assert_eq!(sz.card_status, 1400);
+        assert_eq!(sz.signal, 40);
+        assert_eq!(sz.network_operator, 120);
+        assert_eq!(sz.phonebook_capacity, 40);
+        assert_eq!(sz.call_forward_info, 84);
+        assert_eq!(sz.ca_scell, 16);
+
+        // 2. Reserve an uncommitted placeholder (active == 0) on slot 0:
+        //    yasvara_rild_get_data_calls MUST filter it out!
+        let (ph_cid, ph_tok, ph_mux) = with_runtime(|rt| {
+            let res = rt
+                .network_data
+                .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+                .unwrap();
+            assert_eq!(res.cid, 0);
+            (res.cid, res.call_token, res.mux_id)
+        });
+        let mut out = [RildDataCall::default(); 8];
+        assert_eq!(unsafe { yasvara_rild_get_data_calls(0, out.as_mut_ptr(), 8) }, 0);
+        assert_eq!(yasvara_rild_active_data_calls(), 0);
+
+        // 3. Cleanup slot 0 invalidates the placeholder (0 committed calls detached) while
+        //    its exclusive mux ref stays reserved until rollback; invalid slots return -1.
+        assert_eq!(yasvara_rild_cleanup_slot_data_calls(-1), -1);
+        assert_eq!(yasvara_rild_cleanup_slot_data_calls(2), -1);
+        assert_eq!(yasvara_rild_cleanup_slot_data_calls(0), 0);
+        with_runtime(|rt| {
+            rt.network_data
+                .rollback_data_call_slot(ph_cid, ph_tok, ph_mux, 0);
+            assert_eq!(rt.network_data.mux_tearing_down_mask(), 0);
+        });
+
+        // 4. User data & roaming switch FFI state persistence + bounds check.
+        assert_eq!(yasvara_rild_set_user_data_enabled(-1, true), -1);
+        assert_eq!(yasvara_rild_set_user_data_roaming_enabled(2, true), -1);
+        assert_eq!(yasvara_rild_set_user_data_enabled(0, false), 0);
+        assert_eq!(yasvara_rild_set_user_data_roaming_enabled(1, true), 0);
+        with_runtime(|rt| {
+            assert!(!rt.user_data_enabled[0]);
+            assert!(rt.user_data_roaming_enabled[1]);
+        });
+
+        // 5. Radio power off tears down committed slot 0 calls without affecting slot 1.
+        with_runtime(|rt| {
+            let r0 = rt
+                .network_data
+                .reserve_data_call_slot_ex(0, "internet", 1420, 1420, 0, true)
+                .unwrap();
+            let d0 = network_data::test_completed_from_reserved(&r0, "internet");
+            assert!(rt.network_data.commit_data_call(d0).is_ok());
+
+            let r1 = rt
+                .network_data
+                .reserve_data_call_slot_ex(1, "ims", 1420, 1420, 0, true)
+                .unwrap();
+            let d1 = network_data::test_completed_from_reserved(&r1, "ims");
+            assert!(rt.network_data.commit_data_call(d1).is_ok());
+        });
+        assert_eq!(yasvara_rild_active_data_calls(), 2);
+        assert_eq!(yasvara_rild_set_radio_power(0, 0), RadioState::Off as i32);
+        assert_eq!(yasvara_rild_active_data_calls(), 1);
+        assert_eq!(yasvara_rild_cleanup_slot_data_calls(1), 1);
+        assert_eq!(yasvara_rild_active_data_calls(), 0);
+
+        // 6. probed_svcs WDS bind (0x200) must NOT collide with PDC discovery (0x80).
+        let mut rt_local = RildRuntime::new_offline();
+        rt_local.finish_bind_job(QMI_SVC_WDS, 0, true);
+        rt_local.finish_bind_job(QMI_SVC_WDS, 1, true);
+        assert_eq!(rt_local.probed_svcs & 0x200, 0x200);
+        assert_eq!(rt_local.probed_svcs & 0x080, 0);
+
+        // 7. Concurrent icc_io per-txn_id isolation (no cross-contamination on same slot).
+        rt_local.record_icc_io_result(
+            101,
+            IccIoResultData {
+                sw1: 0x90,
+                sw2: 0x00,
+                data: alloc::vec![0xAA, 0xBB],
+                hex_payload: alloc::string::String::from("AABB"),
+                qmi_error: 0,
+            },
+        );
+        rt_local.record_icc_io_result(
+            102,
+            IccIoResultData {
+                sw1: 0x90,
+                sw2: 0x00,
+                data: alloc::vec![0xCC, 0xDD],
+                hex_payload: alloc::string::String::from("CCDD"),
+                qmi_error: 0,
+            },
+        );
+        // Pop out-of-order: txn 101 still gets AABB and txn 102 gets CCDD!
+        assert_eq!(rt_local.take_icc_io_result(101).unwrap().hex_payload, "AABB");
+        assert_eq!(rt_local.take_icc_io_result(102).unwrap().hex_payload, "CCDD");
+        assert!(rt_local.take_icc_io_result(101).is_none());
+    }
+
+    #[test]
+    fn stress_fast_mutex_and_concurrent_client_death_vs_inflight_setup() {
+        extern crate std;
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        // 1. Direct FastMutex heavy futex contention stress: 8 threads x 5,000 increments.
+        let counter = Arc::new(FastMutex::new(0u64));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::with_capacity(8);
+        for _ in 0..8 {
+            let c = Arc::clone(&counter);
+            let b = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..5_000 {
+                    c.with(|v| *v += 1);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(counter.with(|v| *v), 40_000);
+
+        // 2. 8-thread race stress on NetworkDataEngine:
+        //    - 4 threads continuously reserve -> yield -> commit or rollback
+        //    - 2 threads continuously fire take_slot_data_calls (Binder client death) + unlocked teardown
+        //    - 2 threads continuously read active_data_call_count / find_active_call_for_apn / active_wds_fds
+        let engine = Arc::new(FastMutex::new(NetworkDataEngine::new()));
+        let start = Arc::new(Barrier::new(8));
+        let mut workers = Vec::with_capacity(8);
+
+        for tid in 0..4usize {
+            let eng = Arc::clone(&engine);
+            let b = Arc::clone(&start);
+            workers.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..400usize {
+                    let slot = (tid + iter) % MAX_SIM_SLOTS;
+                    let apn = if iter % 2 == 0 { "internet" } else { "ims" };
+                    let res = eng.with(|e| e.reserve_data_call_slot_ex(slot, apn, 1420, 1420, 0, true));
+                    let Some(reserved) = res else {
+                        thread::yield_now();
+                        continue;
+                    };
+                    // Simulate blocking QMI bring-up outside the lock.
+                    thread::yield_now();
+                    if iter % 5 == 0 {
+                        eng.with(|e| {
+                            e.rollback_data_call_slot(reserved.cid, reserved.call_token, reserved.mux_id, 27)
+                        });
+                    } else {
+                        let done = network_data::test_completed_from_reserved(&reserved, apn);
+                        let aborted = eng.with(|e| e.commit_data_call(done).err());
+                        if let Some(d) = aborted {
+                            let bit = NetworkDataEngine::teardown_detached_call_blocking(d, false);
+                            eng.with(|e| e.finish_mux_teardown(bit));
+                        }
+                    }
+                }
+            }));
+        }
+
+        for tid in 0..2usize {
+            let eng = Arc::clone(&engine);
+            let b = Arc::clone(&start);
+            workers.push(thread::spawn(move || {
+                b.wait();
+                for iter in 0..300usize {
+                    let slot = (tid + iter) % MAX_SIM_SLOTS;
+                    let detached = eng.with(|e| e.take_slot_data_calls(slot));
+                    thread::yield_now();
+                    let mut mask = 0u8;
+                    for d in detached {
+                        mask |= NetworkDataEngine::teardown_detached_call_blocking(d, false);
+                    }
+                    if mask != 0 {
+                        eng.with(|e| e.finish_mux_teardown(mask));
+                    }
+                }
+            }));
+        }
+
+        for _ in 0..2usize {
+            let eng = Arc::clone(&engine);
+            let b = Arc::clone(&start);
+            workers.push(thread::spawn(move || {
+                b.wait();
+                for _ in 0..500usize {
+                    eng.with(|e| {
+                        let cnt = e.active_data_call_count();
+                        assert!(cnt <= network_data::RMNET_IFACE_COUNT);
+                        let _ = e.find_active_call_for_apn(0, "internet", 2);
+                        let _ = e.active_wds_fds();
+                    });
+                    thread::yield_now();
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+
+        // Final cleanup of both slots must leave 0 active calls and 0 tearing-down muxes!
+        for slot in 0..MAX_SIM_SLOTS {
+            let detached = engine.with(|e| e.take_slot_data_calls(slot));
+            let mut mask = 0u8;
+            for d in detached {
+                mask |= NetworkDataEngine::teardown_detached_call_blocking(d, false);
+            }
+            engine.with(|e| e.finish_mux_teardown(mask));
+        }
+        engine.with(|e| {
+            assert_eq!(e.active_data_call_count(), 0);
+            assert_eq!(e.mux_tearing_down_mask(), 0);
+        });
+    }
+
+    #[test]
+    fn ffi_dsd_system_status_and_link_capacity_criteria_exports() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        assert_eq!(yasvara_rild_init(), 0);
+
+        // Bounds and clamping for set_link_capacity_criteria
+        assert_eq!(yasvara_rild_set_link_capacity_criteria(-1, 5000, 500, 500), -1);
+        assert_eq!(yasvara_rild_set_link_capacity_criteria(2, 5000, 500, 500), -1);
+        assert_eq!(yasvara_rild_set_link_capacity_criteria(0, 1000, 50, 2000), 0);
+        with_runtime(|rt| {
+            assert_eq!(rt.lce_hysteresis_ms[0], 3_000); // clamped floor
+            assert_eq!(rt.lce_hysteresis_dl_kbps[0], 100); // clamped floor
+            assert_eq!(rt.lce_hysteresis_ul_kbps[0], 2_000);
+        });
+
+        // Register slot 0 on LTE, then inject QMI_DSD_SYSTEM_STATUS_IND (0x0026) with LTE_CA + 5G_NSA
+        with_runtime(|rt| {
+            let mut b_lte = qmi_codecs::TlvBuilder::with_capacity(
+                QMI_CTRL_RESP,
+                500,
+                modem_sim::QMI_NAS_GET_SYS_INFO,
+                16,
+            );
+            b_lte.push_raw(0x02, &[0, 0, 0, 0]);
+            b_lte.push_raw(0x14, &[2, 2, 1]);
+            rt.dispatch_qmi_frame(qmi_codecs::QMI_SVC_NAS, 0, &b_lte.finish());
+            rt.indications.clear();
+
+            let mut avail = Vec::new();
+            avail.push(2u8);
+            avail.extend_from_slice(&qmi_codecs::DSD_TECH_3GPP.to_le_bytes());
+            avail.extend_from_slice(&qmi_codecs::DSD_RAT_LTE.to_le_bytes());
+            avail.extend_from_slice(&qmi_codecs::DSD_SO_MASK_LTE_CA_DL.to_le_bytes());
+            avail.extend_from_slice(&qmi_codecs::DSD_TECH_3GPP.to_le_bytes());
+            avail.extend_from_slice(&qmi_codecs::DSD_RAT_5G.to_le_bytes());
+            avail.extend_from_slice(&qmi_codecs::DSD_SO_MASK_5G_NSA.to_le_bytes());
+            let mut b_dsd = qmi_codecs::TlvBuilder::with_capacity(
+                QMI_CTRL_IND,
+                501,
+                qmi_codecs::QMI_DSD_SYSTEM_STATUS_IND,
+                48,
+            );
+            b_dsd.push_raw(0x10, &avail);
+            rt.dispatch_qmi_frame(QMI_SVC_DSD as u8, 0, &b_dsd.finish());
+
+            let reg = rt.modem_sim.get_reg_state(0).unwrap();
+            assert!(reg.lte_ca_active);
+            assert!(reg.endc_available);
+            let ind = rt.indications.pop().expect("NetworkStateChanged expected from DSD IND");
+            assert_eq!(ind.kind, IndicationKind::NetworkStateChanged as i32);
+            assert_eq!(ind.slot, 0);
+        });
     }
 }

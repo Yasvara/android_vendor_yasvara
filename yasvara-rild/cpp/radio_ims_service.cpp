@@ -43,9 +43,7 @@ class YasvaraRadioIms final : public BnRadioIms {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioImsResponse>& in_resp,
         const std::shared_ptr<IRadioImsIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        (void)callbacks_.bind(in_resp, in_ind);
         return ScopedAStatus::ok();
     }
 
@@ -163,16 +161,14 @@ class YasvaraRadioIms final : public BnRadioIms {
     }
 
   private:
-    std::shared_ptr<IRadioImsResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioImsResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
     int32_t slot_;
     std::mutex mutex_;
     ImsRegistration last_reg_{};
-    std::shared_ptr<IRadioImsResponse> response_;
-    std::shared_ptr<IRadioImsIndication> indication_;
+    ClientCallbackSlot<IRadioImsResponse, IRadioImsIndication> callbacks_;
 };
 
 std::array<std::shared_ptr<YasvaraRadioIms>, kNumSimSlots> g_ims_services{};

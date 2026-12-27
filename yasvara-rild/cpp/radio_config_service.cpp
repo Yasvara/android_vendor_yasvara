@@ -37,9 +37,7 @@ class YasvaraRadioConfig final : public BnRadioConfig {
     ScopedAStatus setResponseFunctions(
         const std::shared_ptr<IRadioConfigResponse>& in_resp,
         const std::shared_ptr<IRadioConfigIndication>& in_ind) override {
-        std::lock_guard<std::mutex> lock(mutex_);
-        response_ = in_resp;
-        indication_ = in_ind;
+        (void)callbacks_.bind(in_resp, in_ind);
         return ScopedAStatus::ok();
     }
 
@@ -144,6 +142,7 @@ class YasvaraRadioConfig final : public BnRadioConfig {
     }
 
     ScopedAStatus setPreferredDataModem(int32_t in_serial, int8_t in_modemId) override {
+        auto resp = getResponse();
         int32_t slots = yasvara_rild_get_num_slots();
         if (slots <= 0) slots = kNumSimSlots;
         RadioError err = RadioError::INVALID_ARGUMENTS;
@@ -157,7 +156,7 @@ class YasvaraRadioConfig final : public BnRadioConfig {
                 err = RadioError::MODEM_ERR;
             }
         }
-        if (auto resp = getResponse()) {
+        if (resp) {
             resp->setPreferredDataModemResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
@@ -220,19 +219,15 @@ class YasvaraRadioConfig final : public BnRadioConfig {
     }
 
   private:
-    std::shared_ptr<IRadioConfigResponse> getResponse() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return response_;
+    std::shared_ptr<IRadioConfigResponse> getResponse() const {
+        return callbacks_.getResponse();
     }
 
-    std::shared_ptr<IRadioConfigIndication> getIndication() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return indication_;
+    std::shared_ptr<IRadioConfigIndication> getIndication() const {
+        return callbacks_.getIndication();
     }
 
-    std::mutex mutex_;
-    std::shared_ptr<IRadioConfigResponse> response_;
-    std::shared_ptr<IRadioConfigIndication> indication_;
+    ClientCallbackSlot<IRadioConfigResponse, IRadioConfigIndication> callbacks_;
 };
 
 std::shared_ptr<YasvaraRadioConfig> g_config_service{};

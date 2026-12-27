@@ -77,6 +77,7 @@ pub const DMS_OP_MODE_PERSISTENT_LOW_POWER: u8 = 6;
 
 // NAS (0x03)
 pub const QMI_NAS_INDICATION_REGISTER: u16 = 0x0003;
+pub const QMI_NAS_GET_RF_BAND_INFO: u16 = 0x0031;
 pub const QMI_NAS_SET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0033;
 pub const QMI_NAS_GET_SYSTEM_SELECTION_PREFERENCE: u16 = 0x0034;
 pub const QMI_NAS_GET_PLMN_NAME: u16 = 0x0044;
@@ -85,6 +86,9 @@ pub const QMI_NAS_GET_SYS_INFO: u16 = 0x004D;
 pub const QMI_NAS_SYS_INFO_IND: u16 = 0x004E;
 pub const QMI_NAS_GET_SIG_INFO: u16 = 0x004F;
 pub const QMI_NAS_SIG_INFO_IND: u16 = 0x0051;
+pub const QMI_NAS_RF_BAND_INFO_IND: u16 = 0x0066;
+pub const QMI_NAS_LTE_CPHY_CA_IND: u16 = 0x0082;
+pub const QMI_NAS_GET_LTE_CPHY_CA_INFO: u16 = 0x00AC;
 
 // Android AIDL RadioAccessFamily bitmask constants (1 << RadioTechnology.*)
 pub const RAF_GPRS: u32 = 1 << 1;
@@ -279,7 +283,17 @@ impl SimSlotInfo {
     }
 }
 
-/// Per-slot NAS registration & cell location snapshot (`GET_SYS_INFO` / `GET_CELL_LOCATION_INFO`).
+/// Configured or activated LTE Carrier Aggregation secondary cell (`0x00AC`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LteCaScellInfo {
+    pub pci: u16,
+    pub earfcn: u32,
+    pub bandwidth_khz: u32,
+    pub activated: bool,
+}
+
+/// Per-slot NAS registration & cell location snapshot (`GET_SYS_INFO` / `GET_CELL_LOCATION_INFO` /
+/// `GET_RF_BAND_INFO` / `GET_LTE_CPHY_CA_INFO`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct NasRegState {
     pub voice_reg: i32,
@@ -291,9 +305,18 @@ pub struct NasRegState {
     pub tac: u32,
     pub cell_id: u64,
     pub pci: u16,
+    pub pci_valid: bool,
     pub earfcn_or_arfcn: u32,
+    /// Serving primary cell downlink bandwidth in kHz (`0x0031` / `0x0066` / `0x00AC`).
+    pub bandwidth_khz: u32,
+    /// Configured / activated LTE Carrier Aggregation secondary cells (`0x00AC`).
+    pub ca_scells: Vec<LteCaScellInfo>,
+    /// True when at least one LTE CA SCell is actively aggregated (`scell_state == 2`).
+    pub lte_ca_active: bool,
     pub endc_available: bool,
     pub dcnr_restricted: bool,
+    /// Modem LTE VoPS support from `NAS_GET_SYS_INFO` (`TLV 0x22`): `None` if omitted.
+    pub lte_vops_supported: Option<bool>,
 }
 
 /// Per-slot NAS operator naming (`GET_PLMN_NAME`).
@@ -675,32 +698,40 @@ pub fn encode_dms_get_serial_numbers(txn: u16) -> Vec<u8> {
 }
 
 /// Encode `NAS_INDICATION_REGISTER` (`0x0003`) to enable `SYS_INFO_IND` (`0x18`),
-/// `SIG_INFO_IND` (`0x19`), and dual-standby/NR (`0x1E`), while keeping legacy
-/// serving-system (`0x13`) disabled so DSDS Slot 1 relies exclusively on `0x004D`/`0x004E`.
+/// `SIG_INFO_IND` (`0x19`), dual-standby/NR (`0x1E`), `RF_BAND_INFO_IND` (`0x20` -> `0x0066`),
+/// and `LTE_CPHY_CA_IND` (`0x28` -> `0x0082`), while keeping legacy serving-system (`0x13`)
+/// disabled so DSDS Slot 1 relies exclusively on `0x004D`/`0x004E`.
 pub fn encode_nas_indication_register(txn: u16) -> Vec<u8> {
-    let mut b = TlvBuilder::new_request(txn, QMI_NAS_INDICATION_REGISTER, 20);
+    let mut b = TlvBuilder::new_request(txn, QMI_NAS_INDICATION_REGISTER, 32);
     b.push_u8(0x13, 0); // reg_serving_system disabled (prevent legacy DSDS cross-talk)
     b.push_u8(0x18, 1); // reg_sys_info (0x004E)
     b.push_u8(0x19, 1); // reg_sig_info (0x0051)
     b.push_u8(0x1E, 1); // reg_dual_standby / nr5g
+    b.push_u8(0x20, 1); // reg_rf_band_info (0x0066, SM8735 binary-verified)
+    b.push_u8(0x28, 1); // reg_lte_cphy_ca (0x0082, SM8735 binary-verified)
     b.finish()
 }
 
 /// Encode `NAS_INDICATION_REGISTER` (`0x0003`) applying an Android `IndicationFilter` bitmask
 /// (`-1` = ALL, `0x01` = SIGNAL_STRENGTH, `0x02` = FULL_NETWORK_STATE, `0x10` = PHYSICAL_CHANNEL_CONFIG)
-/// with TLVs `0x18`, `0x13`, `0x19`, `0x20`, `0x28`, and `0x1E`.
+/// with SM8735 binary-verified TLVs `0x13`, `0x18`, `0x19`, `0x1E`, `0x20`, and `0x28`.
+///
+/// Always keeps `TLV 0x18` (`reg_sys_info` / `0x004E`) enabled even when the screen turns off
+/// and Android clears `FULL_NETWORK_STATE` (`0x02`), so critical OOS <-> IN_SERVICE and RAT
+/// transitions are never lost while screen-off.
 pub fn encode_nas_indication_register_with_filter(txn: u16, filter: i32) -> Vec<u8> {
     let all = filter < 0;
     let sig_on = u8::from(all || (filter & 0x01) != 0);
     let net_on = u8::from(all || (filter & 0x02) != 0);
     let phy_on = u8::from(all || (filter & 0x10) != 0);
+    let rf_band_on = u8::from(all || (filter & 0x12) != 0);
     let mut b = TlvBuilder::new_request(txn, QMI_NAS_INDICATION_REGISTER, 32);
     b.push_u8(0x13, 0); // reg_serving_system stays 0 to prevent Slot 1 cross-talk
-    b.push_u8(0x18, net_on); // reg_sys_info (0x004E)
+    b.push_u8(0x18, 1); // reg_sys_info (0x004E) always active for OOS/IN_SERVICE transitions
     b.push_u8(0x19, sig_on); // reg_sig_info (0x0051)
     b.push_u8(0x1E, net_on); // reg_dual_standby / nr5g
-    b.push_u8(0x20, net_on); // reg_network_time / extended network state
-    b.push_u8(0x28, phy_on); // reg_lte_cphy_ca / physical channel config
+    b.push_u8(0x20, rf_band_on); // reg_rf_band_info (0x0066, SM8735 binary-verified)
+    b.push_u8(0x28, phy_on); // reg_lte_cphy_ca (0x0082, SM8735 binary-verified)
     b.finish()
 }
 
@@ -743,6 +774,63 @@ pub fn encode_nas_get_sig_info(txn: u16) -> Vec<u8> {
 /// Encode `NAS_GET_CELL_LOCATION_INFO` (`0x0043`) request.
 pub fn encode_nas_get_cell_location_info(txn: u16) -> Vec<u8> {
     TlvBuilder::new_request(txn, QMI_NAS_GET_CELL_LOCATION_INFO, 0).finish()
+}
+
+/// Encode `NAS_GET_RF_BAND_INFO` (`0x0031`) request (empty TLV payload).
+pub fn encode_nas_get_rf_band_info(txn: u16) -> Vec<u8> {
+    TlvBuilder::new_request(txn, QMI_NAS_GET_RF_BAND_INFO, 0).finish()
+}
+
+/// Encode `NAS_GET_LTE_CPHY_CA_INFO` (`0x00AC`) request (empty TLV payload).
+pub fn encode_nas_get_lte_cphy_ca_info(txn: u16) -> Vec<u8> {
+    TlvBuilder::new_request(txn, QMI_NAS_GET_LTE_CPHY_CA_INFO, 0).finish()
+}
+
+/// Binary-verified SM8735 `toKhz(nas_lte_cphy_ca_bandwidth_enum_v01)` (`libqcrilNr.so @ 0x2147e8`).
+#[inline]
+pub fn cphy_ca_bandwidth_to_khz(raw: u32) -> u32 {
+    match raw {
+        0 => 1_400,
+        1 => 3_000,
+        2 => 5_000,
+        3 => 10_000,
+        4 => 15_000,
+        5 => 20_000,
+        _ => 0,
+    }
+}
+
+/// Binary-verified SM8735 `toKhz(nas_bandwidth_enum_type_v01)` (`libqcrilNr.so @ 0x21499c`),
+/// extended with standard QMI NAS 5G NR bandwidth enums (24..=37).
+#[inline]
+pub fn nas_bandwidth_to_khz(raw: u32) -> u32 {
+    match raw {
+        0 => 1_400,
+        1 => 3_000,
+        2 => 5_000,
+        3 => 10_000,
+        4 => 15_000,
+        5 => 20_000,
+        20 => 200,    // GSM
+        22 => 5_000,  // WCDMA 5 MHz
+        23 => 10_000, // WCDMA DC-HSDPA 10 MHz
+        // QMI NAS NR5G channel bandwidth enum (5..400 MHz)
+        24 => 5_000,
+        25 => 10_000,
+        26 => 15_000,
+        27 => 20_000,
+        28 => 25_000,
+        29 => 30_000,
+        30 => 40_000,
+        31 => 50_000,
+        32 => 60_000,
+        33 => 80_000,
+        34 => 90_000,
+        35 => 100_000,
+        36 => 200_000,
+        37 => 400_000,
+        _ => 0,
+    }
 }
 
 /// Encode `NAS_SET_SYSTEM_SELECTION_PREFERENCE` (`0x0033`) request from an Android `RadioAccessFamily` bitmap.
@@ -1067,6 +1155,16 @@ impl ModemSimEngine {
     /// Returns the latest NAS signal strength snapshot for `slot`.
     pub fn get_signal(&self, slot: usize) -> NasSignalInfo {
         self.signals.get(slot).copied().unwrap_or_default()
+    }
+
+    /// Clears cached registration, operator, and signal state for `slot` when radio is powered off
+    /// (e.g. Airplane Mode), ensuring no stale signal bars or PLMN leak across power cycles.
+    pub fn clear_slot_radio_off(&mut self, slot: usize) {
+        if slot < self.reg_states.len() {
+            self.reg_states[slot] = NasRegState::default();
+            self.operators[slot] = NasOperatorInfo::default();
+            self.signals[slot] = NasSignalInfo::default();
+        }
     }
 
     /// Returns the last decoded ICC I/O result for `slot`.
@@ -2025,6 +2123,12 @@ impl ModemSimEngine {
                 self.parse_nas_sig_info(slot, msg_id, payload)
             }
             QMI_NAS_GET_CELL_LOCATION_INFO => self.parse_nas_cell_location(slot, payload),
+            QMI_NAS_GET_RF_BAND_INFO | QMI_NAS_RF_BAND_INFO_IND => {
+                self.parse_nas_rf_band_info(slot, msg_id, payload)
+            }
+            QMI_NAS_GET_LTE_CPHY_CA_INFO | QMI_NAS_LTE_CPHY_CA_IND => {
+                self.parse_nas_lte_cphy_ca_info(slot, msg_id, payload)
+            }
             QMI_NAS_GET_SYSTEM_SELECTION_PREFERENCE => self.parse_nas_sys_sel_pref(slot, payload),
             qmi_codecs::QMI_NAS_GET_ENDC_CONFIG => {
                 if let Some(enabled) = qmi_codecs::decode_nas_get_endc_config(payload) {
@@ -2070,16 +2174,26 @@ impl ModemSimEngine {
                         reg.rat = 0;
                     }
                 }
+                fn rat_priority(rat: i32) -> u8 {
+                    match rat {
+                        20 => 5,
+                        14 | 19 => 4,
+                        3 | 9 | 10 | 11 | 15 => 3,
+                        2 => 2,
+                        1 | 16 => 1,
+                        _ => 0,
+                    }
+                }
                 for &rif in v.get(5..5 + num_if).unwrap_or(&[]) {
                     // QMI radio_if: 4=GSM, 5=UMTS, 8=LTE, 12=NR5G
                     let mapped = match rif {
                         12 => 20, // RadioTechnology::NR
                         8 => 14,  // RadioTechnology::LTE
                         5 => 3,   // RadioTechnology::UMTS
-                        4 => 1,   // RadioTechnology::GSM
+                        4 => 16,  // RadioTechnology::GSM
                         _ => 0,
                     };
-                    if mapped > reg.rat || reg.rat == 0 {
+                    if rat_priority(mapped) > rat_priority(reg.rat) || reg.rat == 0 {
                         reg.rat = mapped;
                     }
                 }
@@ -2156,7 +2270,7 @@ impl ModemSimEngine {
                     any_rat_registered = true;
                     reg.voice_reg = st;
                     reg.data_reg = st;
-                    reg.rat = 1; // RadioTechnology::GSM
+                    reg.rat = 16; // RadioTechnology::GSM (upgraded to GPRS/EDGE via TLV 0x17)
                 } else {
                     best_unreg_state = Some(match best_unreg_state {
                         Some(2) => 2,
@@ -2205,26 +2319,30 @@ impl ModemSimEngine {
             }
         }
 
-        // TLV 0x19: QMI NAS LTE system info (`nas_lte_sys_info_type_v01`, >= 29 bytes)
+        // Helper to parse common 26-byte prefix of QMI NAS GSM (0x17), WCDMA (0x18),
+        // LTE (0x19), and NR5G (0x4B/0x4D) system info TLVs:
         // [0..2]=srv_domain, [2..4]=srv_cap, [4..6]=roam_status, [6..8]=forbidden,
-        // [8..11]=lac, [11..16]=cell_id(valid+u32), [16..19]=reg_reject,
-        // [19..26]=network_id(valid+mcc[3]+mnc[3]), [26..29]=tac(valid+u16)
-        if let Some(v) = find_tlv(payload, 0x19) {
-            // Respect srv_domain (1=CS_ONLY, 2=PS_ONLY, 3=CS_PS) when LTE is the active RAT
-            if v.len() >= 2 && v[0] != 0 && reg.rat == 14 {
+        // [8..11]=lac(valid+u16), [11..16]=cell_id(valid+u32), [16..19]=reg_reject,
+        // [19..26]=network_id(valid+mcc[3]+mnc[3])
+        fn apply_common_sys_info(reg: &mut NasRegState, v: &[u8], use_lac_as_tac: bool) {
+            if v.len() >= 2 && v[0] != 0 {
                 match v[1] {
                     1 => reg.data_reg = 0,  // CS_ONLY
-                    2 => reg.voice_reg = 0, // PS_ONLY (no CSFB/SGs)
+                    2 => reg.voice_reg = 0, // PS_ONLY
                     _ => {}                 // CS_PS (3) or other: keep both
                 }
             }
             if v.len() >= 6 && v[4] != 0 && v[5] != 0 && v[5] != 0xFF {
-                // QMI NAS sys_info roam_status_enum: 0=OFF (HOME), 1=ON (ROAMING), 2=BLINK, 0xFF=UNKNOWN
                 if reg.voice_reg == 1 {
                     reg.voice_reg = 5;
                 }
                 if reg.data_reg == 1 {
                     reg.data_reg = 5;
+                }
+            }
+            if use_lac_as_tac && v.len() >= 11 && v[8] != 0 {
+                if let Some(lac) = read_u16_le(v, 9) {
+                    reg.tac = u32::from(lac);
                 }
             }
             if v.len() >= 16 && v[11] != 0 {
@@ -2255,41 +2373,99 @@ impl ModemSimEngine {
                     reg.registered_plmn = format!("{:03}{}", reg.mcc, mnc_digits);
                 }
             }
-            if v.len() >= 29 && v[26] != 0 {
-                if let Some(tac) = read_u16_le(v, 27) {
-                    reg.tac = u32::from(tac);
+        }
+
+        // TLV 0x17: QMI NAS GSM system info (`nas_gsm_sys_info_type_v01`, 30 bytes on SM8735):
+        // [0..26]=common+3gpp, [26]=egprs_supp_valid, [27]=egprs_supp, [28]=dtm_supp_valid, [29]=dtm_supp.
+        // Only applied when registered on GSM so unregistered camped cells never contaminate PLMN.
+        if any_rat_registered && matches!(reg.rat, 1 | 2 | 16) {
+            if let Some(v) = find_tlv(payload, 0x17) {
+                apply_common_sys_info(reg, v, true);
+                let has_ps = reg.data_reg == 1 || reg.data_reg == 5;
+                if has_ps {
+                    let egprs = v.len() >= 28 && v[26] != 0 && v[27] != 0;
+                    reg.rat = if egprs { 2 } else { 1 }; // EDGE (2) vs GPRS (1)
+                } else {
+                    reg.rat = 16; // CS-only GSM
+                }
+            }
+        }
+
+        // TLV 0x18: QMI NAS WCDMA system info (`nas_wcdma_sys_info_type_v01`, 33 bytes on SM8735):
+        // [0..26]=common+3gpp, [26]=hs_call_status_valid, [27]=hs_call_status,
+        // [28]=hs_ind_valid, [29]=hs_ind, [30]=psc_valid, [31..33]=psc(u16).
+        if any_rat_registered && matches!(reg.rat, 3 | 9 | 10 | 11 | 15) {
+            if let Some(v) = find_tlv(payload, 0x18) {
+                apply_common_sys_info(reg, v, true);
+                let hs_code = if v.len() >= 28 && v[26] != 0 && v[27] > 0 {
+                    v[27]
+                } else if v.len() >= 30 && v[28] != 0 && v[29] > 0 {
+                    v[29]
+                } else {
+                    0
+                };
+                reg.rat = match hs_code {
+                    1 => 9,     // HSDPA
+                    2 => 10,    // HSUPA
+                    3 => 11,    // HSPA
+                    4..=7 => 15, // HSPAP / DC-HSDPA+
+                    _ => 3,     // UMTS
+                };
+                if v.len() >= 33 && v[30] != 0 {
+                    if let Some(psc) = read_u16_le(v, 31) {
+                        if psc <= 511 {
+                            reg.pci = psc;
+                            reg.pci_valid = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // TLV 0x19: QMI NAS LTE system info (`nas_lte_sys_info_type_v01`, >= 29 bytes).
+        // Only apply PLMN/cell identity when actually registered on LTE (prevents OOS SIMs
+        // camped in limited/emergency mode on another carrier from inheriting neighbor PLMN).
+        if any_rat_registered && reg.rat == 14 {
+            if let Some(v) = find_tlv(payload, 0x19) {
+                apply_common_sys_info(reg, v, false);
+                if v.len() >= 29 && v[26] != 0 {
+                    if let Some(tac) = read_u16_le(v, 27) {
+                        reg.tac = u32::from(tac);
+                    }
                 }
             }
         }
 
         // TLV 0x1A: LTE system info (compact/extended MCC/MNC + TAC + Cell ID + ENDC/DCNR)
-        if let Some(v) = find_tlv(payload, 0x1A) {
-            if v.len() >= 14 {
-                if let Ok(mcc_str) = core::str::from_utf8(&v[4..7]) {
-                    if let Ok(mcc) = mcc_str.trim().parse::<u16>() {
-                        reg.mcc = mcc;
+        if any_rat_registered && reg.rat == 14 {
+            if let Some(v) = find_tlv(payload, 0x1A) {
+                if v.len() >= 14 {
+                    if let Ok(mcc_str) = core::str::from_utf8(&v[4..7]) {
+                        if let Ok(mcc) = mcc_str.trim().parse::<u16>() {
+                            reg.mcc = mcc;
+                        }
+                    }
+                    if let Ok(mnc_str) = core::str::from_utf8(&v[7..10]) {
+                        let mnc_trimmed = mnc_str.trim_matches(|c: char| !c.is_ascii_digit());
+                        if let Ok(mnc) = mnc_trimmed.parse::<u16>() {
+                            reg.mnc = mnc;
+                        }
+                        if !mnc_trimmed.is_empty() && reg.mcc > 0 {
+                            reg.registered_plmn = format!("{:03}{}", reg.mcc, mnc_trimmed);
+                        }
+                    }
+                    if let Some(tac) = read_u16_le(v, 10) {
+                        reg.tac = u32::from(tac);
+                    }
+                    if let Some(cid) = read_u32_le(v, 12) {
+                        reg.cell_id = u64::from(cid);
                     }
                 }
-                if let Ok(mnc_str) = core::str::from_utf8(&v[7..10]) {
-                    let mnc_trimmed = mnc_str.trim_matches(|c: char| !c.is_ascii_digit());
-                    if let Ok(mnc) = mnc_trimmed.parse::<u16>() {
-                        reg.mnc = mnc;
-                    }
-                    if !mnc_trimmed.is_empty() && reg.mcc > 0 {
-                        reg.registered_plmn = format!("{:03}{}", reg.mcc, mnc_trimmed);
-                    }
+                if v.len() >= 18 {
+                    // QMI NAS LTE sys info extension: ENDC & DCNR restriction flags
+                    reg.endc_available = v[16] != 0;
+                    reg.dcnr_restricted = v[17] != 0;
                 }
-                if let Some(tac) = read_u16_le(v, 10) {
-                    reg.tac = u32::from(tac);
-                }
-                if let Some(cid) = read_u32_le(v, 12) {
-                    reg.cell_id = u64::from(cid);
-                }
-            }
-            if v.len() >= 18 {
-                // QMI NAS LTE sys info extension: ENDC & DCNR restriction flags
-                reg.endc_available = v[16] != 0;
-                reg.dcnr_restricted = v[17] != 0;
             }
         }
 
@@ -2327,50 +2503,8 @@ impl ModemSimEngine {
 
         if let Some(v) = find_tlv(payload, tag_nr_sys) {
             saw_real_nr5g = true;
-            // Respect srv_domain (1=CS_ONLY, 2=PS_ONLY, 3=CS_PS) when NR5G is active
-            if v.len() >= 2 && v[0] != 0 && reg.rat == 20 {
-                match v[1] {
-                    1 => reg.data_reg = 0,
-                    2 => reg.voice_reg = 0,
-                    _ => {}
-                }
-            }
-            // QMI NAS sys_info roam_status_enum: 0=OFF (HOME), 1=ON (ROAMING), 2=BLINK, 0xFF=UNKNOWN
-            if v.len() >= 6 && v[4] != 0 && v[5] != 0 && v[5] != 0xFF {
-                if reg.voice_reg == 1 {
-                    reg.voice_reg = 5;
-                }
-                if reg.data_reg == 1 {
-                    reg.data_reg = 5;
-                }
-            }
-            if v.len() >= 16 && v[11] != 0 {
-                if let Some(cid) = read_u32_le(v, 12) {
-                    reg.cell_id = u64::from(cid);
-                }
-            }
-            if v.len() >= 26 && v[19] != 0 {
-                let mut mcc_digits = String::with_capacity(3);
-                for &b in &v[20..23] {
-                    if b.is_ascii_digit() {
-                        mcc_digits.push(b as char);
-                    }
-                }
-                if let Ok(mcc) = mcc_digits.parse::<u16>() {
-                    reg.mcc = mcc;
-                }
-                let mut mnc_digits = String::with_capacity(3);
-                for &b in &v[23..26] {
-                    if b.is_ascii_digit() {
-                        mnc_digits.push(b as char);
-                    }
-                }
-                if let Ok(mnc) = mnc_digits.parse::<u16>() {
-                    reg.mnc = mnc;
-                }
-                if !mnc_digits.is_empty() && reg.mcc > 0 {
-                    reg.registered_plmn = format!("{:03}{}", reg.mcc, mnc_digits);
-                }
+            if any_rat_registered && reg.rat == 20 {
+                apply_common_sys_info(reg, v, false);
             }
         }
 
@@ -2428,6 +2562,15 @@ impl ModemSimEngine {
             }
         }
 
+        // TLV 0x22: QMI NAS LTE IMS voice support (`lte_ims_voice_avail_sys_info`, 1 byte: 0/1)
+        if any_rat_registered && reg.rat == 14 {
+            if let Some(v) = find_tlv(payload, 0x22) {
+                if let Some(&b) = v.first() {
+                    reg.lte_vops_supported = Some(b != 0);
+                }
+            }
+        }
+
         // TLV 0x23: ENDC / DCNR standalone indicator (synthetic test compatibility)
         if let Some(v) = find_tlv(payload, 0x23) {
             if v.len() >= 2 {
@@ -2441,7 +2584,27 @@ impl ModemSimEngine {
                 reg.voice_reg = st;
                 reg.data_reg = st;
                 reg.rat = 0;
+                reg.mcc = 0;
+                reg.mnc = 0;
+                reg.registered_plmn.clear();
+                reg.tac = 0;
+                reg.cell_id = 0;
+                reg.pci = 0;
+                reg.pci_valid = false;
+                reg.earfcn_or_arfcn = 0;
+                reg.bandwidth_khz = 0;
+                reg.ca_scells.clear();
+                reg.lte_ca_active = false;
+                reg.endc_available = false;
+                reg.dcnr_restricted = false;
+                reg.lte_vops_supported = None;
+                self.operators[slot] = NasOperatorInfo::default();
+                self.signals[slot] = NasSignalInfo::default();
             }
+        } else if reg.rat != 14 && reg.rat != 19 {
+            // Left LTE: clear stale LTE CA secondary cells.
+            reg.ca_scells.clear();
+            reg.lte_ca_active = false;
         }
 
         Some(QmiDispatchEvent::NetworkStateUpdated { slot })
@@ -2590,31 +2753,63 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
         payload: &[u8],
     ) -> Option<QmiDispatchEvent> {
         let sig = &mut self.signals[slot];
+        let is_full_snapshot = msg_id == QMI_NAS_GET_SIG_INFO;
+
+        let mut saw_gsm = false;
         if let Some(v) = find_tlv(payload, 0x12) {
             if let Some(&b) = v.first() {
-                sig.gsm_rssi = i32::from(b as i8);
+                let rssi = i32::from(b as i8);
+                if (-140..0).contains(&rssi) {
+                    sig.gsm_rssi = rssi;
+                    saw_gsm = true;
+                }
             }
         }
+        if is_full_snapshot && !saw_gsm {
+            sig.gsm_rssi = 0;
+        }
+
+        let mut saw_wcdma = false;
         if let Some(v) = find_tlv(payload, 0x13) {
             if v.len() >= 3 {
-                sig.wcdma_rssi = i32::from(v[0] as i8);
-                if let Some(ecio) = read_i16_le(v, 1) {
-                    sig.wcdma_ecio = i32::from(ecio);
+                let rssi = i32::from(v[0] as i8);
+                if (-140..0).contains(&rssi) {
+                    sig.wcdma_rssi = rssi;
+                    saw_wcdma = true;
+                    if let Some(ecio) = read_i16_le(v, 1) {
+                        sig.wcdma_ecio = i32::from(ecio);
+                    }
                 }
             }
         }
+        if is_full_snapshot && !saw_wcdma {
+            sig.wcdma_rssi = 0;
+            sig.wcdma_ecio = 0;
+        }
+
+        let mut saw_lte = false;
         if let Some(v) = find_tlv(payload, 0x14) {
             if v.len() >= 6 {
-                sig.lte_rssi = i32::from(v[0] as i8);
-                sig.lte_rsrq = i32::from(v[1] as i8);
-                if let Some(rsrp) = read_i16_le(v, 2) {
-                    sig.lte_rsrp = i32::from(rsrp);
-                }
-                if let Some(snr) = read_i16_le(v, 4) {
-                    sig.lte_rssnr = i32::from(snr);
+                let rssi = i32::from(v[0] as i8);
+                let rsrq = i32::from(v[1] as i8);
+                let rsrp = read_i16_le(v, 2).map(i32::from).unwrap_or(0);
+                let snr = read_i16_le(v, 4).map(i32::from).unwrap_or(0);
+                if (-140..=-44).contains(&rsrp) || (-140..0).contains(&rssi) {
+                    sig.lte_rssi = if (-140..0).contains(&rssi) { rssi } else { 0 };
+                    sig.lte_rsrq = if (-40..0).contains(&rsrq) { rsrq } else { 0 };
+                    sig.lte_rsrp = if (-140..=-44).contains(&rsrp) { rsrp } else { 0 };
+                    sig.lte_rssnr = if (-200..=300).contains(&snr) { snr } else { 0 };
+                    saw_lte = true;
                 }
             }
         }
+        if is_full_snapshot && !saw_lte {
+            sig.lte_rssi = 0;
+            sig.lte_rsrq = 0;
+            sig.lte_rsrp = 0;
+            sig.lte_rssnr = 0;
+        }
+
         let mut saw_valid_nr5g = false;
         if let Some(v) = find_tlv(payload, 0x17) {
             if v.len() >= 4 {
@@ -2624,7 +2819,12 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
                         sig.nr5g_rsrp = rsrp_i32;
                         saw_valid_nr5g = true;
                         if let Some(snr) = read_i16_le(v, 2) {
-                            sig.nr5g_snr = i32::from(snr);
+                            let snr_i32 = i32::from(snr);
+                            sig.nr5g_snr = if (-230..=400).contains(&snr_i32) {
+                                snr_i32
+                            } else {
+                                0
+                            };
                         }
                     }
                 }
@@ -2634,13 +2834,16 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
             if let Some(v) = find_tlv(payload, 0x18) {
                 if v.len() >= 2 {
                     if let Some(rsrq) = read_i16_le(v, 0) {
-                        sig.nr5g_rsrq = i32::from(rsrq);
+                        let rsrq_i32 = i32::from(rsrq);
+                        if (-43..=20).contains(&rsrq_i32) {
+                            sig.nr5g_rsrq = rsrq_i32;
+                        }
                     }
                 }
             }
-        } else if msg_id == QMI_NAS_GET_SIG_INFO {
-            // Full signal snapshot without valid NR5G TLV: clear stale NR5G values
-            // so leaving 5G NSA coverage cleanly transitions back to LTE.
+        } else if is_full_snapshot || (msg_id == QMI_NAS_SIG_INFO_IND && saw_lte) {
+            // Full snapshot or LTE-only SIG_INFO_IND without valid NR5G TLV: clear stale
+            // NR5G values immediately so leaving 5G NSA transitions back to LTE without delay.
             sig.nr5g_rsrp = 0;
             sig.nr5g_snr = 0;
             sig.nr5g_rsrq = 0;
@@ -2650,35 +2853,423 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
 
     fn parse_nas_cell_location(&mut self, slot: usize, payload: &[u8]) -> Option<QmiDispatchEvent> {
         let reg = &mut self.reg_states[slot];
+        let mut updated = false;
+        // TLV 0x10: GERAN cell info (cell_id u32, plmn[3], lac u16, arfcn u16, bsic u8)
+        if matches!(reg.rat, 1 | 2 | 16) {
+            if let Some(v) = find_tlv(payload, 0x10) {
+                if v.len() >= 11 {
+                    if let Some(cid) = read_u32_le(v, 0) {
+                        if cid != 0xFFFF_FFFF && cid != 0 {
+                            reg.cell_id = u64::from(cid);
+                        }
+                    }
+                    if let Some(lac) = read_u16_le(v, 7) {
+                        if lac != 0xFFFF && lac != 0 {
+                            reg.tac = u32::from(lac);
+                        }
+                    }
+                    if let Some(arfcn) = read_u16_le(v, 9) {
+                        if arfcn != 0xFFFF {
+                            reg.earfcn_or_arfcn = u32::from(arfcn);
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        // TLV 0x11: UMTS cell info (cell_id u16, plmn[3], lac u16, uarfcn u16, psc u16)
+        if matches!(reg.rat, 3 | 9 | 10 | 11 | 15) {
+            if let Some(v) = find_tlv(payload, 0x11) {
+                if v.len() >= 11 {
+                    if let Some(lac) = read_u16_le(v, 5) {
+                        if lac != 0xFFFF && lac != 0 {
+                            reg.tac = u32::from(lac);
+                        }
+                    }
+                    if let Some(uarfcn) = read_u16_le(v, 7) {
+                        if uarfcn != 0xFFFF {
+                            reg.earfcn_or_arfcn = u32::from(uarfcn);
+                            updated = true;
+                        }
+                    }
+                    if let Some(psc) = read_u16_le(v, 9) {
+                        if psc <= 511 {
+                            reg.pci = psc;
+                            reg.pci_valid = true;
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
         // TLV 0x13: LTE intra-frequency cell info (ue_in_idle, plmn[3], tac u16, global_cell_id u32, earfcn u16, pci u16)
         if let Some(v) = find_tlv(payload, 0x13) {
             if v.len() >= 14 {
                 if let Some(tac) = read_u16_le(v, 4) {
-                    reg.tac = u32::from(tac);
+                    if tac != 0xFFFF && tac != 0 {
+                        reg.tac = u32::from(tac);
+                    }
                 }
                 if let Some(cid) = read_u32_le(v, 6) {
-                    reg.cell_id = u64::from(cid);
+                    if cid != 0xFFFF_FFFF && cid != 0 {
+                        reg.cell_id = u64::from(cid);
+                    }
                 }
                 if let Some(earfcn) = read_u16_le(v, 10) {
-                    reg.earfcn_or_arfcn = u32::from(earfcn);
+                    if earfcn != 0xFFFF {
+                        reg.earfcn_or_arfcn = u32::from(earfcn);
+                        updated = true;
+                    }
                 }
                 if let Some(pci) = read_u16_le(v, 12) {
-                    reg.pci = pci;
+                    if pci <= 503 {
+                        reg.pci = pci;
+                        reg.pci_valid = true;
+                        updated = true;
+                    }
                 }
             }
         }
-        // TLV 0x1B: NR5G cell info (pci u16, nrarfcn u32)
-        if let Some(v) = find_tlv(payload, 0x1B) {
-            if v.len() >= 6 {
-                if let Some(pci) = read_u16_le(v, 0) {
-                    reg.pci = pci;
-                }
-                if let Some(arfcn) = read_u32_le(v, 2) {
-                    reg.earfcn_or_arfcn = arfcn;
+        // TLV 0x1E: LTE extended 32-bit EARFCN (bands 65+)
+        if let Some(v) = find_tlv(payload, 0x1E) {
+            if let Some(earfcn_ext) = read_u32_le(v, 0) {
+                if earfcn_ext > 0 && earfcn_ext != 0xFFFF_FFFF {
+                    reg.earfcn_or_arfcn = earfcn_ext;
+                    updated = true;
                 }
             }
         }
-        Some(QmiDispatchEvent::NetworkStateUpdated { slot })
+        // TLV 0x26: SM8735 NR5G serving cell info (plmn[3], tac[3], gci u64, pci u16, rsrq/rsrp/snr i16*3, nrarfcn u32)
+        if let Some(v) = find_tlv(payload, 0x26) {
+            if v.len() >= 26 {
+                if let Some(gci) = read_u64_le(v, 6) {
+                    if gci != 0 && gci != u64::MAX {
+                        reg.cell_id = gci;
+                    }
+                }
+                if let Some(pci) = read_u16_le(v, 14) {
+                    if pci <= 1007 {
+                        reg.pci = pci;
+                        reg.pci_valid = true;
+                        updated = true;
+                    }
+                }
+                if let Some(arfcn) = read_u32_le(v, 22) {
+                    if arfcn > 0 && arfcn != 0xFFFF_FFFF {
+                        reg.earfcn_or_arfcn = arfcn;
+                        updated = true;
+                    }
+                }
+            }
+        }
+        // TLV 0x1B / 0x28 / 0x29: compact NR5G cell info (pci u16, nrarfcn u32)
+        for tag in [0x1B_u8, 0x28_u8, 0x29_u8] {
+            if let Some(v) = find_tlv(payload, tag) {
+                if v.len() >= 6 {
+                    if let Some(pci) = read_u16_le(v, 0) {
+                        if pci <= 1007 {
+                            reg.pci = pci;
+                            reg.pci_valid = true;
+                            updated = true;
+                        }
+                    }
+                    if let Some(arfcn) = read_u32_le(v, 2) {
+                        if arfcn > 0 && arfcn != 0xFFFF_FFFF {
+                            reg.earfcn_or_arfcn = arfcn;
+                            updated = true;
+                        }
+                    }
+                }
+            }
+        }
+        if updated {
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot })
+        } else {
+            None
+        }
+    }
+
+    /// Parses binary-verified SM8735 `QMI_NAS_GET_RF_BAND_INFO (0x0031)` / `RF_BAND_INFO_IND (0x0066)`:
+    /// - `TLV 0x11` (`rf_band_info_list_ext2`, 7B/elem: `radio_if: u8, active_band: u16, active_channel: u32`)
+    /// - `TLV 0x01` (`rf_band_info_list`, 5B/elem: `radio_if: u8, active_band: u16, active_channel: u16`)
+    /// - `TLV 0x12` (`rf_bandwidth_info`, 5B/elem: `radio_if: u8, bandwidth: u32`)
+    /// (`0x0031` prefixes each TLV with `count: u8`; `0x0066` carries a single unprefixed struct.)
+    fn parse_nas_rf_band_info(
+        &mut self,
+        slot: usize,
+        msg_id: u16,
+        payload: &[u8],
+    ) -> Option<QmiDispatchEvent> {
+        let reg = &mut self.reg_states[slot];
+        let want_radio_if: u8 = match reg.rat {
+            20 => 12,                     // NR5G
+            14 | 19 => 8,                 // LTE / LTE_CA
+            3 | 9 | 10 | 11 | 15 => 5,    // UMTS / HSPA+
+            1 | 2 | 16 => 4,              // GSM / GPRS / EDGE
+            _ => return None,
+        };
+        let is_ind = msg_id == QMI_NAS_RF_BAND_INFO_IND;
+        let mut updated = false;
+
+        // 1. Bandwidth (TLV 0x12): 5 bytes per entry = (radio_if: u8, bw_enum: u32 LE)
+        if let Some(v) = find_tlv(payload, 0x12) {
+            let (entries, count) = if is_ind {
+                (v, usize::from(v.len() >= 5))
+            } else if !v.is_empty() {
+                (&v[1..], (v[0] as usize).min((v.len() - 1) / 5))
+            } else {
+                (&[][..], 0)
+            };
+            for i in 0..count {
+                let base = i * 5;
+                if entries[base] == want_radio_if {
+                    if let Some(bw_enum) = read_u32_le(entries, base + 1) {
+                        let khz = nas_bandwidth_to_khz(bw_enum);
+                        if khz > 0 && reg.bandwidth_khz != khz {
+                            reg.bandwidth_khz = khz;
+                            updated = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. Fallback active channel from TLV 0x11 (7B/elem, 32-bit channel) or TLV 0x01 (5B/elem)
+        //    when `NAS_GET_CELL_LOCATION_INFO` has not yet provided one.
+        if reg.earfcn_or_arfcn == 0 {
+            if let Some(v) = find_tlv(payload, 0x11) {
+                let (entries, count) = if is_ind {
+                    (v, usize::from(v.len() >= 7))
+                } else if !v.is_empty() {
+                    (&v[1..], (v[0] as usize).min((v.len() - 1) / 7))
+                } else {
+                    (&[][..], 0)
+                };
+                for i in 0..count {
+                    let base = i * 7;
+                    if entries[base] == want_radio_if {
+                        if let Some(ch) = read_u32_le(entries, base + 3) {
+                            if ch > 0 && ch != 0xFFFF_FFFF {
+                                reg.earfcn_or_arfcn = ch;
+                                updated = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else if let Some(v) = find_tlv(payload, 0x01) {
+                let (entries, count) = if is_ind {
+                    (v, usize::from(v.len() >= 5))
+                } else if !v.is_empty() {
+                    (&v[1..], (v[0] as usize).min((v.len() - 1) / 5))
+                } else {
+                    (&[][..], 0)
+                };
+                for i in 0..count {
+                    let base = i * 5;
+                    if entries[base] == want_radio_if {
+                        if let Some(ch) = read_u16_le(entries, base + 3) {
+                            if ch > 0 && ch != 0xFFFF {
+                                reg.earfcn_or_arfcn = u32::from(ch);
+                                updated = true;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if updated {
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot })
+        } else {
+            None
+        }
+    }
+
+    /// Parses binary-verified SM8735 `QMI_NAS_GET_LTE_CPHY_CA_INFO (0x00AC)` RESP and
+    /// unsolicited `QMI_NAS_LTE_CPHY_CA_IND (0x0082)` IND.
+    ///
+    /// NOTE: `0x0082` IND shifts every TLV tag relative to `0x00AC` RESP (verified in
+    /// `libqmiservices.so` `mt=199` vs `mt=275`):
+    /// - `pcell_info` (`8B`): `0x01` (IND) / `0x10` (RESP)
+    /// - `cphy_ca_dl_bandwidth` (`4B`): `0x10` (IND) / `0x11` (RESP)
+    /// - `scell_info` (`14B`): `0x11` (IND) / `0x12` (RESP)
+    /// - `pcell_info_ext` (`10B`): `0x12` (IND) / `0x13` (RESP)
+    /// - `scell_info_list` (`u8 + 15B`): `0x16` (IND) / `0x15` (RESP)
+    /// - `pcell_rx_chan_ext` (`4B`): `0x17` (IND) / `0x16` (RESP)
+    /// - `ext_scell_info_list` (`u8 + 18B`): `0x1C` (IND) / `0x19` (RESP)
+    fn parse_nas_lte_cphy_ca_info(
+        &mut self,
+        slot: usize,
+        msg_id: u16,
+        payload: &[u8],
+    ) -> Option<QmiDispatchEvent> {
+        let reg = &mut self.reg_states[slot];
+        if reg.rat != 14 && reg.rat != 19 {
+            return None;
+        }
+        let is_ind = msg_id == QMI_NAS_LTE_CPHY_CA_IND;
+        let (t_pcell, t_dl_bw, t_scell, t_pcell_ext, t_scell_list, t_pcell_rx_ext, t_ext_scell_list) =
+            if is_ind {
+                (0x01u8, 0x10u8, 0x11u8, 0x12u8, 0x16u8, 0x17u8, 0x1Cu8)
+            } else {
+                (0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x15u8, 0x16u8, 0x19u8)
+            };
+        let mut updated = false;
+
+        // Primary cell DL bandwidth (`cphy_ca_dl_bandwidth` -> `pcell_info_ext` -> `pcell_info`)
+        if let Some(v) = find_tlv(payload, t_dl_bw) {
+            if let Some(bw_enum) = read_u32_le(v, 0) {
+                let khz = cphy_ca_bandwidth_to_khz(bw_enum);
+                if khz > 0 && reg.bandwidth_khz != khz {
+                    reg.bandwidth_khz = khz;
+                    updated = true;
+                }
+            }
+        }
+        if let Some(v) = find_tlv(payload, t_pcell_rx_ext) {
+            if let Some(freq32) = read_u32_le(v, 0) {
+                if freq32 > 0 && freq32 != 0xFFFF_FFFF && reg.earfcn_or_arfcn != freq32 {
+                    reg.earfcn_or_arfcn = freq32;
+                    updated = true;
+                }
+            }
+        }
+        for tag in [t_pcell_ext, t_pcell] {
+            if let Some(v) = find_tlv(payload, tag) {
+                if v.len() >= 8 {
+                    if let Some(pci) = read_u16_le(v, 0) {
+                        if pci <= 503 && (!reg.pci_valid || reg.pci != pci) {
+                            reg.pci = pci;
+                            reg.pci_valid = true;
+                            updated = true;
+                        }
+                    }
+                    if let Some(freq) = read_u16_le(v, 2) {
+                        if freq > 0 && freq != 0xFFFF && reg.earfcn_or_arfcn == 0 {
+                            reg.earfcn_or_arfcn = u32::from(freq);
+                            updated = true;
+                        }
+                    }
+                    if let Some(bw_enum) = read_u32_le(v, 4) {
+                        let khz = cphy_ca_bandwidth_to_khz(bw_enum);
+                        if khz > 0 && reg.bandwidth_khz != khz {
+                            reg.bandwidth_khz = khz;
+                            updated = true;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+
+        // Secondary component carriers (`ext_scell_info_list` -> `scell_info_list` -> `scell_info`).
+        // Matching stock libqcrilNr.so @ 0x214600: scell_state 1 (DEACTIVATED) or 2 (ACTIVATED)
+        // are configured secondary carriers; state 2 activates LTE_CA.
+        let mut scells: Vec<LteCaScellInfo> = Vec::new();
+        if let Some(v) = find_tlv(payload, t_ext_scell_list) {
+            if !v.is_empty() {
+                let count = (v[0] as usize).min((v.len() - 1) / 18).min(8);
+                for i in 0..count {
+                    let b = 1 + i * 18;
+                    let pci = read_u16_le(v, b).unwrap_or(0xFFFF);
+                    let freq = read_u32_le(v, b + 2).unwrap_or(0);
+                    let bw = cphy_ca_bandwidth_to_khz(read_u32_le(v, b + 6).unwrap_or(u32::MAX));
+                    let state = read_u32_le(v, b + 12).unwrap_or(0);
+                    if (state == 1 || state == 2) && freq > 0 && freq != 0xFFFF_FFFF {
+                        scells.push(LteCaScellInfo {
+                            pci,
+                            earfcn: freq,
+                            bandwidth_khz: bw,
+                            activated: state == 2,
+                        });
+                    }
+                }
+            }
+        } else if let Some(v) = find_tlv(payload, t_scell_list) {
+            if !v.is_empty() {
+                let count = (v[0] as usize).min((v.len() - 1) / 15).min(8);
+                for i in 0..count {
+                    let b = 1 + i * 15;
+                    let pci = read_u16_le(v, b).unwrap_or(0xFFFF);
+                    let freq = u32::from(read_u16_le(v, b + 2).unwrap_or(0));
+                    let bw = cphy_ca_bandwidth_to_khz(read_u32_le(v, b + 4).unwrap_or(u32::MAX));
+                    let state = read_u32_le(v, b + 10).unwrap_or(0);
+                    if (state == 1 || state == 2) && freq > 0 && freq != 0xFFFF {
+                        scells.push(LteCaScellInfo {
+                            pci,
+                            earfcn: freq,
+                            bandwidth_khz: bw,
+                            activated: state == 2,
+                        });
+                    }
+                }
+            }
+        } else if let Some(v) = find_tlv(payload, t_scell) {
+            if v.len() >= 14 {
+                let pci = read_u16_le(v, 0).unwrap_or(0xFFFF);
+                let freq = u32::from(read_u16_le(v, 2).unwrap_or(0));
+                let bw = cphy_ca_bandwidth_to_khz(read_u32_le(v, 4).unwrap_or(u32::MAX));
+                let state = read_u32_le(v, 10).unwrap_or(0);
+                if (state == 1 || state == 2) && freq > 0 && freq != 0xFFFF {
+                    scells.push(LteCaScellInfo {
+                        pci,
+                        earfcn: freq,
+                        bandwidth_khz: bw,
+                        activated: state == 2,
+                    });
+                }
+            }
+        }
+
+        let ca_active = scells.iter().any(|s| s.activated);
+        if reg.ca_scells != scells || reg.lte_ca_active != ca_active {
+            reg.ca_scells = scells;
+            reg.lte_ca_active = ca_active;
+            updated = true;
+        }
+
+        if updated {
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot })
+        } else {
+            None
+        }
+    }
+
+    /// Applies decoded `QMI_DSD_GET_SYSTEM_STATUS (0x0024)` / `SYSTEM_STATUS_IND (0x0026)`
+    /// SO-mask updates (`LTE_CA_DL/UL`, `5G_NSA`) onto `slot`'s cached NAS registration state.
+    /// Returns `true` if `lte_ca_active` or `endc_available` changed.
+    pub fn apply_dsd_system_status(
+        &mut self,
+        slot: usize,
+        status: &qmi_codecs::DsdSystemStatus,
+    ) -> bool {
+        let Some(reg) = self.reg_states.get_mut(slot) else {
+            return false;
+        };
+        let registered =
+            reg.voice_reg == 1 || reg.voice_reg == 5 || reg.data_reg == 1 || reg.data_reg == 5;
+        if !registered {
+            return false;
+        }
+        let mut changed = false;
+        if reg.rat == 14 || reg.rat == 19 {
+            let dsd_ca = status.has_lte_ca();
+            if dsd_ca && !reg.lte_ca_active {
+                reg.lte_ca_active = true;
+                changed = true;
+            } else if !dsd_ca && reg.lte_ca_active && reg.ca_scells.is_empty() {
+                reg.lte_ca_active = false;
+                changed = true;
+            }
+            if status.has_nr_nsa() && !reg.endc_available {
+                reg.endc_available = true;
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn parse_nas_sys_sel_pref(&mut self, slot: usize, payload: &[u8]) -> Option<QmiDispatchEvent> {
@@ -3232,5 +3823,226 @@ mod tests {
         let card_resp = build_qmi_resp(QMI_UIM_GET_CARD_STATUS, &[(0x10, &card_tlv)]);
         let _ = engine.dispatch_qmi_frame(QMI_SVC_UIM, 0, &card_resp);
         assert!(!engine.are_uicc_applications_enabled(0));
+    }
+
+    #[test]
+    fn nas_oos_isolation_cell_location_vops_and_screen_off_ind_filter() {
+        let mut engine = ModemSimEngine::new();
+
+        // 1. Register slot 0 on LTE 42004 with VoPS = 0 (not supported) + LTE+NR5G signal
+        let mut lte_sys = [0u8; 29];
+        lte_sys[0] = 1;
+        lte_sys[1] = 3; // CS_PS
+        lte_sys[11] = 1;
+        lte_sys[12..16].copy_from_slice(&0x01234567u32.to_le_bytes());
+        lte_sys[19] = 1;
+        lte_sys[20..26].copy_from_slice(b"42004\0");
+        lte_sys[26] = 1;
+        lte_sys[27..29].copy_from_slice(&4201u16.to_le_bytes());
+        let lte_resp = build_qmi_resp(
+            QMI_NAS_GET_SYS_INFO,
+            &[(0x14, &[2, 2, 1]), (0x19, &lte_sys), (0x22, &[0])],
+        );
+        assert_eq!(
+            engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &lte_resp),
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot: 0 })
+        );
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.registered_plmn, "42004");
+        assert_eq!(reg.lte_vops_supported, Some(false));
+
+        // 2. NAS_GET_CELL_LOCATION_INFO LTE TLV 0x13 populates real EARFCN & PCI (including PCI=0)
+        let mut cell_tlv = [0u8; 14];
+        cell_tlv[4..6].copy_from_slice(&4201u16.to_le_bytes());
+        cell_tlv[6..10].copy_from_slice(&0x01234567u32.to_le_bytes());
+        cell_tlv[10..12].copy_from_slice(&1650u16.to_le_bytes()); // Band 3 EARFCN
+        cell_tlv[12..14].copy_from_slice(&0u16.to_le_bytes()); // Valid PCI 0
+        let cell_resp = build_qmi_resp(QMI_NAS_GET_CELL_LOCATION_INFO, &[(0x13, &cell_tlv)]);
+        assert_eq!(
+            engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &cell_resp),
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot: 0 })
+        );
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.earfcn_or_arfcn, 1650);
+        assert!(reg.pci_valid);
+        assert_eq!(reg.pci, 0);
+
+        // 3. Populate LTE + NR5G signal, then verify LTE-only SIG_INFO_IND clears stale NR5G
+        let mut lte_sig = [0u8; 6];
+        lte_sig[0] = (-75i8) as u8;
+        lte_sig[1] = (-10i8) as u8;
+        lte_sig[2..4].copy_from_slice(&(-98i16).to_le_bytes());
+        lte_sig[4..6].copy_from_slice(&120i16.to_le_bytes());
+        let mut nr_sig = [0u8; 4];
+        nr_sig[0..2].copy_from_slice(&(-92i16).to_le_bytes());
+        nr_sig[2..4].copy_from_slice(&150i16.to_le_bytes());
+        let sig_both = build_qmi_resp(QMI_NAS_GET_SIG_INFO, &[(0x14, &lte_sig), (0x17, &nr_sig)]);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &sig_both);
+        assert_eq!(engine.get_signal(0).nr5g_rsrp, -92);
+
+        let mut sig_ind_b = TlvBuilder::new(QMI_CTRL_IND, 9, QMI_NAS_SIG_INFO_IND);
+        sig_ind_b.push_raw(0x14, &lte_sig);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &sig_ind_b.finish());
+        assert_eq!(engine.get_signal(0).lte_rsrp, -98);
+        assert_eq!(engine.get_signal(0).nr5g_rsrp, 0);
+
+        // 4. OOS / limited-service LTE frame carrying neighbor PLMN 42001 MUST NOT contaminate slot 0
+        //    and MUST clear stale registered_plmn, cell RF info, operator, and signal.
+        engine.operators[0].alpha_long = String::from("Zain KSA");
+        let mut neighbor_sys = lte_sys;
+        neighbor_sys[20..26].copy_from_slice(b"42001\0");
+        let oos_resp = build_qmi_resp(
+            QMI_NAS_GET_SYS_INFO,
+            &[(0x14, &[1, 1, 0]), (0x19, &neighbor_sys)],
+        );
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &oos_resp);
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.rat, 0);
+        assert!(reg.registered_plmn.is_empty());
+        assert!(!reg.pci_valid);
+        assert_eq!(reg.earfcn_or_arfcn, 0);
+        assert_eq!(engine.get_signal(0).lte_rsrp, 0);
+        assert!(engine.get_operator(0).unwrap().alpha_long.is_empty());
+
+        // 5. Screen-off indication filter (0) MUST keep TLV 0x18 (reg_sys_info) enabled
+        let ind_off = encode_nas_indication_register_with_filter(20, 0);
+        assert_eq!(find_tlv(&ind_off[7..], 0x18), Some(&[1u8][..]));
+        assert_eq!(find_tlv(&ind_off[7..], 0x19), Some(&[0u8][..]));
+    }
+
+    #[test]
+    fn nas_rf_band_ca_bandwidth_and_2g_3g_rat_granularity() {
+        let mut engine = ModemSimEngine::new();
+
+        // 1. Register on LTE, then parse QMI_NAS_GET_RF_BAND_INFO (0x0031) TLV 0x12 (20 MHz = 5)
+        let lte_resp = build_qmi_resp(QMI_NAS_GET_SYS_INFO, &[(0x14, &[2, 2, 1])]);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &lte_resp);
+        let mut bw_tlv = Vec::new();
+        bw_tlv.push(1u8); // count = 1
+        bw_tlv.push(8u8); // radio_if = LTE
+        bw_tlv.extend_from_slice(&5u32.to_le_bytes()); // 20000 kHz
+        let rf_resp = build_qmi_resp(QMI_NAS_GET_RF_BAND_INFO, &[(0x12, &bw_tlv)]);
+        assert_eq!(
+            engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &rf_resp),
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot: 0 })
+        );
+        assert_eq!(engine.get_reg_state(0).unwrap().bandwidth_khz, 20_000);
+
+        // 2. Parse QMI_NAS_GET_LTE_CPHY_CA_INFO (0x00AC) with PCell 15 MHz + activated SCell (Band 3, 20 MHz)
+        let mut ext_scell = Vec::new();
+        ext_scell.push(1u8); // count = 1
+        ext_scell.extend_from_slice(&205u16.to_le_bytes()); // pci = 205
+        ext_scell.extend_from_slice(&1650u32.to_le_bytes()); // earfcn = 1650 (Band 3)
+        ext_scell.extend_from_slice(&5u32.to_le_bytes()); // dl_bw = 20 MHz
+        ext_scell.extend_from_slice(&122u16.to_le_bytes()); // lte_band
+        ext_scell.extend_from_slice(&2u32.to_le_bytes()); // scell_state = ACTIVATED (2)
+        ext_scell.push(1u8); // scell_idx
+        ext_scell.push(0u8); // ul_configured
+        let ca_resp = build_qmi_resp(
+            QMI_NAS_GET_LTE_CPHY_CA_INFO,
+            &[(0x11, &4u32.to_le_bytes()), (0x19, &ext_scell)],
+        );
+        assert_eq!(
+            engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &ca_resp),
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot: 0 })
+        );
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.bandwidth_khz, 15_000);
+        assert!(reg.lte_ca_active);
+        assert_eq!(reg.ca_scells.len(), 1);
+        assert_eq!(reg.ca_scells[0].pci, 205);
+        assert_eq!(reg.ca_scells[0].earfcn, 1650);
+        assert_eq!(reg.ca_scells[0].bandwidth_khz, 20_000);
+        assert!(reg.ca_scells[0].activated);
+
+        // 2b. Verify unsolicited QMI_NAS_LTE_CPHY_CA_IND (0x0082) with shifted SM8735 TLVs:
+        //     0x01=pcell_info, 0x10=dl_bw(10 MHz), 0x17=pcell_rx_chan_ext(66500), 0x1C=ext_scell_info_list
+        let mut pcell_01 = [0u8; 8];
+        pcell_01[0..2].copy_from_slice(&312u16.to_le_bytes()); // pci = 312
+        pcell_01[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        pcell_01[4..8].copy_from_slice(&3u32.to_le_bytes()); // 10 MHz
+        let mut scell_1c = Vec::new();
+        scell_1c.push(1u8);
+        scell_1c.extend_from_slice(&409u16.to_le_bytes()); // pci = 409
+        scell_1c.extend_from_slice(&38950u32.to_le_bytes()); // Band 40 EARFCN
+        scell_1c.extend_from_slice(&5u32.to_le_bytes()); // 20 MHz
+        scell_1c.extend_from_slice(&159u16.to_le_bytes());
+        scell_1c.extend_from_slice(&2u32.to_le_bytes()); // ACTIVATED
+        scell_1c.push(1u8);
+        scell_1c.push(0u8);
+        let mut ind_ca_b = TlvBuilder::new(QMI_CTRL_IND, 17, QMI_NAS_LTE_CPHY_CA_IND);
+        ind_ca_b.push_raw(0x01, &pcell_01);
+        ind_ca_b.push_raw(0x10, &3u32.to_le_bytes()); // 10 MHz
+        ind_ca_b.push_raw(0x17, &66500u32.to_le_bytes()); // 32-bit Band 66 EARFCN
+        ind_ca_b.push_raw(0x1C, &scell_1c);
+        assert_eq!(
+            engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &ind_ca_b.finish()),
+            Some(QmiDispatchEvent::NetworkStateUpdated { slot: 0 })
+        );
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.pci, 312);
+        assert_eq!(reg.earfcn_or_arfcn, 66500);
+        assert_eq!(reg.bandwidth_khz, 10_000);
+        assert!(reg.lte_ca_active);
+        assert_eq!(reg.ca_scells.len(), 1);
+        assert_eq!(reg.ca_scells[0].earfcn, 38950);
+
+        // 2c. Verify default NAS_INDICATION_REGISTER includes 0x20 (RF_BAND) & 0x28 (LTE_CPHY_CA)
+        let ind_reg_def = encode_nas_indication_register(21);
+        assert_eq!(find_tlv(&ind_reg_def[7..], 0x20), Some(&[1u8][..]));
+        assert_eq!(find_tlv(&ind_reg_def[7..], 0x28), Some(&[1u8][..]));
+
+        // 2d. Verify DSD system status updates EN-DC & LTE CA flags on LTE
+        let dsd_st = qmi_codecs::DsdSystemStatus {
+            avail_sys: alloc::vec![
+                qmi_codecs::DsdAvailSys {
+                    technology: qmi_codecs::DSD_TECH_3GPP,
+                    rat_value: qmi_codecs::DSD_RAT_5G,
+                    so_mask: qmi_codecs::DSD_SO_MASK_5G_NSA,
+                },
+            ],
+            null_bearer_reason: None,
+        };
+        assert!(engine.apply_dsd_system_status(0, &dsd_st));
+        assert!(engine.get_reg_state(0).unwrap().endc_available);
+
+        // 3. GSM TLV 0x17: EGPRS supported -> EDGE (2), EGPRS unsupported -> GPRS (1), CS_ONLY -> GSM (16)
+        let mut gsm_sys = [0u8; 30];
+        gsm_sys[0] = 1;
+        gsm_sys[1] = 3; // CS_PS
+        gsm_sys[26] = 1; // egprs_supp_valid
+        gsm_sys[27] = 1; // egprs_supp = true -> EDGE
+        let edge_resp = build_qmi_resp(QMI_NAS_GET_SYS_INFO, &[(0x12, &[2, 2, 1]), (0x17, &gsm_sys)]);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &edge_resp);
+        assert_eq!(engine.get_reg_state(0).unwrap().rat, 2); // EDGE
+        assert!(!engine.get_reg_state(0).unwrap().lte_ca_active); // cleared when leaving LTE
+
+        gsm_sys[27] = 0; // GPRS only
+        let gprs_resp = build_qmi_resp(QMI_NAS_GET_SYS_INFO, &[(0x12, &[2, 2, 1]), (0x17, &gsm_sys)]);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &gprs_resp);
+        assert_eq!(engine.get_reg_state(0).unwrap().rat, 1); // GPRS
+
+        gsm_sys[1] = 1; // CS_ONLY
+        let gsm_cs_resp = build_qmi_resp(QMI_NAS_GET_SYS_INFO, &[(0x12, &[2, 2, 1]), (0x17, &gsm_sys)]);
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &gsm_cs_resp);
+        assert_eq!(engine.get_reg_state(0).unwrap().rat, 16); // GSM
+
+        // 4. WCDMA TLV 0x18: hs_ind=4 (HSPA+) -> HSPAP (15) + PSC=321
+        let mut wcdma_sys = [0u8; 33];
+        wcdma_sys[0] = 1;
+        wcdma_sys[1] = 3; // CS_PS
+        wcdma_sys[28] = 1; // hs_ind_valid
+        wcdma_sys[29] = 4; // HSDPA_PLUS -> HSPAP (15)
+        wcdma_sys[30] = 1; // psc_valid
+        wcdma_sys[31..33].copy_from_slice(&321u16.to_le_bytes());
+        let hspap_resp = build_qmi_resp(
+            QMI_NAS_GET_SYS_INFO,
+            &[(0x13, &[2, 2, 1]), (0x18, &wcdma_sys)],
+        );
+        let _ = engine.dispatch_qmi_frame(QMI_SVC_NAS, 0, &hspap_resp);
+        let reg = engine.get_reg_state(0).unwrap();
+        assert_eq!(reg.rat, 15); // HSPAP
+        assert!(reg.pci_valid);
+        assert_eq!(reg.pci, 321);
     }
 }
