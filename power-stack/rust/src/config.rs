@@ -48,9 +48,11 @@ pub enum NodeId {
     MsmPerfCpuMaxFreq = 35,
     MsmPerfCpuMinFreq = 36,
     PropPowerhalInteraction = 37,
+    NocBwCpu = 38,
+    NocBwGpu = 39,
 }
 
-pub const NODE_COUNT: usize = 38;
+pub const NODE_COUNT: usize = 40;
 
 /// `/dev/cpu_dma_latency` expects a 4-byte native-endian `s32` (`count == sizeof(s32)`).
 /// Writing ASCII hits `kstrtos32_from_user(..., 16)` (base 16), which rejects `"2000000000"` with `-ERANGE`.
@@ -99,6 +101,8 @@ pub const NODE_DEFAULTS: [&[u8]; NODE_COUNT] = [
     b"0:9999999 1:9999999 2:9999999 3:9999999 4:9999999 5:9999999 6:9999999 7:9999999", // 35: MsmPerfCpuMaxFreq
     b"0:0 1:0 2:0 3:0 4:0 5:0 6:0 7:0",                                            // 36: MsmPerfCpuMinFreq
     b"0",                                                                           // 37: PropPowerhalInteraction
+    b"gear=1",                                                                      // 38: NocBwCpu (1=low..4=veryhigh)
+    b"gear=1",                                                                      // 39: NocBwGpu (1=low..4=veryhigh)
 ];
 
 /// ADPF PID + Heuristic Boost profile (matches `powerhint.json` `ADPF_DEFAULT` and `ADPF_SF`).

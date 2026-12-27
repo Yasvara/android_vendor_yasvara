@@ -1539,19 +1539,33 @@ fn run_compress_or_sync(
 
     let profile = profile.normalized();
     let target_opt = profile.to_v2_ioctl();
+    let heavy_offline = profile.algo == CompAlgo::Zstd && profile.level > 3;
     let (all_files, inherit_dirs) = collect_scope_files(roots, pkg, scopes);
 
     // Apply SQLite-safe per-directory inheritance so future realtime downloads/updates inherit it.
-    // Only sniff extensionless SQLite magic under `/data/user/` (internal_files); external game
-    // asset trees (e.g. 110k files in Android/data) still block `.db`/`.sqlite` by filename with
-    // zero extra open()/read() syscalls.
+    // For heavy offline profiles (ZSTD > level 3, e.g. level 9 or 22), NEVER stamp directory
+    // inheritance onto mutable data directories (`ext_data`, `ext_obb`, `user_data`), because
+    // realtime game patchers/unpackers would stall kworker writeback on single-threaded btultra2;
+    // instead clear `+c` on those directories (new files land uncompressed at full UFS speed and
+    // get promoted to ZSTD:22 during offline sync) and cap static code/ART dirs to LZ4 16K.
     for (didx, dir) in inherit_dirs.iter().enumerate() {
         if (didx & 31) == 0 && check_cancel_or_pause(ctl) {
             rep.cancelled = true;
             return rep;
         }
-        let sniff_magic = dir.starts_with(&roots.user_data);
-        let _ = apply_dir_profile_safe_inner(dir, profile, sniff_magic);
+        let is_mutable_data = dir.starts_with(&roots.ext_data)
+            || dir.starts_with(&roots.ext_obb)
+            || dir.starts_with(&roots.user_data);
+        if heavy_offline {
+            if is_mutable_data {
+                let _ = clear_dir_profile(dir);
+            } else {
+                let _ = apply_dir_profile_safe_inner(dir, CompProfile::FAST, false);
+            }
+        } else {
+            let sniff_magic = dir.starts_with(&roots.user_data);
+            let _ = apply_dir_profile_safe_inner(dir, profile, sniff_magic);
+        }
     }
 
     // Fast pre-pass: filter out excluded paths & tiny files (< min_file_bytes) via `lstat` alone,
@@ -1577,8 +1591,14 @@ fn run_compress_or_sync(
         }
         // In incremental sync mode, files whose physical size is already clearly smaller than
         // logical size are almost certainly already compressed & released; still check them
-        // quickly only if physical >= logical (unreleased or newly moved from cache!).
-        if incremental_idle && meta.blocks() * 512 + 4096 <= meta.len() {
+        // quickly if physical >= logical (unreleased or newly moved from cache!), OR if this
+        // is a Tier-1 code/ART file under a heavy offline profile (staged as LZ4 16K in realtime,
+        // so it must be checked and promoted to the target ZSTD profile during offline sync).
+        let is_tier1_code = heavy_offline
+            && !path.starts_with(&roots.ext_data)
+            && !path.starts_with(&roots.ext_obb)
+            && !path.starts_with(&roots.user_data);
+        if incremental_idle && !is_tier1_code && meta.blocks() * 512 + 4096 <= meta.len() {
             rep.skipped_already_done += 1;
             rep.processed_files += 1;
             continue;
@@ -1980,14 +2000,23 @@ pub fn cleanup_stale_temps_for_policy(roots: &RootPaths, policy: &Policy) -> u64
 }
 
 fn check_cancel_or_pause(ctl: &RunControl<'_>) -> bool {
+    let mut thermal_latched = false;
     loop {
         if ctl.cancel.load(Ordering::Relaxed) {
             return true;
         }
         let user_or_game_paused = ctl.paused.load(Ordering::Relaxed);
-        let hot = read_battery_temp_mc()
-            .map(|t| t >= ctl.thermal_pause_mc)
-            .unwrap_or(false);
+        let temp_mc = read_battery_temp_mc();
+        if let Some(t) = temp_mc {
+            if t >= ctl.thermal_pause_mc {
+                thermal_latched = true;
+            } else if thermal_latched && t <= ctl.thermal_pause_mc.saturating_sub(3000) {
+                thermal_latched = false;
+            }
+        } else {
+            thermal_latched = false;
+        }
+        let hot = thermal_latched;
         if !user_or_game_paused && !hot {
             if let Some(prog) = ctl.progress {
                 prog.set_pause_reason("");
@@ -2243,8 +2272,12 @@ fn compress_single_file(
 
     // Flush dirty pages through F2FS compression & reclaim freed blocks WITHOUT triggering
     // a per-file `CP_COMPRESSED` full filesystem checkpoint (f2fs_release_compress_blocks
-    // internally runs filemap_write_and_wait_range!).
-    let _ = ioctl::release_compress_blocks(tmp_fd);
+    // internally runs filemap_write_and_wait_range!). If release fails (e.g. ENOSPC/EBUSY),
+    // bail out without falsely marking `src_fd` as incompressible (`FS_NOCOMP_FL`).
+    if ioctl::release_compress_blocks(tmp_fd).is_err() {
+        rep.skipped_busy_or_toctou += 1;
+        return Ok(());
+    }
 
     let tmp_meta = tmp.metadata()?;
     let phys_after = tmp_meta.blocks() * 512;

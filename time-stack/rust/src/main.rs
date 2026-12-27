@@ -46,11 +46,19 @@ const QMI_TIME_IND_MASK_DEFAULT: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0400 |
 
 const ATS_RTC: usize = 0;
 const ATS_TOD: usize = 1;
-const ATS_MAX: usize = 18;
+#[allow(dead_code)]
+const ATS_UTC: usize = 13;
+#[allow(dead_code)]
+const ATS_INVALID: usize = 18;
+const ATS_MAX: usize = 19;
 
-const TIME_RTC: i32 = 0;
-const TIME_SECS: i32 = 1;
-const TIME_MSEC: i32 = 2;
+// Ghidra-verified Qualcomm `time_unit_type` ABI (libtime_genoff.so & libdrmtime.so):
+// TIME_STAMP = 0, TIME_MSEC = 1, TIME_SECS = 2, TIME_JULIAN = 3, TIME_20MS_FRAME = 4.
+const TIME_STAMP: i32 = 0;
+const TIME_MSEC: i32 = 1;
+const TIME_SECS: i32 = 2;
+#[allow(dead_code)]
+const TIME_JULIAN: i32 = 3;
 const TIME_20MS_FRAME: i32 = 4;
 
 const T_SET: i32 = 0;
@@ -250,7 +258,7 @@ fn set_system_tod_ms(epoch_ms: i64) -> bool {
 
 fn unit_to_ms(unit: i32, value: u64) -> Option<i64> {
     match unit {
-        TIME_MSEC | TIME_RTC => Some(value as i64),
+        TIME_STAMP | TIME_MSEC => Some(value as i64),
         TIME_SECS => (value as i64).checked_mul(1000),
         TIME_20MS_FRAME => (value as i64).checked_mul(20),
         _ => None,
@@ -260,7 +268,7 @@ fn unit_to_ms(unit: i32, value: u64) -> Option<i64> {
 fn ms_to_unit(unit: i32, time_ms: i64) -> Option<u64> {
     let clamped = time_ms.max(0) as u64;
     match unit {
-        TIME_MSEC | TIME_RTC => Some(clamped),
+        TIME_STAMP | TIME_MSEC => Some(clamped),
         TIME_SECS => Some(clamped / 1000),
         TIME_20MS_FRAME => Some(clamped / 20),
         _ => None,
@@ -692,13 +700,44 @@ fn main() -> ExitCode {
                                 *rx_len += r as usize;
                             }
                         }
-                        if !close_it && *rx_len == GenoffWirePacket::SIZE {
-                            let mut pkt = GenoffWirePacket::from_bytes(buf);
+                        if !close_it && (*rx_len == GenoffWirePacket::SIZE || *rx_len == 24) {
+                            let is_java_24 = *rx_len == 24;
+                            let mut pkt = if is_java_24 {
+                                GenoffWirePacket {
+                                    base: i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]),
+                                    unit: i32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]),
+                                    operation: i32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]),
+                                    reserved: i32::from_ne_bytes([buf[12], buf[13], buf[14], buf[15]]),
+                                    value: u64::from_ne_bytes([
+                                        buf[16], buf[17], buf[18], buf[19],
+                                        buf[20], buf[21], buf[22], buf[23],
+                                    ]),
+                                    result: i32::from_ne_bytes([buf[12], buf[13], buf[14], buf[15]]),
+                                    pad: 0,
+                                }
+                            } else {
+                                GenoffWirePacket::from_bytes(buf)
+                            };
                             *rx_len = 0;
                             daemon.process_genoff(&mut pkt, qrtr.as_ref());
-                            let out = pkt.to_bytes();
-                            unsafe {
-                                let _ = sys::send(fd, out.as_ptr().cast(), out.len(), MSG_NOSIGNAL);
+                            if is_java_24 {
+                                // TimeServiceBroadcastReceiver sends 24B (result@12, value@16)
+                                // and reads up to BYTES_TO_RECEIVE = 28B.
+                                let mut out = [0u8; 28];
+                                out[0..4].copy_from_slice(&pkt.base.to_ne_bytes());
+                                out[4..8].copy_from_slice(&pkt.unit.to_ne_bytes());
+                                out[8..12].copy_from_slice(&pkt.operation.to_ne_bytes());
+                                out[12..16].copy_from_slice(&pkt.result.to_ne_bytes());
+                                out[16..24].copy_from_slice(&pkt.value.to_ne_bytes());
+                                out[24..28].copy_from_slice(&pkt.result.to_ne_bytes());
+                                unsafe {
+                                    let _ = sys::send(fd, out.as_ptr().cast(), out.len(), MSG_NOSIGNAL);
+                                }
+                            } else {
+                                let out = pkt.to_bytes();
+                                unsafe {
+                                    let _ = sys::send(fd, out.as_ptr().cast(), out.len(), MSG_NOSIGNAL);
+                                }
                             }
                             if (mask & EPOLLRDHUP) != 0 {
                                 close_it = true;
@@ -733,6 +772,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_genoff_wire_protocol_abi_constants() {
+        // Must match Ghidra-verified libtime_genoff.so & libdrmtime.so wire ABI.
+        assert_eq!(TIME_STAMP, 0);
+        assert_eq!(TIME_MSEC, 1);
+        assert_eq!(TIME_SECS, 2);
+        assert_eq!(TIME_JULIAN, 3);
+        assert_eq!(TIME_20MS_FRAME, 4);
+        assert_eq!(ATS_MAX, 19);
+        assert_eq!(ATS_INVALID, 18);
+
+        // Verify no 1,000x unit swap regression: wire unit=1 (TIME_MSEC) is 1:1 ms.
+        assert_eq!(unit_to_ms(TIME_MSEC, 1_700_000_000_123), Some(1_700_000_000_123));
+        assert_eq!(unit_to_ms(TIME_SECS, 1_700_000_000), Some(1_700_000_000_000));
+        assert_eq!(unit_to_ms(TIME_JULIAN, 1_700_000_000), None);
+        assert_eq!(unit_to_ms(TIME_20MS_FRAME, 50), Some(1_000));
+
+        assert_eq!(ms_to_unit(TIME_MSEC, 1_700_000_000_999), Some(1_700_000_000_999));
+        assert_eq!(ms_to_unit(TIME_SECS, 1_700_000_000_999), Some(1_700_000_000));
+        assert_eq!(ms_to_unit(TIME_JULIAN, 1_700_000_000_999), None);
+        assert_eq!(ms_to_unit(TIME_20MS_FRAME, 1_000), Some(50));
+    }
+
+    #[test]
     fn test_genoff_wire_packet_and_offset_crc() {
         assert_eq!(std::mem::size_of::<GenoffWirePacket>(), 32);
         let pkt = GenoffWirePacket {
@@ -750,8 +812,120 @@ mod tests {
         table.write_offset(ATS_TOD, 123_456, FLAG_INITIALIZED | FLAG_VALID, 0);
         assert_eq!(table.read_slot(ATS_TOD), Some((123_456, FLAG_INITIALIZED | FLAG_VALID)));
 
+        // base == 18 (ATS_INVALID) is valid in libtime_genoff.so (base <= 0x12).
+        table.write_offset(ATS_INVALID, 999, FLAG_INITIALIZED | FLAG_VALID, 0);
+        assert_eq!(table.read_slot(ATS_INVALID), Some((999, FLAG_INITIALIZED | FLAG_VALID)));
+        assert_eq!(table.read_slot(ATS_MAX), None);
+
         // Unix epoch 1970-01-01 == day 0
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2026, 12, 17), 20804);
+    }
+
+    #[test]
+    fn test_process_genoff_roundtrip_msec_and_base_18() {
+        let mut daemon = TimeDaemon {
+            offsets: OffsetTable::new(),
+            qmi_servers: Vec::new(),
+            qmi_txn_id: 0,
+            delta_time_enabled: false,
+        };
+
+        // Initially ATS_UTC (13) is not set.
+        let mut pkt = GenoffWirePacket {
+            base: ATS_UTC as i32,
+            unit: TIME_MSEC,
+            operation: T_IS_SET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut pkt, None);
+        assert_eq!(pkt.result, 0);
+        assert_eq!(pkt.value, 0);
+
+        // T_SET with wire unit=1 (TIME_MSEC) must store millisecond timestamp without 1000x scaling.
+        let target_ms: u64 = 1_750_000_000_500;
+        let mut set_pkt = GenoffWirePacket {
+            base: ATS_UTC as i32,
+            unit: TIME_MSEC,
+            operation: T_SET,
+            reserved: 0,
+            value: target_ms,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut set_pkt, None);
+        assert_eq!(set_pkt.result, 0);
+
+        // T_IS_SET now returns 1.
+        let mut is_set_pkt = GenoffWirePacket {
+            base: ATS_UTC as i32,
+            unit: TIME_MSEC,
+            operation: T_IS_SET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut is_set_pkt, None);
+        assert_eq!(is_set_pkt.result, 0);
+        assert_eq!(is_set_pkt.value, 1);
+
+        // T_GET returns ~target_ms (within 5 seconds of wall/boottime jitter).
+        let mut get_pkt = GenoffWirePacket {
+            base: ATS_UTC as i32,
+            unit: TIME_MSEC,
+            operation: T_GET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut get_pkt, None);
+        assert_eq!(get_pkt.result, 0);
+        assert!(
+            get_pkt.value.abs_diff(target_ms) < 5_000,
+            "expected ~{target_ms} ms, got {} ms",
+            get_pkt.value
+        );
+
+        // base=18 (0x12) accepted; base=19 and base=-1 rejected with -EINVAL.
+        let mut b18 = GenoffWirePacket {
+            base: 18,
+            unit: TIME_MSEC,
+            operation: T_IS_SET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut b18, None);
+        assert_eq!(b18.result, 0);
+
+        let mut b19 = GenoffWirePacket {
+            base: 19,
+            unit: TIME_MSEC,
+            operation: T_IS_SET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut b19, None);
+        assert_eq!(b19.result, -EINVAL);
+
+        let mut bneg = GenoffWirePacket {
+            base: -1,
+            unit: TIME_MSEC,
+            operation: T_GET,
+            reserved: 0,
+            value: 0,
+            result: -1,
+            pad: 0,
+        };
+        daemon.process_genoff(&mut bneg, None);
+        assert_eq!(bneg.result, -EINVAL);
     }
 }

@@ -80,6 +80,13 @@ allow pasangd proc_cmdline:file r_file_perms;
 allow pasangd sysfs_dm:dir r_dir_perms;
 allow pasangd sysfs_dm:file r_file_perms;
 
+# Boot watchdog: allow inspecting active `fsck` process (/proc/<pid>/comm) during late-fs
+# so long fsck.f2fs runs on /data pause the stall timer instead of false-triggering rescue.
+r_dir_file(pasangd, fsck)
+# Suppress expected AVC noise while scanning non-fsck `/proc/<pid>` entries so kauditd
+# does not rate-limit unrelated early-boot SELinux denials.
+dontaudit pasangd domain:dir search;
+
 # Developer-only OverlayFS inspection & cleanup (`/mnt/scratch/overlay`) +
 # USB-aware boot watchdog diagnostics (`dmesg`, `logcat`, `ps`, `/sys/class/udc`).
 # Strictly excluded from production `user` builds to satisfy CTS neverallows.

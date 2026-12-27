@@ -108,7 +108,14 @@ struct TaskEntry {
 }
 
 fn spawn_task_worker(entry: Arc<TaskEntry>) -> Result<(), String> {
-    let spec = entry.spec.clone();
+    let mut spec = entry.spec.clone();
+    // Preserve any resolved output path (e.g. from Content-Disposition) across pause/resume.
+    {
+        let snap = entry.snapshot.lock();
+        if !snap.output_path.is_empty() {
+            spec.output_path = snap.output_path.clone();
+        }
+    }
     let kind = entry.kind;
     let cancel = Arc::clone(&entry.cancel);
     let paused = Arc::clone(&entry.paused);
@@ -119,6 +126,11 @@ fn spawn_task_worker(entry: Arc<TaskEntry>) -> Result<(), String> {
             snap.total_bytes = p.total_bytes;
             snap.speed_bps = p.speed_bps;
             snap.active_workers = p.active_segments;
+            if let Some(resolved_out) = p.output_path {
+                if !resolved_out.is_empty() {
+                    snap.output_path = resolved_out;
+                }
+            }
         });
         let mut snap = entry.snapshot.lock();
         snap.active_workers = 0;
@@ -126,6 +138,9 @@ fn spawn_task_worker(entry: Arc<TaskEntry>) -> Result<(), String> {
         match res {
             Ok(out) => {
                 snap.status = TaskStatus::Completed;
+                if !out.output_path.is_empty() {
+                    snap.output_path = out.output_path;
+                }
                 snap.downloaded_bytes = out.total_bytes;
                 snap.total_bytes = out.total_bytes;
                 snap.speed_bps = out.avg_speed_bps;
@@ -137,7 +152,7 @@ fn spawn_task_worker(entry: Arc<TaskEntry>) -> Result<(), String> {
                 } else if cancel.load(Ordering::Relaxed) {
                     snap.status = TaskStatus::Canceled;
                     if kind == TaskKind::Http {
-                        remove_file(&http_state_path(&spec.output_path));
+                        remove_file(&http_state_path(&snap.output_path));
                     }
                 } else {
                     snap.status = TaskStatus::Failed(e);
@@ -250,7 +265,7 @@ impl DownloadManager {
             if snap.status == TaskStatus::Paused {
                 snap.status = TaskStatus::Canceled;
                 if e.kind == TaskKind::Http {
-                    remove_file(&http_state_path(&e.spec.output_path));
+                    remove_file(&http_state_path(&snap.output_path));
                 }
             }
             self.touch();
@@ -268,11 +283,12 @@ impl DownloadManager {
         let entry = guard.remove(pos);
         entry.paused.store(false, Ordering::Relaxed);
         entry.cancel.store(true, Ordering::Relaxed);
+        let actual_out = entry.snapshot.lock().output_path.clone();
         if entry.kind == TaskKind::Http {
-            remove_file(&http_state_path(&entry.spec.output_path));
+            remove_file(&http_state_path(&actual_out));
         }
         if delete_file {
-            let p = entry.spec.output_path.trim_end_matches('/');
+            let p = actual_out.trim_end_matches('/');
             // Never delete a root Download directory; only remove specific output files.
             if !p.is_empty()
                 && !p.ends_with("/Download")

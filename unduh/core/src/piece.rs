@@ -1259,6 +1259,7 @@ where
             total_bytes: total,
             speed_bps: ema_speed as u64,
             active_segments: active_workers.load(Ordering::Relaxed) as usize,
+            output_path: None,
         });
     }
 

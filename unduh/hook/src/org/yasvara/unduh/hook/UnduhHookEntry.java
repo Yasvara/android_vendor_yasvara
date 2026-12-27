@@ -263,6 +263,11 @@ public final class UnduhHookEntry implements IXposedHookLoadPackage {
                     // state == 0 is DownloadState.IN_PROGRESS in Chromium.
                     if (dl.state != 0) return;
                     if (!isHttpOrHttps(dl.url)) return;
+                    if (shouldBypassBrowserAuthDownload(dl.url, dl.cookie)) {
+                        Log.i(TAG, "Bypassing authenticated browser download (let browser handle session): "
+                                + summarizeUri(dl.url));
+                        return;
+                    }
                     if (!TextUtils.isEmpty(dl.guid) && !sHandedOffGuids.add(dl.guid)) {
                         cancelChromeDownload(item, info, dl.guid);
                         param.setResult(null);
@@ -306,6 +311,11 @@ public final class UnduhHookEntry implements IXposedHookLoadPackage {
                         String cookie = (param.args.length > 4) ? asString(param.args[4]) : "";
                         String referrer = (param.args.length > 5) ? extractGurlSpec(param.args[5]) : "";
                         if (!isHttpOrHttps(url)) return;
+                        if (shouldBypassBrowserAuthDownload(url, cookie)) {
+                            Log.i(TAG, "Bypassing authenticated enqueueRequest (let browser handle session): "
+                                    + summarizeUri(url));
+                            return;
+                        }
                         if (!markUrlRecent(url)) {
                             param.setResult(null);
                             return;
@@ -539,10 +549,11 @@ public final class UnduhHookEntry implements IXposedHookLoadPackage {
                 .append(sanitize(url)).append('\t')
                 .append(sanitize(outFile.getAbsolutePath()));
 
-        if (!TextUtils.isEmpty(referrer)) {
+        boolean isPresigned = isPresignedCloudUrl(url);
+        if (!isPresigned && !TextUtils.isEmpty(referrer)) {
             cmd.append("\tReferer: ").append(sanitize(referrer));
         }
-        if (!TextUtils.isEmpty(cookie)) {
+        if (!isPresigned && !TextUtils.isEmpty(cookie)) {
             cmd.append("\tCookie: ").append(sanitize(cookie));
         }
         if (!TextUtils.isEmpty(userAgent)) {
@@ -596,8 +607,129 @@ public final class UnduhHookEntry implements IXposedHookLoadPackage {
         }
     }
 
+    private static boolean shouldBypassBrowserAuthDownload(String url, String cookie) {
+        if (TextUtils.isEmpty(url)) return false;
+        String lower = url.toLowerCase();
+        // Extract host between "://" and next '/' or '?'
+        int schemeEnd = lower.indexOf("://");
+        if (schemeEnd < 0) return false;
+        int hostStart = schemeEnd + 3;
+        int hostEnd = lower.length();
+        int slash = lower.indexOf('/', hostStart);
+        int q = lower.indexOf('?', hostStart);
+        if (slash >= 0 && slash < hostEnd) hostEnd = slash;
+        if (q >= 0 && q < hostEnd) hostEnd = q;
+        String host = lower.substring(hostStart, hostEnd);
+        int colon = host.indexOf(':');
+        if (colon >= 0) host = host.substring(0, colon);
+
+        // Google Drive / Docs / Classroom / Gmail / OneDrive / SharePoint downloads rely on
+        // browser-managed OAuth / partitioned session cookies and multi-domain auth redirects.
+        // Without full browser cookie jar, unduhd receives a "Sign-in" HTML page named "download".
+        if (host.equals("drive.usercontent.google.com")
+                || host.equals("drive.google.com")
+                || host.equals("docs.google.com")
+                || host.equals("classroom.google.com")
+                || host.equals("mail.google.com")
+                || host.equals("accounts.google.com")
+                || host.endsWith(".googleusercontent.com")
+                || host.equals("onedrive.live.com")
+                || host.endsWith(".sharepoint.com")) {
+            return true;
+        }
+        // Any Google-style authenticated download URL with authuser= when no cookie is available.
+        if (TextUtils.isEmpty(cookie) && lower.contains("authuser=")) {
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isPresignedCloudUrl(String url) {
+        if (TextUtils.isEmpty(url)) return false;
+        int q = url.indexOf('?');
+        if (q < 0) return false;
+        String query = url.substring(q + 1);
+        return query.contains("X-Amz-Signature=")
+                || query.contains("x-amz-signature=")
+                || (query.contains("sig=") && (query.contains("se=") || query.contains("sv=")));
+    }
+
+    private static String extractDispositionFileName(String url) {
+        if (TextUtils.isEmpty(url)) return "";
+        int q = url.indexOf('?');
+        if (q < 0) return "";
+        String query = url.substring(q + 1);
+        int hash = query.indexOf('#');
+        if (hash >= 0) query = query.substring(0, hash);
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq <= 0) continue;
+            String k = pair.substring(0, eq);
+            if (!"rscd".equalsIgnoreCase(k) && !"response-content-disposition".equalsIgnoreCase(k)) {
+                continue;
+            }
+            String v = pair.substring(eq + 1);
+            try {
+                v = URLDecoder.decode(v, "UTF-8");
+            } catch (Throwable ignored) {
+            }
+            String extName = "";
+            String plainName = "";
+            for (String part : v.split(";")) {
+                String p = part.trim();
+                int peq = p.indexOf('=');
+                if (peq <= 0) continue;
+                String pk = p.substring(0, peq).trim();
+                String pv = p.substring(peq + 1).trim();
+                if ("filename*".equalsIgnoreCase(pk)) {
+                    if (pv.startsWith("\"") && pv.endsWith("\"") && pv.length() >= 2) {
+                        pv = pv.substring(1, pv.length() - 1);
+                    }
+                    int qq = pv.indexOf("''");
+                    if (qq >= 0) pv = pv.substring(qq + 2);
+                    try {
+                        pv = URLDecoder.decode(pv, "UTF-8");
+                    } catch (Throwable ignored) {
+                    }
+                    extName = pv;
+                } else if ("filename".equalsIgnoreCase(pk)) {
+                    if (pv.startsWith("\"") && pv.endsWith("\"") && pv.length() >= 2) {
+                        pv = pv.substring(1, pv.length() - 1);
+                    }
+                    plainName = pv;
+                }
+            }
+            String found = !extName.isEmpty() ? extName : plainName;
+            if (!found.isEmpty()) return found;
+        }
+        return "";
+    }
+
+    private static boolean looksLikeRandomHash(String name) {
+        if (TextUtils.isEmpty(name)) return true;
+        int dot = name.lastIndexOf('.');
+        String stem = (dot > 0) ? name.substring(0, dot) : name;
+        if (dot <= 0 && stem.length() >= 16) {
+            for (int i = 0; i < stem.length(); i++) {
+                char c = stem.charAt(i);
+                boolean hexOrSep = (c >= '0' && c <= '9')
+                        || (c >= 'a' && c <= 'f')
+                        || (c >= 'A' && c <= 'F')
+                        || c == '-' || c == '_';
+                if (!hexOrSep) return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
     private static String deriveFileName(String hint, String url) {
         String candidate = !TextUtils.isEmpty(hint) ? hint.trim() : "";
+        String queryDisp = extractDispositionFileName(url);
+        if (!TextUtils.isEmpty(queryDisp)
+                && (candidate.isEmpty() || looksLikeRandomHash(candidate))) {
+            candidate = queryDisp;
+        }
         if (candidate.isEmpty() && !TextUtils.isEmpty(url)) {
             String noQuery = url.split("[?#]", 2)[0];
             int slash = noQuery.lastIndexOf('/');
@@ -608,6 +740,10 @@ public final class UnduhHookEntry implements IXposedHookLoadPackage {
         try {
             candidate = URLDecoder.decode(candidate, "UTF-8");
         } catch (Throwable ignored) {
+        }
+        int slash = Math.max(candidate.lastIndexOf('/'), candidate.lastIndexOf('\\'));
+        if (slash >= 0 && slash + 1 < candidate.length()) {
+            candidate = candidate.substring(slash + 1);
         }
         candidate = candidate.replaceAll("[^A-Za-z0-9._ -]", "_").trim();
         if (candidate.isEmpty() || ".".equals(candidate) || "..".equals(candidate)) {

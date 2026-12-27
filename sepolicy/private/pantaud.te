@@ -75,6 +75,11 @@ allow pantaud sysfs:dir r_dir_perms;
 allow pantaud { cgroup_v2 cgroup_app }:dir r_dir_perms;
 allow pantaud { cgroup_v2 cgroup_app }:file r_file_perms;
 
+# On-demand `/proc/<pid>` inspection for `cmd pantau procs` & `proc <pid>` (Laras Processes).
+# `mlstrustedsubject` is required to read app `/proc/<pid>` entries across MLS categories (`:c512,c768`).
+typeattribute pantaud mlstrustedsubject;
+r_dir_file(pantaud, domain)
+
 # Self scheduling / niceness / affinity pinning on efficiency cluster.
 allow pantaud self:process { getsched setsched };
 allow pantaud self:capability sys_nice;

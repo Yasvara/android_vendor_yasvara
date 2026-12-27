@@ -79,6 +79,8 @@ cc_binary {
         "-Wl,--export-dynamic-symbol=_ZN4CamX11NCSIntfQSEE11ProbeSensorENS_13NCSSensorTypeE",
         "-Wl,--export-dynamic-symbol=_ZN4CamX10EEPROMData16ReadEEPROMDeviceEv",
         "-Wl,--export-dynamic-symbol=_ZN4CamX17TuningDataManager19CreateTunedModeTreeEPKc",
+        "-Wl,--export-dynamic-symbol=gsl_device_getname",
+        "-Wl,--export-dynamic-symbol=_ZN5mihal13CameraManager19getMaxRawResolutionEifi",
     ],
     static_libs: ["libyasvara_micam_core"],
     shared_libs: [

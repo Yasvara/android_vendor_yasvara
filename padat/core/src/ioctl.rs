@@ -461,8 +461,13 @@ pub fn set_worker_priority(cpu_mask: u64, idle_mode: bool) {
         (IOPRIO_CLASS_BE << 13) | 4
     };
     let _ = unsafe { syscall(SYS_IOPRIO_SET, IOPRIO_WHO_PROCESS, 0i64, ioprio) };
-    if cpu_mask != 0 {
-        let mask: [u64; 2] = [cpu_mask, 0];
+    let effective_mask = if idle_mode && (cpu_mask & 0x03) != 0 {
+        cpu_mask & 0x03
+    } else {
+        cpu_mask
+    };
+    if effective_mask != 0 {
+        let mask: [u64; 2] = [effective_mask, 0];
         let _ = unsafe {
             syscall(
                 SYS_SCHED_SETAFFINITY,

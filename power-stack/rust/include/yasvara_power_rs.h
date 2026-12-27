@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define YAS_POWER_NODE_COUNT 38
+#define YAS_POWER_NODE_COUNT 40
 #define YAS_POWER_MAX_SESSIONS 64
 
 // Must match `NodeId` in `rust/src/config.rs`.
@@ -53,6 +53,8 @@ enum YasPowerNodeId {
     YAS_NODE_MSM_PERF_CPU_MAX_FREQ = 35,
     YAS_NODE_MSM_PERF_CPU_MIN_FREQ = 36,
     YAS_NODE_PROP_POWERHAL_INTERACTION = 37,
+    YAS_NODE_NOC_BW_CPU = 38,
+    YAS_NODE_NOC_BW_GPU = 39,
 };
 
 // Must match `HintId` in `rust/src/modes.rs`.

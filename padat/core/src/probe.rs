@@ -46,6 +46,8 @@ pub const BLOCKED_DIR_SEGMENTS: &[&str] = &[
     "GrShaderCache",
     "ShaderCache",
     "DawnCache",
+    // Game delta-patcher staging directories (ephemeral high-churn temp blocks)
+    "HPatchBlock",
 ];
 
 const SQLITE_MAGIC: &[u8; 16] = b"SQLite format 3\0";
@@ -58,6 +60,8 @@ const BLOCKED_EXTENSIONS: &[&str] = &[
     "mmap", "mmap2", "mmap3", "xlog", "pma", "ldb", "sst", "realm", "mdb", "lock", "crc",
     // ART already-LZ4 images, profiles & dex2oat temp swap
     "art", "swap", "prof", "dm", "idsig", "digests",
+    // Ephemeral staging / temp files
+    "tmp",
     // Already-compressed media
     "mp4", "mkv", "webm", "avi", "mov", "m4v", "3gp",
     "jpg", "jpeg", "png", "webp", "heic", "heif", "avif", "gif",
@@ -93,8 +97,14 @@ pub fn is_path_excluded(path: &Path) -> bool {
     if fname.contains(".padat.") && fname.ends_with(".tmp") {
         return true;
     }
-    // Check dot-separated segments to catch `foo.db-wal`, `base.art.tmp`, `base.odex.swap.tmp`.
+    // Skip game delta-patcher temp files whose stem ends with `_tmp` (e.g. `External25_tmp.pck`).
     let lower = fname.to_ascii_lowercase();
+    if let Some(stem) = Path::new(&lower).file_stem().and_then(|s| s.to_str()) {
+        if stem.ends_with("_tmp") {
+            return true;
+        }
+    }
+    // Check dot-separated segments to catch `foo.db-wal`, `base.art.tmp`, `base.odex.swap.tmp`.
     for seg in lower.split('.').skip(1) {
         if BLOCKED_EXTENSIONS.iter().any(|&e| e == seg) {
             return true;

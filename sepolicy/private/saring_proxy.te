@@ -17,13 +17,16 @@ get_prop(untrusted_app_all, yasvara_saring_prop)
 get_prop(shell, yasvara_saring_prop)
 
 # YasvaraSaringService writes names.bin & state; saring_proxy (netd) reads them.
+# YasvaraSaringService.openTable() passes a read-only FD to names.bin over Binder for WebView filtering.
 allow system_server yasvara_saring_data_file:dir create_dir_perms;
 allow system_server yasvara_saring_data_file:file create_file_perms;
 allow netd yasvara_saring_data_file:dir r_dir_perms;
 allow netd yasvara_saring_data_file:file r_file_perms;
+allow { appdomain -isolated_app_all } yasvara_saring_data_file:file { read getattr map };
 
 # saring_proxy manages its local CA under /data/misc/net/saring_ca and installs the public
-# CA cert into /data/misc/user/0/cacerts-added.
+# CA cert into /data/misc/user/0/cacerts-added (invoking restorecon on the directory).
 allow netd net_data_file:dir setattr;
 allow netd misc_user_data_file:dir create_dir_perms;
 allow netd misc_user_data_file:file create_file_perms;
+allow netd file_contexts_file:file r_file_perms;

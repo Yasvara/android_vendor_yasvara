@@ -345,8 +345,40 @@ public:
 
     ~C2YasvaraV4l2AvcDecoder() override { onRelease(); }
 
+    c2_status_t start() override {
+        mAbortWait.store(false, std::memory_order_release);
+        return SimpleC2Component::start();
+    }
+
+    c2_status_t flush_sm(flush_mode_t mode,
+                         std::list<std::unique_ptr<C2Work>>* const flushedWork) override {
+        mAbortWait.store(true, std::memory_order_release);
+        mFlushGen.fetch_add(1, std::memory_order_acq_rel);
+        return SimpleC2Component::flush_sm(mode, flushedWork);
+    }
+
+    c2_status_t stop() override {
+        mAbortWait.store(true, std::memory_order_release);
+        mFlushGen.fetch_add(1, std::memory_order_acq_rel);
+        return SimpleC2Component::stop();
+    }
+
+    c2_status_t reset() override {
+        mAbortWait.store(true, std::memory_order_release);
+        mFlushGen.fetch_add(1, std::memory_order_acq_rel);
+        return SimpleC2Component::reset();
+    }
+
+    c2_status_t release() override {
+        mAbortWait.store(true, std::memory_order_release);
+        mFlushGen.fetch_add(1, std::memory_order_acq_rel);
+        return SimpleC2Component::release();
+    }
+
     c2_status_t onInit() override {
         std::lock_guard<std::mutex> lk(mStateMutex);
+        mAbortWait.store(false, std::memory_order_release);
+        mSurfaceAbandoned = false;
         YasvaraAvcConfig cfg{};
         cfg.device_path = "/dev/video32";
         cfg.initial_width = mIntf->width();
@@ -393,6 +425,11 @@ public:
             mPendingDelayUpdate = false;
             mHasQueuedInput = false;
             mDraining = false;
+            mSurfaceAbandoned = false;
+            mLastOutputNs = 0;
+            mLastStallLogNs = 0;
+            mLastFetchErr = C2_OK;
+            mAbortWait.store(false, std::memory_order_release);
         }
         return C2_OK;
     }
@@ -441,9 +478,15 @@ public:
             mPendingFrames.clear();
             mCaptureConfigured = false;
             mPendingSizeUpdate = false;
+            mPendingDelayUpdate = false;
             mHasQueuedInput = false;
             mDraining = false;
+            mSurfaceAbandoned = false;
             mPollPaused = false;
+            mLastOutputNs = 0;
+            mLastStallLogNs = 0;
+            mLastFetchErr = C2_OK;
+            mAbortWait.store(false, std::memory_order_release);
         }
         mPollCv.notify_all();
         return C2_OK;
@@ -477,6 +520,7 @@ public:
 
         std::vector<CompletedWork> completed;
         bool needWakePoll = false;
+        const uint64_t procGen = mFlushGen.load(std::memory_order_acquire);
 
         {
             std::unique_lock<std::mutex> lk(mStateMutex);
@@ -518,21 +562,27 @@ public:
             mPollPaused = false;
 
             // Queue compressed AU into V4L2 OUTPUT queue (auto Annex-B normalized in Rust NEON).
-            // On EAGAIN (-11), reclaim OUTPUT, drain HW outputs, deliver completed frames outside
-            // mStateMutex so Surface/CCodec recycles GraphicBlocks, and refill CAPTURE slots.
+            // On EAGAIN (-11), wait patiently for consumer/Surface backpressure (never fail with
+            // fake C2_CORRUPTED after 2s during pause/buffering/framefx), aborting immediately on
+            // flush_sm()/stop()/reset()/release() via mAbortWait or on abandoned Surface.
             int32_t qrc = -11;
             bool queueDrainErr = false;
-            for (int retry = 0; retry < 200; ++retry) {
+            const int64_t eagainStartNs = steadyNowNs();
+            int64_t lastEagainLogNs = eagainStartNs;
+            while (true) {
                 qrc = yasvara_avc_queue_input(mDecoder, inData, inLen, tsUs, isCsd, isEos);
                 if (qrc != -11) break;
-                if (mPollStop || mPollPaused) break;
-                yasvara_avc_reclaim_output(mDecoder);
-                if (mCaptureConfigured && !yasvara_avc_is_drc_pending(mDecoder)) {
-                    refillCaptureSlots(pool);
+                if (mAbortWait.load(std::memory_order_acquire) || mPollStop || mPollPaused ||
+                    mSurfaceAbandoned) {
+                    break;
                 }
+                yasvara_avc_reclaim_output(mDecoder);
                 bool tmpEos = false, tmpErr = false;
-                drainHardwareLocked(work.get(), curFrameIndex, pool, completed, &tmpEos, &tmpErr,
-                                    10);
+                for (int dp = 0; dp < 4; ++dp) {
+                    int drained = drainHardwareLocked(work.get(), curFrameIndex, pool, completed,
+                                                      &tmpEos, &tmpErr, 0);
+                    if (tmpErr || tmpEos || drained == 0) break;
+                }
                 if (tmpErr) {
                     queueDrainErr = true;
                     break;
@@ -542,30 +592,63 @@ public:
                     batch.swap(completed);
                     lk.unlock();
                     for (auto& item : batch) {
-                        finish(item.frameIndex, std::move(item.fill));
+                        if (mFlushGen.load(std::memory_order_acquire) != procGen) break;
+                        finishWithRetry(item.frameIndex, std::move(item.fill), procGen);
                     }
                     lk.lock();
-                    if (!mDecoder) {
-                        queueDrainErr = true;
+                    if (!mDecoder || mAbortWait.load(std::memory_order_acquire) || mPollStop ||
+                        mPollPaused) {
                         break;
                     }
                 }
+                C2Fence waitFence;
+                if (mCaptureConfigured && !mSurfaceAbandoned &&
+                    (!yasvara_avc_is_drc_pending(mDecoder) || queuedCaptureCountLocked() == 0)) {
+                    refillCaptureSlots(pool, &waitFence);
+                }
+                if (mSurfaceAbandoned) break;
+                const int64_t nowNs = steadyNowNs();
+                if ((nowNs - lastEagainLogNs) > 2'000'000'000LL) {
+                    lastEagainLogNs = nowNs;
+                    ALOGW("INPUT EAGAIN stall (%lld ms): capCfg=%d queued=%zu/%u pend=%zu drc=%d "
+                          "drain=%d lastFetchErr=%d fence=%d",
+                          static_cast<long long>((nowNs - eagainStartNs) / 1'000'000LL),
+                          mCaptureConfigured, queuedCaptureCountLocked(), mTargetCaptureBuffers,
+                          mPendingFrames.size(), yasvara_avc_is_drc_pending(mDecoder), mDraining,
+                          static_cast<int>(mLastFetchErr), waitFence.valid());
+                }
+                lk.unlock();
+                if (waitFence.valid()) {
+                    (void)waitFence.wait(10'000'000LL);
+                } else {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                lk.lock();
+                if (!mDecoder) {
+                    queueDrainErr = true;
+                    break;
+                }
             }
             if (qrc < 0) {
-                size_t queuedSlots = 0;
-                for (const auto& s : mCaptureSlots) {
-                    if (s.queued) ++queuedSlots;
+                const bool aborted = mAbortWait.load(std::memory_order_acquire) || mPollStop ||
+                                     mPollPaused;
+                if (!aborted) {
+                    size_t queuedSlots = 0;
+                    for (const auto& s : mCaptureSlots) {
+                        if (s.queued) ++queuedSlots;
+                    }
+                    ALOGW("yasvara_avc_queue_input failed: %d (len=%zu csd=%d eos=%d err=%d "
+                          "capCfg=%d slots=%zu/%u pend=%zu drc=%d abandoned=%d)",
+                          qrc, inLen, isCsd, isEos, queueDrainErr, mCaptureConfigured, queuedSlots,
+                          mTargetCaptureBuffers, mPendingFrames.size(),
+                          yasvara_avc_is_drc_pending(mDecoder), mSurfaceAbandoned);
                 }
-                ALOGW("yasvara_avc_queue_input failed: %d (len=%zu csd=%d eos=%d err=%d "
-                      "capCfg=%d slots=%zu/%u pend=%zu drc=%d)",
-                      qrc, inLen, isCsd, isEos, queueDrainErr, mCaptureConfigured, queuedSlots,
-                      mTargetCaptureBuffers, mPendingFrames.size(),
-                      yasvara_avc_is_drc_pending(mDecoder));
                 work->worklets.front()->output.ordinal = work->input.ordinal;
                 work->worklets.front()->output.buffers.clear();
-                // Never silently drop a compressed H.264 AU with C2_OK + FLAG_DROP_FRAME on -11:
-                // dropping an AU corrupts the H.264 DPB (h264DpbFillFrameNumGap(1201)).
-                if (queueDrainErr || (!isCsd && !isEos)) {
+                if (aborted) {
+                    work->result = C2_OK;
+                    work->worklets.front()->output.flags = C2FrameData::FLAG_DROP_FRAME;
+                } else if (queueDrainErr || (!isCsd && !isEos)) {
                     work->result = C2_CORRUPTED;
                     work->worklets.front()->output.flags = static_cast<C2FrameData::flags_t>(0);
                 } else {
@@ -575,7 +658,8 @@ public:
                             : static_cast<C2FrameData::flags_t>(0);
                 }
                 work->workletsProcessed = 1u;
-                needWakePoll = !mPendingFrames.empty() || mDraining || hasUnqueuedCaptureSlotsLocked();
+                needWakePoll = !aborted && (!mPendingFrames.empty() || mDraining ||
+                                            hasUnqueuedCaptureSlotsLocked());
             } else {
                 // Compressed AU has been copied into our V4L2 OUTPUT DMA-BUF: unmap C2ReadView.
                 // (SimpleC2Component::processQueue() clears work->input.buffers for async works;
@@ -614,7 +698,7 @@ public:
                     needWakePoll = mHasQueuedInput;
                 } else {
                     const int64_t nowNs = steadyNowNs();
-                    if (inLen > 0) {
+                    if (inLen > 0 || isEos) {
                         mPendingFrames.push_back(PendingFrame{curFrameIndex, tsUs, nowNs});
                     }
                     if (isEos) {
@@ -639,39 +723,40 @@ public:
                                 refillCaptureSlots(pool);
                             }
                         }
-                    } else if (mCaptureConfigured && !yasvara_avc_is_drc_pending(mDecoder)) {
+                    } else if (mCaptureConfigured && !yasvara_avc_is_drc_pending(mDecoder) &&
+                               !mSurfaceAbandoned) {
                         refillCaptureSlots(pool);
                     }
 
-                    // Fast non-blocking drain (or short drain on EOS); any remaining frames are
-                    // delivered asynchronously by the lock-free poll() thread as soon as HW finishes.
+                    // Fast non-blocking drain; any remaining frames (including full EOS DPB drain)
+                    // are delivered asynchronously by pollLoop() with real frameIndex matching.
                     bool sawEos = false;
                     bool sawErr = false;
-                    const int maxPass = isEos ? 40 : 4;
-                    const int timeoutMs = isEos ? 15 : 0;
-                    for (int pass = 0; pass < maxPass; ++pass) {
+                    for (int pass = 0; pass < 4; ++pass) {
                         int drained = drainHardwareLocked(work.get(), curFrameIndex, pool, completed,
-                                                          &sawEos, &sawErr, timeoutMs);
-                        if (sawErr || sawEos) break;
-                        if (!isEos && drained == 0) break;
+                                                          &sawEos, &sawErr, 0);
+                        if (sawErr || sawEos || drained == 0) break;
                     }
                     if (sawErr) {
                         work->result = C2_CORRUPTED;
                         work->workletsProcessed = 1u;
-                    } else if (isEos || sawEos) {
+                    } else if (sawEos) {
                         mDraining = false;
                         while (!mPendingFrames.empty()) {
                             uint64_t idx = mPendingFrames.front().frameIndex;
                             int64_t qns = mPendingFrames.front().queuedNs;
                             mPendingFrames.pop_front();
                             if (idx == curFrameIndex) continue;
+                            const bool isFinalPending =
+                                    mPendingFrames.empty() && work->workletsProcessed != 0u;
                             completed.push_back(CompletedWork{
-                                    idx, qns, [](const std::unique_ptr<C2Work>& w) {
+                                    idx, qns, [isFinalPending](const std::unique_ptr<C2Work>& w) {
                                         w->result = C2_OK;
                                         w->worklets.front()->output.ordinal = w->input.ordinal;
                                         w->worklets.front()->output.buffers.clear();
-                                        w->worklets.front()->output.flags =
-                                                C2FrameData::FLAG_DROP_FRAME;
+                                        w->worklets.front()->output.flags = isFinalPending
+                                                ? C2FrameData::FLAG_END_OF_STREAM
+                                                : C2FrameData::FLAG_DROP_FRAME;
                                         w->workletsProcessed = 1u;
                                     }});
                         }
@@ -682,7 +767,7 @@ public:
                             work->workletsProcessed = 1u;
                         }
                     }
-                    if (work->workletsProcessed == 0u && inLen > 0) {
+                    if (work->workletsProcessed == 0u && (inLen > 0 || isEos)) {
                         mProcessActive = true;
                         mInFlightProcessFrameIndex = curFrameIndex;
                     }
@@ -693,7 +778,8 @@ public:
         }
 
         for (auto& item : completed) {
-            finish(item.frameIndex, std::move(item.fill));
+            if (mFlushGen.load(std::memory_order_acquire) != procGen) break;
+            finishWithRetry(item.frameIndex, std::move(item.fill), procGen);
         }
         {
             std::lock_guard<std::mutex> lk(mStateMutex);
@@ -755,7 +841,7 @@ private:
                            (!mPollPaused && mDecoder != nullptr && mPool != nullptr &&
                             (!mPendingFrames.empty() || mDraining ||
                              (mHasQueuedInput && !mCaptureConfigured) ||
-                             hasUnqueuedCaptureSlotsLocked() ||
+                             (!mSurfaceAbandoned && hasUnqueuedCaptureSlotsLocked()) ||
                              yasvara_avc_has_inflight_input(mDecoder)));
                 });
                 if (mPollStop) return;
@@ -774,14 +860,16 @@ private:
             int rc = ::poll(&pfd, 1, 10);
 
             std::vector<CompletedWork> completed;
+            uint64_t batchGen = 0;
             {
                 std::lock_guard<std::mutex> lk(mStateMutex);
-                mPollInProgress = false;
                 if (mPollPaused || mPollStop) {
+                    mPollInProgress = false;
                     mPollPauseCv.notify_all();
                     if (mPollStop) return;
                     continue;
                 }
+                batchGen = mFlushGen.load(std::memory_order_acquire);
                 if (rc > 0 && mDecoder && mPool) {
                     if ((pfd.revents & (POLLOUT | POLLWRNORM)) != 0) {
                         yasvara_avc_reclaim_output(mDecoder);
@@ -820,13 +908,15 @@ private:
                             uint64_t idx = mPendingFrames.front().frameIndex;
                             int64_t qns = mPendingFrames.front().queuedNs;
                             mPendingFrames.pop_front();
+                            const bool isFinal = mPendingFrames.empty();
                             completed.push_back(CompletedWork{
-                                    idx, qns, [](const std::unique_ptr<C2Work>& w) {
+                                    idx, qns, [isFinal](const std::unique_ptr<C2Work>& w) {
                                         w->result = C2_OK;
                                         w->worklets.front()->output.ordinal = w->input.ordinal;
                                         w->worklets.front()->output.buffers.clear();
-                                        w->worklets.front()->output.flags =
-                                                C2FrameData::FLAG_END_OF_STREAM;
+                                        w->worklets.front()->output.flags = isFinal
+                                                ? C2FrameData::FLAG_END_OF_STREAM
+                                                : C2FrameData::FLAG_DROP_FRAME;
                                         w->workletsProcessed = 1u;
                                     }});
                         }
@@ -835,16 +925,46 @@ private:
                 // Only refill before finish() when completed is empty; when completed is non-empty,
                 // deliver completed GraphicBlocks via finish() FIRST, then refill below.
                 if (completed.empty() && rc >= 0 && mDecoder && mPool && mCaptureConfigured &&
-                    !yasvara_avc_is_drc_pending(mDecoder) && hasUnqueuedCaptureSlotsLocked()) {
+                    !mSurfaceAbandoned &&
+                    ((!yasvara_avc_is_drc_pending(mDecoder) && hasUnqueuedCaptureSlotsLocked()) ||
+                     (yasvara_avc_is_drc_pending(mDecoder) && queuedCaptureCountLocked() == 0))) {
                     refillCaptureSlots(mPool);
+                }
+                if (completed.empty() && !mPendingFrames.empty()) {
+                    const int64_t nowNs = steadyNowNs();
+                    const int64_t refNs = mLastOutputNs > 0 ? mLastOutputNs
+                                                            : mPendingFrames.front().queuedNs;
+                    if (refNs > 0 && (nowNs - refNs) > 2'500'000'000LL &&
+                        (nowNs - mLastStallLogNs) > 3'000'000'000LL) {
+                        mLastStallLogNs = nowNs;
+                        ALOGW("pollLoop stall (%lld ms since last frame): capCfg=%d queued=%zu/%u "
+                              "pend=%zu inflightIn=%d drc=%d drain=%d abandoned=%d lastFetchErr=%d",
+                              static_cast<long long>((nowNs - refNs) / 1'000'000LL),
+                              mCaptureConfigured, queuedCaptureCountLocked(), mTargetCaptureBuffers,
+                              mPendingFrames.size(), yasvara_avc_has_inflight_input(mDecoder),
+                              yasvara_avc_is_drc_pending(mDecoder), mDraining, mSurfaceAbandoned,
+                              static_cast<int>(mLastFetchErr));
+                    }
+                } else if (!completed.empty()) {
+                    mLastOutputNs = steadyNowNs();
+                }
+                if (completed.empty()) {
+                    mPollInProgress = false;
+                    mPollPauseCv.notify_all();
                 }
             }
 
             if (!completed.empty()) {
                 for (auto& item : completed) {
+                    if (mFlushGen.load(std::memory_order_acquire) != batchGen) {
+                        break;
+                    }
                     // Ensure process() has returned to SimpleC2Component::processQueue() so work
                     // is already registered in mPendingWork before finish() runs.
                     for (int waitPass = 0; waitPass < 10; ++waitPass) {
+                        if (mFlushGen.load(std::memory_order_acquire) != batchGen) {
+                            break;
+                        }
                         bool stillInProcess = false;
                         int64_t exitNs = 0;
                         {
@@ -864,16 +984,53 @@ private:
                         }
                         break;
                     }
-                    finish(item.frameIndex, std::move(item.fill));
+                    if (mFlushGen.load(std::memory_order_acquire) != batchGen) {
+                        break;
+                    }
+                    finishWithRetry(item.frameIndex, std::move(item.fill), batchGen);
                 }
                 // Now that completed GraphicBlocks have been handed off to CCodec/SurfaceFlinger,
-                // refill CAPTURE slots non-blockingly.
+                // refill CAPTURE slots non-blockingly and mark poll iteration complete.
                 std::lock_guard<std::mutex> lk(mStateMutex);
                 if (!mPollPaused && !mPollStop && mDecoder && mPool && mCaptureConfigured &&
-                    !yasvara_avc_is_drc_pending(mDecoder) && hasUnqueuedCaptureSlotsLocked()) {
+                    !mSurfaceAbandoned &&
+                    ((!yasvara_avc_is_drc_pending(mDecoder) && hasUnqueuedCaptureSlotsLocked()) ||
+                     (yasvara_avc_is_drc_pending(mDecoder) && queuedCaptureCountLocked() == 0))) {
                     refillCaptureSlots(mPool);
                 }
+                mPollInProgress = false;
+                mPollPauseCv.notify_all();
             }
+        }
+    }
+
+    // SimpleC2Component::processQueue() registers async work in queue->pending() only AFTER
+    // process() returns. If pollLoop() calls finish() during that window, SimpleC2Component
+    // silently skips fillWork and leaks the pending C2Work forever (causing playback freeze).
+    // Detect uninvoked fillWork and retry briefly while generation matches.
+    void finishWithRetry(uint64_t frameIndex,
+                         std::function<void(const std::unique_ptr<C2Work>&)> fill,
+                         uint64_t expectedGen) {
+        auto invoked = std::make_shared<bool>(false);
+        auto sharedFill = std::make_shared<std::function<void(const std::unique_ptr<C2Work>&)>>(
+                std::move(fill));
+        for (int attempt = 0; attempt < 25; ++attempt) {
+            if (mFlushGen.load(std::memory_order_acquire) != expectedGen) {
+                return;
+            }
+            finish(frameIndex, [invoked, sharedFill](const std::unique_ptr<C2Work>& w) {
+                *invoked = true;
+                (*sharedFill)(w);
+            });
+            if (*invoked) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (mFlushGen.load(std::memory_order_acquire) == expectedGen) {
+            ALOGW("finishWithRetry: frameIndex=%llu not found in SimpleC2Component pending queue "
+                  "after 25ms",
+                  static_cast<unsigned long long>(frameIndex));
         }
     }
 
@@ -894,6 +1051,14 @@ private:
                 mCaptureSlots[frame.slot_index].block) {
                 auto block = std::move(mCaptureSlots[frame.slot_index].block);
                 mCaptureSlots[frame.slot_index].queued = false;
+
+                if (inlineWork == nullptr && mPendingFrames.empty()) {
+                    // Orphan frame (e.g. drained after flush/EOS): release GraphicBlock
+                    // immediately instead of calling finish(0) with unknown frame index.
+                    block.reset();
+                    if ((frame.flags & 1u) != 0) *sawEos = true;
+                    return 1;
+                }
 
                 const uint32_t cropW = mInfo.crop_width > 0 ? mInfo.crop_width : mInfo.width;
                 const uint32_t cropH = mInfo.crop_height > 0 ? mInfo.crop_height : mInfo.height;
@@ -995,7 +1160,7 @@ private:
         const uint32_t cropW = std::clamp((rawW + 1u) & ~1u, 96u, 7680u);
         const uint32_t cropH = std::clamp((rawH + 1u) & ~1u, 96u, 7680u);
         C2StreamPictureSizeInfo::output size(0u, cropW, cropH);
-        const uint32_t outDelay = std::clamp<uint32_t>(mInfo.min_capture_buffers + 4, 12u, 24u);
+        const uint32_t outDelay = std::clamp<uint32_t>(mInfo.min_capture_buffers + 6, 14u, 24u);
         C2PortActualDelayTuning::output delay(outDelay);
         std::vector<std::unique_ptr<C2SettingResult>> failures;
         mIntf->config({&size, &delay}, C2_MAY_BLOCK, &failures);
@@ -1072,15 +1237,16 @@ private:
             return false;
         }
         // Keep mTargetCaptureBuffers <= outputDelay so we never steal SurfaceFlinger/ExoPlayer
-        // headroom slots from GraphicsTracker, while still holding min_capture_buffers + 2 for
-        // zero-bubble Iris3 pipelining.
+        // headroom slots from GraphicsTracker, while holding min_capture_buffers + 4 so Iris3
+        // always has writable non-RO capture slots even when the full H.264 DPB is referenced.
         const uint32_t maxAllowed =
                 std::min<uint32_t>(mIntf->outputDelay(), static_cast<uint32_t>(actual));
-        mTargetCaptureBuffers = std::clamp<uint32_t>(mInfo.min_capture_buffers + 2, 8u,
-                                                     std::max<uint32_t>(8u, maxAllowed));
+        mTargetCaptureBuffers = std::clamp<uint32_t>(mInfo.min_capture_buffers + 4, 10u,
+                                                     std::max<uint32_t>(10u, maxAllowed));
         mCaptureSlots.clear();
         mCaptureSlots.resize(static_cast<size_t>(actual));
         mCaptureConfigured = true;
+        mSurfaceAbandoned = false;
         mLoggedLinearLayout = false;
         return true;
     }
@@ -1106,8 +1272,12 @@ private:
         return pool;
     }
 
-    void refillCaptureSlots(const std::shared_ptr<C2BlockPool>& pool) {
-        if (!mDecoder || !pool || !mCaptureConfigured || mCaptureSlots.empty()) return;
+    void refillCaptureSlots(const std::shared_ptr<C2BlockPool>& pool,
+                            C2Fence* outWaitFence = nullptr) {
+        if (!mDecoder || !pool || !mCaptureConfigured || mCaptureSlots.empty() ||
+            mSurfaceAbandoned) {
+            return;
+        }
         std::shared_ptr<C2BlockPool> fetchPool = resolveNonBlockingPool(pool);
         const bool ubwc = (mInfo.pixel_format == YASVARA_AVC_FMT_QC08C_UBWC);
         // Surface/GPU mode: zero-copy QC08C UBWC via base Venus NV12 + QTI UBWC usage bit.
@@ -1121,17 +1291,16 @@ private:
                    kGrallocUsageCpuReadOften);
         const C2MemoryUsage usage = C2AndroidMemoryUsage::FromGrallocUsage(grallocUsage);
 
-        size_t queuedCount = 0;
-        for (const auto& s : mCaptureSlots) {
-            if (s.queued) ++queuedCount;
-        }
+        size_t queuedCount = queuedCaptureCountLocked();
+        const size_t targetCount =
+                yasvara_avc_is_drc_pending(mDecoder) ? 1u : mTargetCaptureBuffers;
 
         // Hold duplicate-busy blocks until end of loop so fetchGraphicBlock won't immediately
         // hand back the exact same DMA-BUF on the next iteration (QCOM allocateOutputBuffer).
         std::vector<std::shared_ptr<C2GraphicBlock>> deferredDuplicates;
         int duplicateHits = 0;
 
-        while (queuedCount < mTargetCaptureBuffers && duplicateHits < 6) {
+        while (queuedCount < targetCount && duplicateHits < 12) {
             std::shared_ptr<C2GraphicBlock> block;
             // Use the 6-arg fetchGraphicBlock(..., &fence) overload: in C2IgbaBlockPool, the
             // 5-arg overload blocks for kBlockingFetchTimeoutNs per call, whereas the 6-arg
@@ -1139,11 +1308,17 @@ private:
             C2Fence fence;
             c2_status_t err = fetchPool->fetchGraphicBlock(mInfo.width, mInfo.height, halFormat,
                                                            usage, &block, &fence);
+            mLastFetchErr = err;
             if (err != C2_OK || !block) {
-                if (err != C2_BLOCKING && err != C2_TIMED_OUT) {
+                if (err == C2_BLOCKING) {
+                    if (outWaitFence != nullptr) {
+                        *outWaitFence = fence;
+                    }
+                } else if (err != C2_TIMED_OUT) {
                     ALOGE("fetchGraphicBlock(%ux%u fmt=0x%x usage=0x%llx ubwc=%d) failed: %d",
                           mInfo.width, mInfo.height, halFormat,
                           static_cast<unsigned long long>(grallocUsage), ubwc, err);
+                    mSurfaceAbandoned = true;
                 }
                 break;
             }
@@ -1240,19 +1415,25 @@ private:
                 break;
             }
         }
-        int32_t sRc = yasvara_avc_start_capture(mDecoder);
-        if (sRc < 0) {
-            ALOGE("yasvara_avc_start_capture failed: %d", sRc);
+        if (!mSurfaceAbandoned) {
+            int32_t sRc = yasvara_avc_start_capture(mDecoder);
+            if (sRc < 0) {
+                ALOGE("yasvara_avc_start_capture failed: %d", sRc);
+            }
         }
     }
 
-    bool hasUnqueuedCaptureSlotsLocked() const {
-        if (!mCaptureConfigured || mTargetCaptureBuffers == 0) return false;
+    size_t queuedCaptureCountLocked() const {
         size_t queuedCount = 0;
         for (const auto& slot : mCaptureSlots) {
             if (slot.queued) ++queuedCount;
         }
-        return queuedCount < mTargetCaptureBuffers;
+        return queuedCount;
+    }
+
+    bool hasUnqueuedCaptureSlotsLocked() const {
+        if (!mCaptureConfigured || mTargetCaptureBuffers == 0) return false;
+        return queuedCaptureCountLocked() < mTargetCaptureBuffers;
     }
 
     std::shared_ptr<C2YasvaraAvcIntf> mIntf;
@@ -1282,6 +1463,12 @@ private:
     bool mProcessActive = false;
     uint64_t mInFlightProcessFrameIndex = 0;
     int64_t mLastProcessExitNs = 0;
+    int64_t mLastOutputNs = 0;
+    int64_t mLastStallLogNs = 0;
+    c2_status_t mLastFetchErr = C2_OK;
+    std::atomic<bool> mAbortWait{false};
+    std::atomic<uint64_t> mFlushGen{0};
+    bool mSurfaceAbandoned = false;
 };
 
 class C2YasvaraAvcFactory : public C2ComponentFactory {

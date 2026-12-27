@@ -9,6 +9,7 @@
 
 pub mod cgroup;
 pub mod net;
+pub mod procs;
 
 use std::fs;
 

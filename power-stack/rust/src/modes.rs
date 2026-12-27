@@ -283,6 +283,20 @@ impl ModeEngine {
             desired[NodeId::WaltSchedBoost as usize] = b"1";
         }
 
+        // 5b. Event-driven Hardware MPAM NoC BW dynamic boost (/config/platform_mpam/noc_bw).
+        // Idle = gear=1 (low power); UI/scroll/blur/cam = gear=3 (high); launch/game = gear=4 (veryhigh).
+        let fixed_perf = self.is_active(HintId::FixedPerformance);
+        if launch || cam_launch || game || fixed_perf {
+            desired[NodeId::NocBwCpu as usize] = b"gear=4";
+            desired[NodeId::NocBwGpu as usize] = b"gear=4";
+        } else if interaction || expensive || cam_mid || cam_high {
+            desired[NodeId::NocBwCpu as usize] = b"gear=3";
+            desired[NodeId::NocBwGpu as usize] = b"gear=3";
+        } else if cam_low {
+            desired[NodeId::NocBwCpu as usize] = b"gear=2";
+            desired[NodeId::NocBwGpu as usize] = b"gear=2";
+        }
+
         // 6. Dynamic `msm_performance` cpu_max_freq & cpu_min_freq clamped to Pentas + mi_thermal_engine!
         let mut cpu_max_buf = [0u8; 96];
         let cpu_max_req: [u32; 8] = if launch {

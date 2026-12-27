@@ -194,7 +194,8 @@ public:
             *out = -16; // EBUSY
             return Status::ok();
         }
-        const bool ok = android::base::SetProperty("sys.powerctl", "reboot");
+        sync();
+        const bool ok = android::base::SetProperty("sys.powerctl", "reboot,ota");
         *out = ok ? 0 : -1;
         return Status::ok();
     }
@@ -498,6 +499,27 @@ std::string buildEmergencyDrmText(int elapsedSec, int timeoutSec, bool holding, 
     return out;
 }
 
+bool isFsckRunning() {
+    DIR* dir = opendir("/proc");
+    if (!dir) return false;
+    bool found = false;
+    while (struct dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+        std::string commPath = std::string("/proc/") + ent->d_name + "/comm";
+        std::ifstream f(commPath);
+        if (!f) continue;
+        std::string comm;
+        std::getline(f, comm);
+        if (!comm.empty() && comm.back() == '\r') comm.pop_back();
+        if (comm.rfind("fsck.", 0) == 0 || comm == "e2fsck" || comm == "fsck") {
+            found = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return found;
+}
+
 int runBootWatchdog() {
     // Clear any stale live alert from a previous stalled boot.
     unlink("/metadata/yasvara/boot_fail/live_alert.txt");
@@ -505,15 +527,37 @@ int runBootWatchdog() {
     constexpr int kAlertStartSec = 25;
     constexpr int kDrmFallbackSec = 30;
     constexpr int kTimeoutSec = 90;
+    constexpr int kMaxFsckGraceSec = 180;
     const bool isUserdebug = android::base::GetProperty("ro.build.type", "user") != "user";
     bool drmActive = false;
+    bool fsckPauseLogged = false;
+    int fsckGraceSec = 0;
 
     int elapsed = 0;
-    for (; elapsed < kTimeoutSec; elapsed += 2) {
+    while (elapsed < kTimeoutSec) {
         if (android::base::GetProperty("sys.boot_completed", "") == "1") {
             if (drmActive) yasvara::emergencyDrmClose();
             unlink("/metadata/yasvara/boot_fail/live_alert.txt");
             return 0;
+        }
+        if (isFsckRunning() && fsckGraceSec < kMaxFsckGraceSec) {
+            if (!fsckPauseLogged) {
+                LOG(INFO) << "pasang-boot-watchdog: fsck active, pausing boot stall timer (max "
+                          << kMaxFsckGraceSec << "s grace)";
+                fsckPauseLogged = true;
+            }
+            if (drmActive) {
+                yasvara::emergencyDrmClose();
+                drmActive = false;
+            }
+            fsckGraceSec += 2;
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+            continue;
+        }
+        if (fsckPauseLogged) {
+            LOG(INFO) << "pasang-boot-watchdog: fsck finished after " << fsckGraceSec
+                      << "s grace; resuming boot stall timer at elapsed=" << elapsed << "s";
+            fsckPauseLogged = false;
         }
         const bool sfRunning =
                 android::base::GetProperty("init.svc.surfaceflinger", "") == "running";
@@ -533,6 +577,7 @@ int runBootWatchdog() {
             }
         }
         std::this_thread::sleep_for(std::chrono::seconds(2));
+        elapsed += 2;
     }
     if (android::base::GetProperty("sys.boot_completed", "") == "1") {
         if (drmActive) yasvara::emergencyDrmClose();

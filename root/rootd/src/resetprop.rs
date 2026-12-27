@@ -511,9 +511,12 @@ pub fn load_prop_file(prop_dir: &Path, file: &Path) -> io::Result<usize> {
 /// between the system view and the app view. Must stay in sync with `yasvara_hide.c`.
 const SHADOW_PROP_CONTEXTS: &[(&str, bool)] = &[
     ("u:object_r:build_prop:s0", true),
+    ("u:object_r:build_bootimage_prop:s0", true),
     ("u:object_r:build_vendor_prop:s0", true),
     ("u:object_r:build_odm_prop:s0", true),
     ("u:object_r:build_attestation_prop:s0", true),
+    ("u:object_r:default_prop:s0", false),
+    ("u:object_r:vendor_default_prop:s0", false),
     ("u:object_r:bootloader_prop:s0", false),
     ("u:object_r:system_prop:s0", false),
     ("u:object_r:shell_prop:s0", false),
@@ -558,11 +561,12 @@ fn transform_prop_entries(
     rkp_mfg: Option<&str>,
     boot_digest: Option<&str>,
     bootloader_fallback: Option<&str>,
+    incremental_fallback: Option<&str>,
 ) -> (Vec<(String, String)>, bool) {
     use yasvara_integrity_core::prop_policy::{
         boot_story_value_cstr, build_identity_story_cstr, find_boot_story, is_boot_digest_prop,
-        is_hidden_marker, is_pif_staging, is_product_manufacturer_prop, is_rkp_mfg_staging,
-        normalize_build_flavor,
+        is_eng_incremental, is_hidden_marker, is_pif_staging, is_product_manufacturer_prop,
+        is_rkp_mfg_staging, normalize_build_flavor,
     };
 
     let mut out = Vec::with_capacity(live.len());
@@ -606,6 +610,15 @@ fn transform_prop_entries(
                         if s != v.as_str() {
                             new_val = Some(s.to_string());
                         }
+                    }
+                }
+            } else if kb.len() > 26
+                && &kb[kb.len() - 26..] == b".build.version.incremental"
+                && is_eng_incremental(v.as_bytes())
+            {
+                if let Some(inc) = incremental_fallback {
+                    if !inc.is_empty() && inc != v.as_str() {
+                        new_val = Some(inc.to_string());
                     }
                 }
             } else if kb == b"ro.bootloader" && (v.is_empty() || v == "unknown") {
@@ -680,6 +693,14 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
     let boot_digest = get_prop_direct(prop_dir, contract::PROP_BOOT_DIGEST)
         .filter(|s| digest::is_canonical_hex(s.as_bytes()));
     let bootloader_fallback = stealth_on.then(|| synthesize_bootloader_fallback(prop_dir));
+    let incremental_fallback = if stealth_on {
+        get_prop_direct(prop_dir, "ro.build.fingerprint").and_then(|fp| {
+            yasvara_integrity_core::prop_policy::parse_fingerprint_segments(fp.as_bytes())
+                .and_then(|(_, _, inc)| std::str::from_utf8(inc).ok().map(String::from))
+        })
+    } else {
+        None
+    };
 
     if !stealth_on && rkp_mfg.is_none() && boot_digest.is_none() {
         let _ = fs::write(SHADOW_PROPS_SWITCH, b"0");
@@ -718,6 +739,7 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
             None,
             boot_digest.as_deref(),
             bootloader_fallback.as_deref(),
+            incremental_fallback.as_deref(),
         );
         if base_changed {
             if write_shadow_area(&base_dest, area_len, &base_entries).is_ok() {
@@ -737,6 +759,7 @@ pub fn sync_shadow_prop_areas(data_dir: &Path) {
                     Some(mfg),
                     boot_digest.as_deref(),
                     bootloader_fallback.as_deref(),
+                    incremental_fallback.as_deref(),
                 );
                 if rkp_changed {
                     if write_shadow_area(&rkp_dest, area_len, &rkp_entries).is_ok() {

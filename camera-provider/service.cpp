@@ -4,6 +4,7 @@
 #define LOG_TAG "vendor.qti.camera.provider-service_64"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -385,6 +386,93 @@ _ZN4CamX17TuningDataManager19CreateTunedModeTreeEPKc(void* self, const char* fil
         return _ZN4CamX17TuningDataManager19CreateTunedModeTreeEv(self);
     }
     return 1;
+}
+
+// Interpose `gsl_device_getname` (called via PLT by Qualcomm's `libCB.so` OpenCL backend) so
+// camera OpenCL algorithms (such as MegEngine in `libanc_single_bokeh.so`) see the physical
+// SM8735 GPU identity (`Adreno (TM) 825`, chipid `0x44030000`) instead of the DT-spoofed
+// `Adreno840` string. Without this, MegEngine hashes `device_id = 0x14204` instead of `0xca04`,
+// misses 100% of `/odm/etc/camera/sg_{seg,head}_{cache,policy}` precompiled OpenCL binaries,
+// and stalls >12–20s compiling 446+ kernels on the fly until GuardMonitor aborts the provider.
+extern "C" __attribute__((visibility("default"))) int
+gsl_device_getname(uint32_t devhandle, const void* devinfo, char* name, size_t len) {
+    using GetNameFn = int (*)(uint32_t, const void*, char*, size_t);
+    static GetNameFn realGetName = []() -> GetNameFn {
+        auto fn = reinterpret_cast<GetNameFn>(dlsym(RTLD_NEXT, "gsl_device_getname"));
+        if (fn == nullptr) {
+            if (void* gsl = dlopen("/vendor/lib64/libgsl.so", RTLD_NOW | RTLD_NOLOAD)) {
+                fn = reinterpret_cast<GetNameFn>(dlsym(gsl, "gsl_device_getname"));
+            }
+        }
+        return fn;
+    }();
+
+    if (realGetName == nullptr) {
+        return -1;
+    }
+
+    const int rc = realGetName(devhandle, devinfo, name, len);
+    if (rc == 0 && devinfo != nullptr && name != nullptr && len > 0) {
+        constexpr uint32_t kAdreno825ChipId = 0x44030000u;
+        const uint32_t chipid =
+                *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(devinfo) + 0x4);
+        if (chipid == kAdreno825ChipId && std::strstr(name, "Adreno") != nullptr) {
+            if (char* pos = std::strstr(name, "840")) {
+                pos[0] = '8';
+                pos[1] = '2';
+                pos[2] = '5';
+                static std::atomic<bool> sLogged{false};
+                if (!sLogged.exchange(true, std::memory_order_relaxed)) {
+                    ALOGI("Restored real Adreno 825 GPU name for camera OpenCL binary cache "
+                          "(chipid=0x%08x -> '%s')",
+                          chipid, name);
+                }
+            }
+        }
+    }
+    return rc;
+}
+
+// Interpose `mihal::CameraManager::getMaxRawResolution(int, float, int)` (called via PLT by
+// `libmicamera_hal_policy.so`) to prevent logical SAT Camera 3 `configureStreams` failure (-22)
+// in 2:3 / 3:2 photo aspect ratio (`1.5`). Physical Camera 2 (OV08F ultrawide) advertises
+// `3264x2040` RAW10 in `availableLimitStreamConfigurations`, so `getMaxRawResolution` picks
+// `3264x2040` (ratio 1.6, nearest to 1.5), but logical Camera 3's `availableStreamConfigurations`
+// omits `[37 3264 2040 0]`, causing `CamX::HAL3Module::CheckValidStreamConfig()` to reject it.
+// Falling back to Camera 2's full 4:3 RAW10 mode (`3264x2448`, which IS in Camera 3's stream
+// table and yields higher 3:2 crop resolution) lets SAT 2:3 configure and capture cleanly.
+extern "C" __attribute__((visibility("default"))) uint64_t
+_ZN5mihal13CameraManager19getMaxRawResolutionEifi(void* self,
+                                                 int32_t camera_id,
+                                                 float ratio,
+                                                 int32_t format) {
+    using GetMaxRawResFn = uint64_t (*)(void*, int32_t, float, int32_t);
+    static GetMaxRawResFn realGetMaxRaw = []() -> GetMaxRawResFn {
+        constexpr const char* kSym = "_ZN5mihal13CameraManager19getMaxRawResolutionEifi";
+        auto fn = reinterpret_cast<GetMaxRawResFn>(dlsym(RTLD_NEXT, kSym));
+        if (fn == nullptr) {
+            if (void* hal = dlopen("/vendor/lib64/libmicamera_hal_core.so", RTLD_NOW | RTLD_NOLOAD)) {
+                fn = reinterpret_cast<GetMaxRawResFn>(dlsym(hal, kSym));
+            }
+        }
+        return fn;
+    }();
+
+    if (realGetMaxRaw == nullptr) {
+        return 0;
+    }
+
+    const uint64_t res = realGetMaxRaw(self, camera_id, ratio, format);
+    const uint32_t width = static_cast<uint32_t>(res & 0xFFFFFFFFULL);
+    const uint32_t height = static_cast<uint32_t>(res >> 32);
+    constexpr int32_t kHalPixelFormatRaw10 = 37;
+    if (camera_id == 2 && format == kHalPixelFormatRaw10 && width == 3264u && height == 2040u) {
+        ALOGI("Adjusting Camera 2 RAW10 3264x2040 -> 3264x2448 (ratio=%.3f) for SAT Camera 3 "
+              "CheckValidStreamConfig compatibility",
+              ratio);
+        return static_cast<uint64_t>(3264u) | (static_cast<uint64_t>(2448u) << 32);
+    }
+    return res;
 }
 
 int main() {

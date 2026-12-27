@@ -61,6 +61,8 @@ constexpr const char* kNodePaths[YAS_POWER_NODE_COUNT] = {
     "/sys/kernel/msm_performance/parameters/cpu_max_freq",
     "/sys/kernel/msm_performance/parameters/cpu_min_freq",
     nullptr,  // YAS_NODE_PROP_POWERHAL_INTERACTION (system property)
+    "/config/platform_mpam/noc_bw/cpu/schemata",
+    "/config/platform_mpam/noc_bw/gpu/schemata",
 };
 
 constexpr const char* kCpuMaxPaths[4] = {

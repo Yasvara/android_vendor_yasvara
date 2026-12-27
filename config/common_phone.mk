@@ -71,8 +71,9 @@ PRODUCT_ARTIFACT_PATH_REQUIREMENT_ALLOWED_LIST += \
     system/etc/textclassifier/textclassifier.en.model \
     system/etc/textclassifier/textclassifier.universal.model
 
-# Themes & Google Sans Flex font
+# Themes & Google Sans Flex font + iOS 27 personal prebuilt variable fonts
 $(call inherit-product-if-exists, external/google-fonts/google-sans-flex/fonts.mk)
+$(call inherit-product-if-exists, vendor/yasvara/prebuilts/ios27-fonts/fonts.mk)
 
 PRODUCT_PACKAGES += \
     YasvaraBlackTheme \

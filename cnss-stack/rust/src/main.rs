@@ -100,20 +100,25 @@ const WLAN_SVC_MAX_RPS_QUEUES: usize = 6;
 const IFNAMSIZ: usize = 16;
 
 // RTNETLINK
+const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_NEWROUTE: u16 = 24;
 const RTM_DELROUTE: u16 = 25;
 const RTM_GETROUTE: u16 = 26;
 const RTM_NEWNEIGH: u16 = 28;
+const RTM_DELNEIGH: u16 = 29;
 const RTM_GETNEIGH: u16 = 30;
 const RTMGRP_LINK: u32 = 1;
 const RTMGRP_NEIGH: u32 = 4;
 const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+const IFF_RUNNING: u32 = 0x40;
 const RTA_OIF: u16 = 4;
 const RTA_GATEWAY: u16 = 5;
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
 const NUD_REACHABLE: u16 = 0x02;
 const NUD_STALE: u16 = 0x04;
+const NUD_FAILED: u16 = 0x20;
 const NUD_PERMANENT: u16 = 0x80;
 
 const WIFI_DATA_DIR: &str = "/data/vendor/wifi";
@@ -1222,6 +1227,22 @@ impl GatewayMonitor {
                 mem::size_of::<SockAddrNl>() as u32,
             )
         };
+        // Drain any non-blocking kernel netlink error/ack replies so the socket RX queue
+        // never accumulates unread messages over long uptime.
+        let mut drain_buf = [0u8; 256];
+        loop {
+            let drained = unsafe {
+                sys::recv(
+                    fd.as_raw(),
+                    drain_buf.as_mut_ptr().cast(),
+                    drain_buf.len(),
+                    0,
+                )
+            };
+            if drained <= 0 {
+                break;
+            }
+        }
         if rc >= 0 {
             self.last_sent = self.gw;
             LOG.info(&format!(
@@ -1234,6 +1255,10 @@ impl GatewayMonitor {
     }
 
     fn parse_rtnetlink(&mut self, buf: &[u8]) {
+        self.parse_rtnetlink_with(buf, Self::is_wlan_ifindex);
+    }
+
+    fn parse_rtnetlink_with<F: Fn(i32) -> bool>(&mut self, buf: &[u8], is_wlan: F) {
         let mut off = 0usize;
         while off + mem::size_of::<NlMsgHdr>() <= buf.len() {
             let nlmsg_len =
@@ -1246,7 +1271,22 @@ impl GatewayMonitor {
                 break;
             }
             let body = &buf[off + mem::size_of::<NlMsgHdr>()..off + nlmsg_len];
-            if (nlmsg_type == RTM_NEWROUTE || nlmsg_type == RTM_DELROUTE) && body.len() >= 12 {
+            if (nlmsg_type == RTM_NEWLINK || nlmsg_type == RTM_DELLINK) && body.len() >= 16 {
+                let ifindex = i32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+                let ifi_flags = u32::from_ne_bytes([body[8], body[9], body[10], body[11]]);
+                if self.gw.has_route && self.gw.ifindex == ifindex {
+                    if nlmsg_type == RTM_DELLINK {
+                        self.gw = GwState::default();
+                        self.last_sent = GwState::default();
+                    } else if (ifi_flags & IFF_RUNNING) == 0 {
+                        // Carrier dropped (disconnect / roam / NUD flap): force re-push once
+                        // the link comes back up even if the gateway IP/MAC did not change.
+                        self.last_sent = GwState::default();
+                    } else {
+                        self.maybe_push_gateway_update();
+                    }
+                }
+            } else if (nlmsg_type == RTM_NEWROUTE || nlmsg_type == RTM_DELROUTE) && body.len() >= 12 {
                 let family = body[0] as c_int;
                 let dst_len = body[1];
                 if family == AF_INET && dst_len == 0 {
@@ -1260,13 +1300,14 @@ impl GatewayMonitor {
                         }
                     }
                     if let Some(ip) = gw_ip {
-                        if Self::is_wlan_ifindex(oif) {
+                        if is_wlan(oif) {
                             if nlmsg_type == RTM_DELROUTE {
                                 if self.gw.has_route
                                     && self.gw.ifindex == oif
                                     && self.gw.ipv4_be == ip
                                 {
                                     self.gw = GwState::default();
+                                    self.last_sent = GwState::default();
                                 }
                             } else if !self.gw.has_route
                                 || self.gw.ifindex != oif
@@ -1287,11 +1328,11 @@ impl GatewayMonitor {
                         }
                     }
                 }
-            } else if nlmsg_type == RTM_NEWNEIGH && body.len() >= 12 {
+            } else if (nlmsg_type == RTM_NEWNEIGH || nlmsg_type == RTM_DELNEIGH) && body.len() >= 12 {
                 let family = body[0] as c_int;
                 let ifindex = i32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
                 let state = u16::from_ne_bytes([body[8], body[9]]);
-                if family == AF_INET && (state & (NUD_REACHABLE | NUD_STALE | NUD_PERMANENT)) != 0 {
+                if family == AF_INET {
                     let mut dst_ip = None;
                     let mut mac = None;
                     for (t, v) in NlaIter::new(&body[12..]) {
@@ -1303,12 +1344,26 @@ impl GatewayMonitor {
                             mac = Some(m);
                         }
                     }
-                    if let (Some(ip), Some(m)) = (dst_ip, mac) {
-                        self.neigh_cache.insert(ip, m);
-                        if self.gw.has_route && self.gw.ifindex == ifindex && self.gw.ipv4_be == ip {
-                            self.gw.mac = m;
-                            self.gw.has_mac = true;
-                            self.maybe_push_gateway_update();
+                    if nlmsg_type == RTM_DELNEIGH || (state & NUD_FAILED) != 0 {
+                        if let Some(ip) = dst_ip {
+                            if self.gw.has_route
+                                && self.gw.ifindex == ifindex
+                                && self.gw.ipv4_be == ip
+                            {
+                                self.last_sent = GwState::default();
+                            }
+                        }
+                    } else if (state & (NUD_REACHABLE | NUD_STALE | NUD_PERMANENT)) != 0 {
+                        if let (Some(ip), Some(m)) = (dst_ip, mac) {
+                            self.neigh_cache.insert(ip, m);
+                            if self.gw.has_route
+                                && self.gw.ifindex == ifindex
+                                && self.gw.ipv4_be == ip
+                            {
+                                self.gw.mac = m;
+                                self.gw.has_mac = true;
+                                self.maybe_push_gateway_update();
+                            }
                         }
                     }
                 }
@@ -1622,5 +1677,84 @@ mod tests {
         assert_eq!(resolve_ipc_path("qdss_trace.bin"), "/data/vendor/wlan_logs/qdss_trace.bin");
         assert_eq!(resolve_ipc_path("fw_dump.bin"), "/data/vendor/wlan_logs/fw_dump.bin");
         assert_eq!(resolve_ipc_path("wlfw_cal_00.bin"), "/data/vendor/wifi/wlfw_cal_00.bin");
+    }
+
+    #[test]
+    fn test_gateway_monitor_resets_last_sent_on_disconnect_and_nud_fail() {
+        extern "C" {
+            fn dup(fd: c_int) -> c_int;
+        }
+        let mut mon = GatewayMonitor {
+            rt_fd: OwnedFd::from_raw(unsafe { dup(0) }).unwrap(),
+            nl80211_fd: None,
+            nl80211_id: None,
+            rt_seq: 0,
+            gw: GwState {
+                ifindex: 7,
+                ipv4_be: 0x0101_A8C0,
+                mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                has_route: true,
+                has_mac: true,
+            },
+            last_sent: GwState {
+                ifindex: 7,
+                ipv4_be: 0x0101_A8C0,
+                mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                has_route: true,
+                has_mac: true,
+            },
+            neigh_cache: HashMap::new(),
+            rx_buf: Vec::new(),
+        };
+
+        let make_msg = |msg_type: u16, body: &[u8]| -> Vec<u8> {
+            let total = mem::size_of::<NlMsgHdr>() + body.len();
+            let mut pkt = vec![0u8; total];
+            let nlh = NlMsgHdr {
+                nlmsg_len: total as u32,
+                nlmsg_type: msg_type,
+                nlmsg_flags: 0,
+                nlmsg_seq: 1,
+                nlmsg_pid: 0,
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    (&nlh as *const NlMsgHdr).cast::<u8>(),
+                    pkt.as_mut_ptr(),
+                    mem::size_of::<NlMsgHdr>(),
+                );
+            }
+            pkt[mem::size_of::<NlMsgHdr>()..].copy_from_slice(body);
+            pkt
+        };
+
+        // 1. RTM_NEWLINK with carrier down (!IFF_RUNNING) clears last_sent while preserving gw.
+        let mut link_down = vec![0u8; 16];
+        link_down[4..8].copy_from_slice(&7i32.to_ne_bytes());
+        link_down[8..12].copy_from_slice(&1u32.to_ne_bytes()); // IFF_UP only, no IFF_RUNNING
+        mon.parse_rtnetlink_with(&make_msg(RTM_NEWLINK, &link_down), |idx| idx == 7);
+        assert!(mon.gw.has_route);
+        assert!(!mon.last_sent.has_route);
+
+        // 2. NUD_FAILED clears last_sent so ARP recovery re-pushes gateway params.
+        mon.last_sent = mon.gw;
+        let mut nud_fail = vec![0u8; 12];
+        nud_fail[0] = AF_INET as u8;
+        nud_fail[4..8].copy_from_slice(&7i32.to_ne_bytes());
+        nud_fail[8..10].copy_from_slice(&NUD_FAILED.to_ne_bytes());
+        nla_put(&mut nud_fail, NDA_DST, &0x0101_A8C0u32.to_ne_bytes());
+        mon.parse_rtnetlink_with(&make_msg(RTM_NEWNEIGH, &nud_fail), |idx| idx == 7);
+        assert!(!mon.last_sent.has_route);
+
+        // 3. RTM_DELROUTE clears BOTH gw and last_sent so reconnect to same AP re-pushes!
+        mon.last_sent = mon.gw;
+        let mut del_route = vec![0u8; 12];
+        del_route[0] = AF_INET as u8;
+        del_route[1] = 0; // dst_len == 0 (default route)
+        nla_put_u32(&mut del_route, RTA_OIF, 7);
+        nla_put(&mut del_route, RTA_GATEWAY, &0x0101_A8C0u32.to_ne_bytes());
+        mon.parse_rtnetlink_with(&make_msg(RTM_DELROUTE, &del_route), |idx| idx == 7);
+        assert!(!mon.gw.has_route);
+        assert!(!mon.last_sent.has_route);
     }
 }

@@ -28,6 +28,7 @@ use jejak::session::{
 };
 use life::{LifeActions, LifeMachine};
 use pantau_tap::wire::{BlurRec, FrameRec, LayerDeltaRec};
+use sampler::procs::ProcScanner;
 use sampler::{Sampler, Scratch};
 use schema::HudProfile;
 use sys::{boottime_ns, close_fd, create_sealed_memfd, munmap_region, tune_daemon_thread, RawFd};
@@ -50,6 +51,7 @@ pub enum EventKind {
 pub struct Engine {
     life: LifeMachine,
     sampler: Sampler,
+    proc_scanner: ProcScanner,
     hud: HudCompositor,
     jejak: JejakStore,
     scratch: Box<Scratch>,
@@ -59,7 +61,7 @@ pub struct Engine {
     last_actions: LifeActions,
     last_sample_ns: u64,
     is_landscape: bool,
-    json_buf: Box<[u8; 32768]>,
+    json_buf: Box<[u8; 131072]>,
 }
 
 impl Engine {
@@ -79,6 +81,7 @@ impl Engine {
         Some(Self {
             life: LifeMachine::new(),
             sampler,
+            proc_scanner: ProcScanner::new(),
             hud: HudCompositor::new(),
             jejak: JejakStore::new(),
             scratch: Box::new(Scratch::default()),
@@ -88,7 +91,7 @@ impl Engine {
             last_actions: LifeActions::default(),
             last_sample_ns: 0,
             is_landscape: false,
-            json_buf: Box::new([0u8; 32768]),
+            json_buf: Box::new([0u8; 131072]),
         })
     }
 
@@ -411,6 +414,20 @@ impl Engine {
         } else if cmd == b"snap" {
             self.ensure_fresh_snapshot();
             json::emit_snapshot(&mut self.json_buf[..], &self.work_snap)
+        } else if cmd == b"procs" {
+            let num_cores = (self.work_snap.num_cores as usize).max(1);
+            self.proc_scanner.emit_all_json(
+                num_cores,
+                &mut self.scratch.io_buf,
+                &mut self.json_buf[..],
+            )
+        } else if let Some(rest) = cmd.strip_prefix(b"proc ") {
+            let pid = parse::parse_u64(rest.trim_ascii()).unwrap_or(0) as u32;
+            self.proc_scanner.emit_detail_json(
+                pid,
+                &mut self.scratch.io_buf,
+                &mut self.json_buf[..],
+            )
         } else if let Some(rest) = cmd.strip_prefix(b"jejak") {
             self.handle_jejak_query(rest.trim_ascii())
         } else {
