@@ -30,7 +30,7 @@ pub extern "C" fn rust_eh_personality() {}
 
 use core::ffi::{c_char, c_int};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use yasvara_integrity_core::contract::{
     AID_APP_START, AID_USER_OFFSET, AID_WEBVIEW_ZYGOTE, PROP_OVERRIDE_MAX, PROP_VALUE_MAX,
@@ -41,7 +41,7 @@ use yasvara_integrity_core::prop_policy::{
     cmdline_is_collector, cmdline_is_placeholder, cmdline_is_rkp_mfg_exempt, cmdline_is_zygote,
     csv_contains_token, find_boot_story, find_collector_story_cstr, is_boot_digest_prop,
     is_eng_incremental, is_hidden_marker, is_pif_staging, is_product_manufacturer_prop,
-    is_rkp_mfg_staging, may_intercept, normalize_build_flavor, parse_fingerprint_product,
+    is_rkp_mfg_staging, normalize_build_flavor, parse_fingerprint_product,
     parse_fingerprint_segments,
     staging_for_identity_cstr, PropVerdict, ROLE_APP, ROLE_COLLECTOR, ROLE_NONE,
     ROLE_RKP_MFG_EXEMPT, ROLE_RKP_MFG_TARGET, ROLE_VENDING,
@@ -100,8 +100,8 @@ const K_FP_COMPONENTS: [&[u8]; 8] = [
 // Lock-free PID-cached ProcessRole & append-only .bss string intern pool
 // ---------------------------------------------------------------------------
 
-static CACHED_PID: AtomicI32 = AtomicI32::new(-1);
-static CACHED_ROLE: AtomicI32 = AtomicI32::new(ROLE_NONE);
+// Single-word packed `(pid << 32) | role` so hotpath reads cost 1 relaxed `ldr` (zero `ldar`).
+static CACHED_PID_ROLE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // Lock-free AreaSerial-keyed policy toggle cache (invalidates automatically on any prop write
 // or fork; bypassed when AreaSerial() == 0 so uninitialized/host mocks stay live).
@@ -110,9 +110,8 @@ const FLAG_PIF: u32 = 1 << 1;
 const FLAG_HAS_RKP_MFG: u32 = 1 << 2;
 const FLAG_PIF_EVALUATED: u32 = 1 << 3;
 
-static CACHED_FLAGS_PID: AtomicI32 = AtomicI32::new(-1);
-static CACHED_FLAGS_SERIAL: AtomicU32 = AtomicU32::new(0);
-static CACHED_FLAGS: AtomicU32 = AtomicU32::new(0);
+// Packed `(serial << 32) | (pid << 8) | flags` for PID < 2^24 (4x Linux PID_MAX_LIMIT).
+static CACHED_FLAGS_PACKED: AtomicU64 = AtomicU64::new(0);
 static CACHED_DIGEST_PID: AtomicI32 = AtomicI32::new(-1);
 static CACHED_DIGEST_SERIAL: AtomicU32 = AtomicU32::new(0);
 static CACHED_DIGEST_PTR: AtomicPtr<c_char> = AtomicPtr::new(ptr::null_mut());
@@ -134,28 +133,115 @@ static INTERN_PTRS: [AtomicPtr<u8>; MAX_INTERN_STRINGS] = {
     [NULL; MAX_INTERN_STRINGS]
 };
 
-#[inline]
+#[inline(always)]
+unsafe fn may_intercept_cstr(p: *const c_char) -> bool {
+    if p.is_null() || (p as usize) < 0x1000 {
+        return false;
+    }
+    // SAFETY: Caller guarantees valid NUL-terminated C string above low guard page.
+    // Short-circuits left-to-right so 1-2 byte strings never read past NUL.
+    let b0 = unsafe { *(p as *const u8) };
+    match b0 {
+        b'r' => unsafe { *(p.add(1) as *const u8) == b'o' && *(p.add(2) as *const u8) == b'.' },
+        b'p' => unsafe { *(p.add(1) as *const u8) == b'e' && *(p.add(2) as *const u8) == b'r' },
+        b'i' => unsafe { *(p.add(1) as *const u8) == b'n' && *(p.add(2) as *const u8) == b'i' },
+        b's' => unsafe {
+            let b1 = *(p.add(1) as *const u8);
+            (b1 == b'y' && *(p.add(2) as *const u8) == b's')
+                || (b1 == b'e' && *(p.add(2) as *const u8) == b'r')
+        },
+        b'v' => unsafe { *(p.add(1) as *const u8) == b'e' && *(p.add(2) as *const u8) == b'n' },
+        b'd' => unsafe {
+            *(p.add(1) as *const u8) == b'e' && {
+                let b2 = *(p.add(2) as *const u8);
+                b2 == b'v' || b2 == b'b'
+            }
+        },
+        b'y' => unsafe { *(p.add(1) as *const u8) == b'a' && *(p.add(2) as *const u8) == b's' },
+        _ => false,
+    }
+}
+
+/// Fast-path filter for `ro.*` properties on normal apps (`!ROLE_COLLECTOR && !ROLE_RKP_MFG_TARGET`).
+/// Returns `false` iff `bytes` (guaranteed `ro.` prefix) cannot match any hidden marker,
+/// boot story, build identity story, `.build.flavor`, or `.build.version.incremental`.
+#[inline(always)]
+fn normal_app_ro_maybe_affected(bytes: &[u8]) -> bool {
+    if bytes.len() < 5 {
+        return false;
+    }
+    let c3 = bytes[3];
+    if matches!(c3, b'b' | b'c' | b'e' | b'l' | b'm' | b's' | b'v' | b'y') {
+        return true;
+    }
+    let last = bytes[bytes.len() - 1];
+    matches!(last, b'e' | b'r' | b's' | b't') || (last == b'l' && bytes.len() > 26)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn cstr_len_neon_512(p: *const u8) -> usize {
+    use core::arch::aarch64::{
+        vceqzq_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+    let addr = p as usize;
+    let misalign = addr & 15;
+    let mut cur = (addr & !15) as *const u8;
+
+    // 16-byte aligned load never crosses a 4 KiB page boundary.
+    let v = unsafe { vld1q_u8(cur) };
+    let eq0 = unsafe { vceqzq_u8(v) };
+    let narrow = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq0)) };
+    let mask = unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(narrow)) } >> (misalign * 4);
+    if mask != 0 {
+        return (mask.trailing_zeros() >> 2) as usize;
+    }
+
+    let mut scanned = 16 - misalign;
+    cur = unsafe { cur.add(16) };
+    while scanned < 512 {
+        let v = unsafe { vld1q_u8(cur) };
+        let eq0 = unsafe { vceqzq_u8(v) };
+        let narrow = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(eq0)) };
+        let mask = unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(narrow)) };
+        if mask != 0 {
+            let n = scanned + ((mask.trailing_zeros() >> 2) as usize);
+            return if n < 512 { n } else { 512 };
+        }
+        cur = unsafe { cur.add(16) };
+        scanned += 16;
+    }
+    512
+}
+
+#[inline(always)]
 unsafe fn cstr_bytes<'a>(p: *const c_char) -> Option<&'a [u8]> {
     if p.is_null() || (p as usize) < 0x1000 {
         return None;
     }
-    let mut len = 0usize;
-    // Bounded scan to prevent runaway reads on malformed pointers.
-    while len < 512 {
-        // SAFETY: Caller guarantees valid C string pointer above low guard page.
-        if unsafe { *p.add(len) } == 0 {
-            break;
+    #[cfg(target_arch = "aarch64")]
+    let len = unsafe { cstr_len_neon_512(p as *const u8) };
+    #[cfg(not(target_arch = "aarch64"))]
+    let len = {
+        let mut n = 0usize;
+        // Bounded scan to prevent runaway reads on malformed pointers.
+        while n < 512 {
+            // SAFETY: Caller guarantees valid C string pointer above low guard page.
+            if unsafe { *p.add(n) } == 0 {
+                break;
+            }
+            n += 1;
         }
-        len += 1;
-    }
+        n
+    };
     // SAFETY: `p` is valid for `len` bytes.
     Some(unsafe { core::slice::from_raw_parts(p as *const u8, len) })
 }
 
-#[inline]
-unsafe fn copy_cstr(dst: *mut c_char, dst_size: usize, src_bytes: &[u8]) {
+#[inline(always)]
+unsafe fn copy_cstr_len(dst: *mut c_char, dst_size: usize, src_bytes: &[u8]) -> c_int {
     if dst.is_null() || dst_size == 0 {
-        return;
+        return 0;
     }
     let max_copy = dst_size - 1;
     let n = if src_bytes.len() < max_copy { src_bytes.len() } else { max_copy };
@@ -164,6 +250,12 @@ unsafe fn copy_cstr(dst: *mut c_char, dst_size: usize, src_bytes: &[u8]) {
         ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst as *mut u8, n);
         *dst.add(n) = 0;
     }
+    n as c_int
+}
+
+#[inline(always)]
+unsafe fn copy_cstr(dst: *mut c_char, dst_size: usize, src_bytes: &[u8]) {
+    let _ = unsafe { copy_cstr_len(dst, dst_size, src_bytes) };
 }
 
 #[inline]
@@ -267,28 +359,44 @@ fn is_dynamic_rkp_exempt(name: &[u8]) -> bool {
     false
 }
 
+#[inline(always)]
+fn resolve_role_with_pid(cur: i32) -> i32 {
+    let packed = CACHED_PID_ROLE.load(Ordering::Relaxed);
+    if (packed >> 32) as u32 == cur as u32 {
+        return (packed as u32) as i32;
+    }
+    resolve_process_role_and_pid_slow(cur).0
+}
+
+#[inline(always)]
 fn resolve_process_role_and_pid() -> (i32, i32) {
     // SAFETY: External libc/host syscall trampoline.
     let cur = unsafe { yasvara_bionic_getpid() };
-    if CACHED_PID.load(Ordering::Acquire) == cur {
-        return (CACHED_ROLE.load(Ordering::Relaxed), cur);
-    }
+    (resolve_role_with_pid(cur), cur)
+}
 
+#[cold]
+#[inline(never)]
+fn resolve_process_role_and_pid_slow(cur: i32) -> (i32, i32) {
     // SAFETY: External libc/host syscall trampoline.
     let app_id = unsafe { yasvara_bionic_getuid() } % AID_USER_OFFSET;
     let mut cmdline = [0u8; 256];
     if app_id < AID_APP_START {
         if cur == 1 || (app_id != 0 && app_id != AID_WEBVIEW_ZYGOTE) {
-            CACHED_ROLE.store(ROLE_NONE, Ordering::Relaxed);
-            CACHED_PID.store(cur, Ordering::Release);
+            CACHED_PID_ROLE.store(
+                ((cur as u32 as u64) << 32) | (ROLE_NONE as u32 as u64),
+                Ordering::Relaxed,
+            );
             return (ROLE_NONE, cur);
         }
         // SAFETY: `cmdline` is a valid writable stack buffer.
         if unsafe { yasvara_bionic_read_cmdline(cmdline.as_mut_ptr(), cmdline.len()) } {
             let name = slice_until_nul(&cmdline);
             if !cmdline_is_zygote(name) && !cmdline_is_placeholder(name) {
-                CACHED_ROLE.store(ROLE_NONE, Ordering::Relaxed);
-                CACHED_PID.store(cur, Ordering::Release);
+                CACHED_PID_ROLE.store(
+                    ((cur as u32 as u64) << 32) | (ROLE_NONE as u32 as u64),
+                    Ordering::Relaxed,
+                );
             }
         }
         return (ROLE_NONE, cur);
@@ -306,8 +414,10 @@ fn resolve_process_role_and_pid() -> (i32, i32) {
     if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_EXEMPT)) == 0 && is_dynamic_rkp_exempt(name) {
         role |= ROLE_RKP_MFG_EXEMPT;
     }
-    CACHED_ROLE.store(role, Ordering::Relaxed);
-    CACHED_PID.store(cur, Ordering::Release);
+    CACHED_PID_ROLE.store(
+        ((cur as u32 as u64) << 32) | (role as u32 as u64),
+        Ordering::Relaxed,
+    );
     (role, cur)
 }
 
@@ -358,25 +468,44 @@ fn compute_policy_flags(include_pif: bool) -> u32 {
     bits
 }
 
-#[inline]
+#[inline(always)]
+fn cached_policy_flags_with_serial(cur_pid: i32, serial: u32, need_pif: bool) -> u32 {
+    let pid_u = cur_pid as u32;
+    if serial != 0 && pid_u < (1 << 24) {
+        let key = ((serial as u64) << 24) | (pid_u as u64);
+        let packed = CACHED_FLAGS_PACKED.load(Ordering::Relaxed);
+        if (packed >> 8) == key {
+            let cached = (packed & 0xff) as u32;
+            if !need_pif || (cached & FLAG_PIF_EVALUATED) != 0 {
+                return cached;
+            }
+        }
+        return cached_policy_flags_slow(serial, pid_u, need_pif);
+    }
+    compute_policy_flags_cold(need_pif)
+}
+
+#[inline(always)]
 fn cached_policy_flags(cur_pid: i32, need_pif: bool) -> u32 {
     // SAFETY: External libc/host trampoline returning atomic global property serial.
     let serial = unsafe { yasvara_prop_area_serial() };
-    if serial == 0 {
-        return compute_policy_flags(need_pif);
-    }
-    if CACHED_FLAGS_SERIAL.load(Ordering::Acquire) == serial
-        && CACHED_FLAGS_PID.load(Ordering::Relaxed) == cur_pid
-    {
-        let cached = CACHED_FLAGS.load(Ordering::Relaxed);
-        if !need_pif || (cached & FLAG_PIF_EVALUATED) != 0 {
-            return cached;
-        }
-    }
+    cached_policy_flags_with_serial(cur_pid, serial, need_pif)
+}
+
+#[cold]
+#[inline(never)]
+fn compute_policy_flags_cold(need_pif: bool) -> u32 {
+    compute_policy_flags(need_pif)
+}
+
+#[cold]
+#[inline(never)]
+fn cached_policy_flags_slow(serial: u32, pid_u: u32, need_pif: bool) -> u32 {
     let flags = compute_policy_flags(need_pif);
-    CACHED_FLAGS.store(flags, Ordering::Relaxed);
-    CACHED_FLAGS_PID.store(cur_pid, Ordering::Relaxed);
-    CACHED_FLAGS_SERIAL.store(serial, Ordering::Release);
+    CACHED_FLAGS_PACKED.store(
+        ((serial as u64) << 32) | ((pid_u as u64) << 8) | ((flags & 0xff) as u64),
+        Ordering::Relaxed,
+    );
     flags
 }
 
@@ -757,31 +886,51 @@ pub extern "C" fn yasvara_prop_is_non_collector_app_process() -> bool {
     (resolve_process_role_and_pid().0 & (ROLE_APP | ROLE_COLLECTOR)) == ROLE_APP
 }
 
+/// Leaf-hotpath hide check taking `(cur_pid, area_serial)` directly from Bionic so the common
+/// path executes zero cross-TU `bl` calls and zero stack frame spills.
+///
+/// # Safety
+/// `name` may be null or a valid C string.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_prop_should_hide_fast(
+    name: *const c_char,
+    cur_pid: c_int,
+    area_serial: u32,
+) -> bool {
+    let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
+        return false;
+    };
+    if bytes.is_empty() {
+        return false;
+    }
+    let role = resolve_role_with_pid(cur_pid);
+    if (role & ROLE_APP) == 0 {
+        return false;
+    }
+    if bytes[0] == b'p' {
+        if is_pif_staging(bytes) {
+            return (role & ROLE_COLLECTOR) == 0;
+        }
+        if is_rkp_mfg_staging(bytes) {
+            return true;
+        }
+    }
+    if !is_hidden_marker(bytes) {
+        return false;
+    }
+    (cached_policy_flags_with_serial(cur_pid, area_serial, false) & FLAG_STEALTH) != 0
+}
+
 /// # Safety
 /// `name` may be null or a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn yasvara_prop_should_hide(name: *const c_char) -> bool {
-    // SAFETY: Checked inside `cstr_bytes`.
-    let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
-        return false;
-    };
-    if !may_intercept(bytes) {
+    if !unsafe { may_intercept_cstr(name) } {
         return false;
     }
-    let (role, pid) = resolve_process_role_and_pid();
-    if (role & ROLE_APP) == 0 {
-        return false;
-    }
-    if is_pif_staging(bytes) {
-        return (role & ROLE_COLLECTOR) == 0;
-    }
-    if is_rkp_mfg_staging(bytes) {
-        return true;
-    }
-    if (cached_policy_flags(pid, false) & FLAG_STEALTH) == 0 {
-        return false;
-    }
-    is_hidden_marker(bytes)
+    let cur_pid = unsafe { yasvara_bionic_getpid() };
+    let area_serial = unsafe { yasvara_prop_area_serial() };
+    unsafe { yasvara_prop_should_hide_fast(name, cur_pid, area_serial) }
 }
 
 /// # Safety
@@ -793,17 +942,14 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
     buffer: *mut c_char,
     value: *mut *const c_char,
 ) -> PropVerdict {
-    if value.is_null() {
+    if value.is_null() || !unsafe { may_intercept_cstr(name) } {
         return PropVerdict::Real;
     }
-    // SAFETY: Checked inside `cstr_bytes`.
+    // SAFETY: Checked inside `may_intercept_cstr` & `cstr_bytes`.
     let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
         return PropVerdict::Real;
     };
-    if !may_intercept(bytes) {
-        return PropVerdict::Real;
-    }
-    if is_boot_digest_prop(bytes) {
+    if bytes[0] == b'r' && is_boot_digest_prop(bytes) {
         let digest_ptr = canonical_boot_digest_ptr();
         // SAFETY: `value` checked non-null above.
         unsafe { *value = digest_ptr };
@@ -813,13 +959,62 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
     if (role & ROLE_APP) == 0 {
         return PropVerdict::Real;
     }
-    if is_pif_staging(bytes) {
-        return if (role & ROLE_COLLECTOR) != 0 { PropVerdict::Real } else { PropVerdict::Hidden };
+    if bytes[0] == b'p' {
+        if is_pif_staging(bytes) {
+            return if (role & ROLE_COLLECTOR) != 0 { PropVerdict::Real } else { PropVerdict::Hidden };
+        }
+        if is_rkp_mfg_staging(bytes) {
+            return PropVerdict::Hidden;
+        }
     }
-    if is_rkp_mfg_staging(bytes) {
-        return PropVerdict::Hidden;
+    let is_ro = bytes[0] == b'r';
+    if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_TARGET)) == 0 {
+        if is_ro && !normal_app_ro_maybe_affected(bytes) {
+            return PropVerdict::RealAppRo;
+        }
+        if is_hidden_marker(bytes) {
+            if (cached_policy_flags(pid, false) & FLAG_STEALTH) != 0 {
+                return PropVerdict::Hidden;
+            }
+            return if is_ro { PropVerdict::RealAppRo } else { PropVerdict::Real };
+        }
+        if let Some(idx) = find_boot_story(bytes) {
+            if (cached_policy_flags(pid, false) & FLAG_STEALTH) != 0 {
+                if let Some(cstr) = boot_story_value_cstr(idx) {
+                    unsafe { *value = cstr.as_ptr() as *const c_char };
+                    return PropVerdict::Overridden;
+                }
+            }
+            return if is_ro { PropVerdict::RealAppRo } else { PropVerdict::Real };
+        }
+        if !is_ro {
+            return PropVerdict::Real;
+        }
+        if let Some(cstr) = build_identity_story_cstr(bytes) {
+            if (cached_policy_flags(pid, false) & FLAG_STEALTH) != 0 {
+                unsafe { *value = cstr.as_ptr() as *const c_char };
+                return PropVerdict::Overridden;
+            }
+            return PropVerdict::RealAppRo;
+        }
+        let is_flavor = bytes.len() > 13 && &bytes[bytes.len() - 13..] == b".build.flavor";
+        let is_inc = !is_flavor
+            && bytes.len() > 26
+            && &bytes[bytes.len() - 26..] == b".build.version.incremental";
+        if !is_flavor && !is_inc {
+            return PropVerdict::RealAppRo;
+        }
+        let flags = cached_policy_flags(pid, false);
+        if (flags & FLAG_STEALTH) != 0 {
+            let v = unsafe { story_override(role, flags, bytes, name, buffer, PROP_OVERRIDE_MAX, true) };
+            if !v.is_null() {
+                unsafe { *value = v };
+                return PropVerdict::Overridden;
+            }
+        }
+        return PropVerdict::RealAppRo;
     }
-    let is_ro = bytes.len() >= 3 && &bytes[..3] == b"ro.";
+
     let flags = cached_policy_flags(pid, (role & ROLE_COLLECTOR) != 0);
     if (flags & FLAG_STEALTH) != 0 {
         if is_hidden_marker(bytes) {
@@ -844,6 +1039,177 @@ pub unsafe extern "C" fn yasvara_prop_resolve(
     if is_ro { PropVerdict::RealAppRo } else { PropVerdict::Real }
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn spoof_boot_digest_slow(value: *mut c_char) -> c_int {
+    let digest_ptr = canonical_boot_digest_ptr();
+    let Some(digest_bytes) = (unsafe { cstr_bytes(digest_ptr) }) else {
+        return -1;
+    };
+    if digest_bytes.len() >= PROP_VALUE_MAX {
+        unsafe { *value = 0 };
+        return 0;
+    }
+    unsafe { copy_cstr_len(value, PROP_VALUE_MAX, digest_bytes) }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn spoof_dynamic_slow(
+    role: i32,
+    pid: i32,
+    area_serial: u32,
+    bytes: &[u8],
+    name: *const c_char,
+    value: *mut c_char,
+) -> c_int {
+    if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_TARGET)) == 0 {
+        let is_flavor = bytes.len() > 13 && &bytes[bytes.len() - 13..] == b".build.flavor";
+        let is_inc = !is_flavor
+            && bytes.len() > 26
+            && &bytes[bytes.len() - 26..] == b".build.version.incremental";
+        if !is_flavor && !is_inc {
+            return -1;
+        }
+        let flags = cached_policy_flags_with_serial(pid, area_serial, false);
+        if (flags & FLAG_STEALTH) == 0 {
+            return -1;
+        }
+        let v = unsafe { story_override(role, flags, bytes, name, value, PROP_VALUE_MAX, false) };
+        if v.is_null() {
+            return -1;
+        }
+        if v != value as *const c_char {
+            if let Some(vb) = unsafe { cstr_bytes(v) } {
+                return unsafe { copy_cstr_len(value, PROP_VALUE_MAX, vb) };
+            }
+            return 0;
+        }
+        return unsafe { cstr_bytes(value as *const c_char) }.map_or(0, |b| b.len() as c_int);
+    }
+
+    let flags = cached_policy_flags_with_serial(pid, area_serial, (role & ROLE_COLLECTOR) != 0);
+    if (flags & FLAG_STEALTH) == 0 {
+        let v =
+            unsafe { rkp_manufacturer_override(role, flags, bytes, value, PROP_VALUE_MAX, false) };
+        if v.is_null() {
+            return -1;
+        }
+        if v != value as *const c_char {
+            if let Some(vb) = unsafe { cstr_bytes(v) } {
+                return unsafe { copy_cstr_len(value, PROP_VALUE_MAX, vb) };
+            }
+            return 0;
+        }
+        return unsafe { cstr_bytes(value as *const c_char) }.map_or(0, |b| b.len() as c_int);
+    }
+    if is_hidden_marker(bytes) {
+        unsafe { *value = 0 };
+        return 0;
+    }
+    let v = unsafe { story_override(role, flags, bytes, name, value, PROP_VALUE_MAX, false) };
+    if v.is_null() {
+        return -1;
+    }
+    if v != value as *const c_char {
+        if let Some(vb) = unsafe { cstr_bytes(v) } {
+            return unsafe { copy_cstr_len(value, PROP_VALUE_MAX, vb) };
+        }
+        return 0;
+    }
+    unsafe { cstr_bytes(value as *const c_char) }.map_or(0, |b| b.len() as c_int)
+}
+
+/// Leaf-hotpath spoof resolver taking `(cur_pid, area_serial)` directly from Bionic so the common
+/// path executes zero cross-TU `bl` calls, zero `ldar`, and enables LLVM shrink-wrapping.
+/// Returns `-1` if not spoofed, or `>= 0` exact byte length written into `value`.
+///
+/// # Safety
+/// `name` may be null or a valid C string; `value` must have `PROP_VALUE_MAX` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_prop_should_spoof_fast(
+    name: *const c_char,
+    value: *mut c_char,
+    cur_pid: c_int,
+    area_serial: u32,
+) -> c_int {
+    if value.is_null() {
+        return -1;
+    }
+    // SAFETY: `cstr_bytes` validates non-null pointer above low guard page.
+    let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
+        return -1;
+    };
+    if bytes.is_empty() {
+        return -1;
+    }
+    if bytes[0] == b'r' && is_boot_digest_prop(bytes) {
+        return unsafe { spoof_boot_digest_slow(value) };
+    }
+    let role = resolve_role_with_pid(cur_pid);
+    if (role & ROLE_APP) == 0 {
+        return -1;
+    }
+    if bytes[0] == b'p' {
+        if is_pif_staging(bytes) {
+            if (role & ROLE_COLLECTOR) != 0 {
+                return -1;
+            }
+            unsafe { *value = 0 };
+            return 0;
+        }
+        if is_rkp_mfg_staging(bytes) {
+            unsafe { *value = 0 };
+            return 0;
+        }
+    }
+    if (role & (ROLE_COLLECTOR | ROLE_RKP_MFG_TARGET)) == 0 {
+        let is_ro = bytes[0] == b'r';
+        if is_ro && !normal_app_ro_maybe_affected(bytes) {
+            return -1;
+        }
+        if is_hidden_marker(bytes) {
+            if (cached_policy_flags_with_serial(cur_pid, area_serial, false) & FLAG_STEALTH) != 0 {
+                unsafe { *value = 0 };
+                return 0;
+            }
+            return -1;
+        }
+        if let Some(idx) = find_boot_story(bytes) {
+            if (cached_policy_flags_with_serial(cur_pid, area_serial, false) & FLAG_STEALTH) != 0 {
+                if let Some(cstr) = boot_story_value_cstr(idx) {
+                    return unsafe { copy_cstr_len(value, PROP_VALUE_MAX, &cstr[..cstr.len() - 1]) };
+                }
+            }
+            return -1;
+        }
+        if !is_ro {
+            return -1;
+        }
+        if let Some(cstr) = build_identity_story_cstr(bytes) {
+            if (cached_policy_flags_with_serial(cur_pid, area_serial, false) & FLAG_STEALTH) != 0 {
+                return unsafe { copy_cstr_len(value, PROP_VALUE_MAX, &cstr[..cstr.len() - 1]) };
+            }
+            return -1;
+        }
+    }
+    unsafe { spoof_dynamic_slow(role, cur_pid, area_serial, bytes, name, value) }
+}
+
+/// Fast-path spoof resolver returning `-1` if not spoofed, or `>= 0` exact byte length written.
+///
+/// # Safety
+/// `name` may be null or a valid C string; `value` must have `PROP_VALUE_MAX` bytes when non-null.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_prop_should_spoof_len(
+    name: *const c_char,
+    value: *mut c_char,
+) -> c_int {
+    let cur_pid = unsafe { yasvara_bionic_getpid() };
+    let area_serial = unsafe { yasvara_prop_area_serial() };
+    unsafe { yasvara_prop_should_spoof_fast(name, value, cur_pid, area_serial) }
+}
+
 /// # Safety
 /// `name` may be null or a valid C string; `value` must have `PROP_VALUE_MAX` bytes when non-null.
 #[no_mangle]
@@ -851,99 +1217,34 @@ pub unsafe extern "C" fn yasvara_prop_should_spoof(
     name: *const c_char,
     value: *mut c_char,
 ) -> bool {
-    if value.is_null() {
+    if !unsafe { may_intercept_cstr(name) } {
         return false;
     }
-    // SAFETY: Checked inside `cstr_bytes`.
-    let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
-        return false;
-    };
-    if !may_intercept(bytes) {
-        return false;
-    }
-    if is_boot_digest_prop(bytes) {
-        let digest_ptr = canonical_boot_digest_ptr();
-        let Some(digest_bytes) = (unsafe { cstr_bytes(digest_ptr) }) else {
-            return false;
-        };
-        if digest_bytes.len() >= PROP_VALUE_MAX {
-            // Never silently truncate SHA-512 (128 chars) into legacy 92-byte buffers.
-            // SAFETY: `value` is non-null with `PROP_VALUE_MAX` capacity.
-            unsafe { *value = 0 };
-        } else {
-            // SAFETY: `value` has `PROP_VALUE_MAX` capacity.
-            unsafe { copy_cstr(value, PROP_VALUE_MAX, digest_bytes) };
-        }
-        return true;
-    }
-    let (role, pid) = resolve_process_role_and_pid();
-    if (role & ROLE_APP) == 0 {
-        return false;
-    }
-    if is_pif_staging(bytes) {
-        if (role & ROLE_COLLECTOR) != 0 {
-            return false;
-        }
-        // SAFETY: `value` is non-null.
-        unsafe { *value = 0 };
-        return true;
-    }
-    if is_rkp_mfg_staging(bytes) {
-        // SAFETY: `value` is non-null.
-        unsafe { *value = 0 };
-        return true;
-    }
-    let flags = cached_policy_flags(pid, (role & ROLE_COLLECTOR) != 0);
-    if (flags & FLAG_STEALTH) == 0 {
-        // SAFETY: `value` has `PROP_VALUE_MAX` bytes.
-        let v = unsafe { rkp_manufacturer_override(role, flags, bytes, value, PROP_VALUE_MAX, false) };
-        if v.is_null() {
-            return false;
-        }
-        if v != value as *const c_char {
-            if let Some(vb) = unsafe { cstr_bytes(v) } {
-                unsafe { copy_cstr(value, PROP_VALUE_MAX, vb) };
-            }
-        }
-        return true;
-    }
-    if is_hidden_marker(bytes) {
-        // SAFETY: `value` is non-null.
-        unsafe { *value = 0 };
-        return true;
-    }
-    // SAFETY: `value` has `PROP_VALUE_MAX` bytes.
-    let v = unsafe { story_override(role, flags, bytes, name, value, PROP_VALUE_MAX, false) };
-    if v.is_null() {
-        return false;
-    }
-    if v != value as *const c_char {
-        if let Some(vb) = unsafe { cstr_bytes(v) } {
-            unsafe { copy_cstr(value, PROP_VALUE_MAX, vb) };
-        }
-    }
-    true
+    unsafe { yasvara_prop_should_spoof_len(name, value) >= 0 }
 }
 
 /// # Safety
 /// `name` may be null or a valid C string.
 #[no_mangle]
 pub unsafe extern "C" fn yasvara_prop_synth_absent_index(name: *const c_char) -> c_int {
-    // SAFETY: Checked inside `cstr_bytes`.
+    if !unsafe { may_intercept_cstr(name) } {
+        return -1;
+    }
+    // SAFETY: Checked inside `may_intercept_cstr` & `cstr_bytes`.
     let Some(bytes) = (unsafe { cstr_bytes(name) }) else {
         return -1;
     };
-    if !may_intercept(bytes) {
-        return -1;
-    }
     let (role, pid) = resolve_process_role_and_pid();
-    if (role & ROLE_APP) == 0 || (cached_policy_flags(pid, false) & FLAG_STEALTH) == 0 {
+    if (role & ROLE_APP) == 0 {
         return -1;
     }
-    match find_boot_story(bytes) {
-        Some(idx) => idx as c_int,
-        None => -1,
+    let Some(idx) = find_boot_story(bytes) else {
+        return -1;
+    };
+    if (cached_policy_flags(pid, false) & FLAG_STEALTH) == 0 {
+        return -1;
     }
+    idx as c_int
 }
 
 /// # Safety
