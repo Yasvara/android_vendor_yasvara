@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <thread>
 #include <vector>
@@ -318,8 +319,9 @@ void TestRealOnyxIniConfigs() {
     CHECK(tm.dims.hal_snode_num == 57);
     CHECK(tm.dims.hal_nnode_num == 156);
     CHECK(tm.point_filter_small_thd == 450);
-    CHECK(tm.ic_rate_normal == 120 && tm.ic_rate_game == 240 &&
-          tm.rate_game == 480 && tm.ic_rate_vsync == 60);
+    CHECK(tm.ic_rate_normal == 240 && tm.rate_normal == 240 &&
+          tm.ic_rate_game == 240 && tm.rate_game == 240 &&
+          tm.rate_game_super == 480 && tm.ic_rate_vsync == 240);
 
     // CSOT panel config (project_vendor_id = 5, point_filter_small_thd = 400)
     thp::hal::ThpConfigTree csot_tree;
@@ -440,16 +442,25 @@ void TestReportRateAndHotAreaAndAbi() {
 
     ctrl.SetVsyncState(true, 5);
     ctrl.SetDisplayFps(60);
-    CHECK(sent_ic == 60 && sent_thp == 68);
+    CHECK(sent_ic == 240 && sent_thp == 240);
 
     ctrl.SetGameMode(true);
+    CHECK(sent_ic == 240 && sent_thp == 240);
+
+    // Explicit opt-in super report lifts THP rate to 480 Hz while keeping IC locked at 240 Hz.
+    ctrl.SetSuperReport(true);
     CHECK(sent_ic == 240 && sent_thp == 480);
 
-    ctrl.SetForceHighRate(true);
+    // Exiting game mode resets super report back to pure 240 Hz (1x).
+    ctrl.SetGameMode(false);
+    CHECK(sent_ic == 240 && sent_thp == 240);
+
+    ctrl.SetPowerSave(true);
+    ctrl.SetCameraRateMode(0x101);
     CHECK(sent_ic == 240 && sent_thp == 240);
 
     ctrl.Reset();
-    CHECK(sent_ic == 120 && sent_thp == 120);
+    CHECK(sent_ic == 240 && sent_thp == 240);
 
     // HotAreaStrategy Mode 1 JSON + glove pause/recover
     thp::hal::HotAreaStrategy hot;
@@ -1085,6 +1096,46 @@ void TestShmSinkLifecycleAndUrgentWake() {
     wakes = 0;
     CHECK(::read(efd, &wakes, sizeof(wakes)) == static_cast<ssize_t>(sizeof(wakes)));
     CHECK(wakes >= 1ULL);
+
+    // 4b. Verify mult > 1 paced sub-steps remain strictly monotonic and never
+    //     overtake the next hardware frame's capture_ts_ns (zero inversion / dt > 0).
+    // Sleep 10 ms so synthetic capture_ts_ns timestamps are strictly after Step 4's
+    // wall-clock timestamp while still in the past relative to current CLOCK_MONOTONIC.
+    ::usleep(10000);
+    struct timespec mono_ts {};
+    CHECK(::clock_gettime(CLOCK_MONOTONIC, &mono_ts) == 0);
+    const uint64_t t_now =
+        static_cast<uint64_t>(mono_ts.tv_sec) * 1000000000ULL +
+        static_cast<uint64_t>(mono_ts.tv_nsec);
+    const uint64_t t_frame1 = (t_now > 6000000ULL) ? (t_now - 6000000ULL) : t_now;
+    const uint64_t t_frame2 = t_frame1 + 4166667ULL;  // next 240 Hz hardware frame
+    drv.SetShmTargetRateHz(960u);
+    hal_report_piont_t m_hw1 = down0;
+    m_hw1.finger.point_action = ACTION_DOWN;
+    m_hw1.finger.x = 600;
+    CHECK(drv.CommitShmPoints(&m_hw1, 1, t_frame1) == 0);
+    const uint64_t ts_s0 = ring->slots[4].ts_ns;
+    CHECK(ts_s0 == t_frame1);
+    CHECK(ring->slots[4].sub_step == 0u);
+
+    m_hw1.finger.point_action = ACTION_MOVE;
+    uint64_t prev_ts = ts_s0;
+    for (int sub = 1; sub <= 3; ++sub) {
+        m_hw1.finger.x = 600 + sub * 10;
+        CHECK(drv.CommitShmPoints(&m_hw1, 1, t_frame1) == 0);
+        const uint64_t ts_sub = ring->slots[4 + sub].ts_ns;
+        CHECK(ts_sub > prev_ts);
+        CHECK(ts_sub < t_frame2);
+        CHECK(ring->slots[4 + sub].sub_step == static_cast<uint16_t>(sub));
+        prev_ts = ts_sub;
+    }
+    // Next hardware frame arrives at t_frame2: exact capture_ts_ns preserved, zero dt=0!
+    m_hw1.finger.x = 640;
+    CHECK(drv.CommitShmPoints(&m_hw1, 1, t_frame2) == 0);
+    const uint64_t ts_hw2 = ring->slots[8].ts_ns;
+    CHECK(ts_hw2 == t_frame2);
+    CHECK(ts_hw2 > prev_ts);
+    CHECK(ring->slots[8].sub_step == 0u);
 
     // 5. Detach -> consumer_attached == 0, V1 evdev resumes cleanly.
     drv.DetachShmConsumer();

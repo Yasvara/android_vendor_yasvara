@@ -538,14 +538,14 @@ struct HalConfigParams {
     int32_t big_little_convert = 0;
     int32_t cpu_mask = 0xE;
 
-    int32_t ic_rate_normal = 120;
-    int32_t rate_normal = 120;
+    int32_t ic_rate_normal = 240;
+    int32_t rate_normal = 240;
     int32_t ic_rate_game = 240;
-    int32_t rate_game = 480;
+    int32_t rate_game = 240;
     int32_t ic_rate_game_super = 240;
     int32_t rate_game_super = 480;
-    int32_t ic_rate_vsync = 60;
-    int32_t rate_vsync = 60;
+    int32_t ic_rate_vsync = 240;
+    int32_t rate_vsync = 240;
     int32_t dynamic_fps_report = 0;
     int32_t low_fps_limit = 70;
     int32_t use_report_timer = 1;
@@ -553,7 +553,7 @@ struct HalConfigParams {
 
     int32_t idle_normal = 500;
     int32_t idle_glove = 2000;
-    int32_t idle_game = 10000;
+    int32_t idle_game = 500;
     int32_t doze_time_game_performance = 20000;
 
     int32_t game_idle_thd = 1;
@@ -603,8 +603,8 @@ std::string MakeVendorOverlayFilename(std::string_view cfg_name);
 uint32_t EncodeXiaomiIoctl(uint32_t cmd, int size, int dir);
 
 struct ReportRateState {
-    int32_t ic_rate = 120;
-    int32_t thp_rate = 120;
+    int32_t ic_rate = 240;
+    int32_t thp_rate = 240;
     bool game_mode = false;
     bool super_report = false;
     bool power_save = false;
@@ -633,14 +633,19 @@ public:
     void SetDisplayFps(int32_t fps);
     void SetVsyncState(bool active, int32_t state = 5);
     void Reset();
+    void RetryIfFailed();
 
     ReportRateState EvaluateAndApply();
     const ReportRateState& state() const { return state_; }
+    bool last_send_failed() const { return last_send_failed_; }
 
 private:
     HalConfigParams cfg_{};
     ReportRateState state_{};
     SendRateFn sender_{};
+    int32_t last_sent_ic_rate_ = 0;
+    int32_t last_sent_thp_rate_ = 0;
+    bool last_send_failed_ = false;
 };
 
 // Manages mmap Area 4 (4096 B = 73 x hal_report_piont_t) with atomic commit,
@@ -793,7 +798,7 @@ public:
     ThpShmSink(const ThpShmSink&) = delete;
     ThpShmSink& operator=(const ThpShmSink&) = delete;
 
-    bool Init(uint32_t max_x, uint32_t max_y, uint32_t initial_rate_hz = 120u);
+    bool Init(uint32_t max_x, uint32_t max_y, uint32_t initial_rate_hz = 240u);
     void Close();
 
     int Attach(int* out_memfd, int* out_efd, uint32_t* out_ring_bytes,
@@ -839,12 +844,13 @@ private:
     uint32_t max_x_ = 0;
     uint32_t max_y_ = 0;
     uint32_t generation_ = 0;
-    std::atomic<uint32_t> target_rate_hz_{120u};
+    std::atomic<uint32_t> target_rate_hz_{240u};
     std::atomic<uint32_t> active_profile_{0u};
     int32_t tracking_ids_[kMaxFingerSlots]{-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
     int32_t next_tracking_id_ = 100;
     uint64_t last_capture_ts_ns_ = 0;
     uint64_t last_pushed_ts_ns_ = 0;
+    uint32_t substep_idx_ = 0;
 };
 
 // /dev/xiaomi-touch ioctl + mmap Areas 1..4 manager.

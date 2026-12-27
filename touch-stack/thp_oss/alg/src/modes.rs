@@ -89,17 +89,11 @@ impl ModeResult {
 }
 
 #[inline]
-fn update_idle_timers(cfg: &mut AlgConfig, active: bool) {
-    if !active {
-        cfg.idle_time_ms = 500;
-        cfg.idle_baseline_time_ms = 400;
-    } else if cfg.game_perf_mode {
-        cfg.idle_time_ms = 20_000;
-        cfg.idle_baseline_time_ms = 900;
-    } else {
-        cfg.idle_time_ms = 10_000;
-        cfg.idle_baseline_time_ms = 9_500;
-    }
+fn update_idle_timers(cfg: &mut AlgConfig, _active: bool) {
+    // Unified 500 ms auto-idle across both daily UI and games so Novatek op_mode=2
+    // always parks cleanly when no finger is touching.
+    cfg.idle_time_ms = 500;
+    cfg.idle_baseline_time_ms = 400;
 }
 
 /// Returns `true` when `mode` is owned by the userspace THP ALG module so
@@ -158,10 +152,15 @@ pub const fn is_alg_get_only_mode(mode: i32) -> bool {
 
 /// Validates `(mode, value)` and returns `Ok(forward_to_ic)` or `Err(-22)` (`-EINVAL`)
 /// without requiring mutable access to `AlgConfig`.
+///
+/// Under the Unified Pure-Hardware 1:1 architecture, only physical hardware UX controls
+/// (`MODE_FOD_ENABLE`) forward directly to the kernel from AIDL; `MODE_GAME_MODE (0)` and
+/// `MODE_REPORT_RATE_HZ (1011)` never forward to the kernel IC so external callers cannot
+/// downclock the 240 Hz scan rate or stall `ts->lock`.
 #[inline]
 pub const fn validate_and_forward(mode: i32, value: i32) -> Result<bool, i32> {
     match mode {
-        MODE_GAME_MODE | MODE_FOD_ENABLE | MODE_REPORT_RATE_HZ => Ok(true),
+        MODE_FOD_ENABLE => Ok(true),
         MODE_YAS_INTERP_TARGET_HZ => match value {
             0 | 240 | 480 | 720 | 960 | 1000 | 1920 | 3840 | 7680 | 15360 => Ok(false),
             _ => Err(-22),
@@ -182,8 +181,6 @@ pub fn alg_receive_common_data(
     mode: i32,
     value: i32,
 ) -> ModeResult {
-    let step_div = (cfg.game_mode_step_num - 1).max(1);
-
     match mode {
         MODE_GAME_MODE => {
             let on = value != 0;
@@ -199,13 +196,13 @@ pub fn alg_receive_common_data(
                 }
             }
             update_idle_timers(cfg, on);
-            cfg.vsync_active = !on && cfg.vsync_report_enable;
-            cfg.ic_report_rate_hz = if on { 240 } else { 120 };
+            cfg.vsync_active = false;
+            cfg.ic_report_rate_hz = 240;
             edge.rebuild_zones(cfg);
-            ModeResult::ok(true)
+            ModeResult::ok(false)
         }
         MODE_ACTIVE_MODE => {
-            update_idle_timers(cfg, value != 0);
+            update_idle_timers(cfg, false);
             ModeResult::ok(false)
         }
         MODE_UP_THRESHOLD | MODE_FINE_UP_THRESHOLD => {
@@ -216,32 +213,19 @@ pub fn alg_receive_common_data(
                 .clamp(cfg.touch_up_threshold_min, cfg.touch_up_threshold_max);
             ModeResult::ok(false)
         }
-        MODE_TOLERANCE | MODE_FINE_TOLERANCE => {
-            let v = value.max(0);
-            let alpha_step = (cfg.alpha_angle_max - cfg.alpha_angle_min) / step_div;
-            let move_step = (cfg.move_jitter_max - cfg.move_jitter_min) / step_div;
-            cfg.alpha_angle_const = (cfg.alpha_angle_max - alpha_step * v).max(cfg.alpha_angle_min);
-            cfg.stable_jitter_lock_dis_game = ((cfg.move_jitter_max + cfg.stable_jitter_lock_dis)
-                - cfg.move_jitter_min
-                - move_step * v)
-                .max(0);
-            ModeResult::ok(false)
-        }
-        MODE_AIM_SENSITIVITY | MODE_FINE_AIM_SENSITIVITY => {
-            let v = value.max(0);
-            let move_step = (cfg.move_jitter_max - cfg.move_jitter_min) / step_div;
-            cfg.move_jitter_lock_dis =
-                (cfg.move_jitter_max - move_step * v).max(cfg.move_jitter_min);
-            ModeResult::ok(false)
-        }
-        MODE_TAP_STABILITY | MODE_FINE_TAP_STABILITY => {
-            let v = value.max(0);
-            let first_step = (cfg.first_jitter_max - cfg.first_jitter_min) / step_div;
-            cfg.first_jitter_lock_dis_game =
-                (cfg.first_jitter_min + first_step * v).clamp(cfg.first_jitter_min, cfg.first_jitter_max);
+        MODE_TOLERANCE
+        | MODE_FINE_TOLERANCE
+        | MODE_AIM_SENSITIVITY
+        | MODE_FINE_AIM_SENSITIVITY
+        | MODE_TAP_STABILITY
+        | MODE_FINE_TAP_STABILITY
+        | MODE_MOVE_JITTER => {
+            // Neutralized under Unified Pure-Hardware 1:1: never inflate deadzones or
+            // smoothing on GameSpace start/stop while returning 0 cleanly to AIDL callers.
             ModeResult::ok(false)
         }
         MODE_EXPERT_MODE => {
+            // Record benign preset for GET parity only; never mutates DSP or deadzones.
             let preset = value.clamp(0, 3) as u8;
             cfg.expert_preset = preset;
             cfg.expert_mode = preset != 0;
@@ -262,6 +246,7 @@ pub fn alg_receive_common_data(
             ModeResult::ok(true)
         }
         MODE_SUPER_REPORT => {
+            // Opt-in lab/Pentas 480 Hz (2x) monotone PCHIP exception.
             cfg.super_report_mode = value != 0;
             if cfg.super_report_mode && cfg.interp_target_hz < 480 {
                 cfg.interp_target_hz = 480;
@@ -274,40 +259,28 @@ pub fn alg_receive_common_data(
         }
         MODE_GAME_PERF_MODE => {
             cfg.game_perf_mode = value != 0;
-            if cfg.game_mode {
-                update_idle_timers(cfg, true);
-            }
-            ModeResult::ok(false)
-        }
-        MODE_MOVE_JITTER => {
-            let on = value != 0;
-            cfg.move_jitter_mode = u8::from(on);
-            if on {
-                cfg.move_jitter_lock_dis = cfg.move_jitter_max.max(6);
-                cfg.stable_jitter_lock_dis_game = cfg.stable_jitter_lock_dis.max(10);
-            } else {
-                cfg.move_jitter_lock_dis = cfg.move_jitter_min.max(3).min(cfg.move_jitter_max);
-                cfg.stable_jitter_lock_dis_game = (cfg.stable_jitter_lock_dis / 2).max(5);
-            }
+            update_idle_timers(cfg, false);
             ModeResult::ok(false)
         }
         MODE_REPORT_RATE_HZ => {
-            if value > 0 {
-                cfg.ic_report_rate_hz = value;
-            }
-            ModeResult::ok(true)
+            // Hardware IC scan rate stays locked at native 240 Hz; never downclock or
+            // forward AIDL rate writes directly to the kernel driver.
+            cfg.ic_report_rate_hz = 240;
+            ModeResult::ok(false)
         }
         MODE_VSYNC_REPORT => {
-            let en = value != 0;
-            cfg.vsync_report_enable = en;
-            cfg.vsync_active = !cfg.game_mode && en;
+            // Neutralized: Pentas uses 1085 for HTSR while legacy HAL treated it as 60 Hz vsync.
+            cfg.vsync_report_enable = false;
+            cfg.vsync_active = false;
             ModeResult::ok(false)
         }
         MODE_HONOR_OF_KINGS => {
             cfg.hok_mode = value != 0;
             ModeResult::ok(false)
         }
-        // Yasvara custom modes
+        // Yasvara custom modes:
+        // - 20000 (INTERP_TARGET_HZ): kept active as opt-in monotone PCHIP exception
+        // - 20001 (PRED_DAMPING) & 20002 (TOUCH_PROFILE): neutralized to Unified 1:1
         MODE_YAS_INTERP_TARGET_HZ => {
             let hz = match value {
                 0 | 240 => 240,
@@ -326,9 +299,9 @@ pub fn alg_receive_common_data(
             ModeResult::ok(false)
         }
         MODE_YAS_PRED_DAMPING => {
-            let d = value.clamp(0, 100) as u8;
-            cfg.pred_damping = d;
-            interp.set_damping(d);
+            // Fixed neutral monotone PCHIP damping (50); never drifts DSP/prediction.
+            cfg.pred_damping = 50;
+            interp.set_damping(50);
             ModeResult::ok(false)
         }
         MODE_YAS_TOUCH_PROFILE => {
@@ -338,7 +311,8 @@ pub fn alg_receive_common_data(
                     forward_to_ic: false,
                 };
             }
-            cfg.set_touch_profile(value as u8);
+            // Locked to Unified 1:1 profile (0); return 0 cleanly for AIDL compatibility.
+            cfg.set_touch_profile(TOUCH_PROFILE_BALANCED);
             ModeResult::ok(false)
         }
         _ => ModeResult::ok(false),
@@ -365,13 +339,13 @@ pub fn alg_get_common_data(cfg: &AlgConfig, mode: i32) -> i32 {
         }
         MODE_PANEL_ORIENTATION => cfg.panel_orientation as i32,
         MODE_FOD_ENABLE => cfg.fod_mode as i32,
-        MODE_MOVE_JITTER => cfg.move_jitter_mode as i32,
-        MODE_REPORT_RATE_HZ => cfg.ic_report_rate_hz,
-        MODE_VSYNC_REPORT => i32::from(cfg.vsync_report_enable),
+        MODE_MOVE_JITTER => 0,
+        MODE_REPORT_RATE_HZ => (cfg.interp_target_hz as i32).max(cfg.ic_report_rate_hz).max(240),
+        MODE_VSYNC_REPORT => 0,
         MODE_HONOR_OF_KINGS => i32::from(cfg.hok_mode),
         MODE_YAS_INTERP_TARGET_HZ => cfg.interp_target_hz as i32,
-        MODE_YAS_PRED_DAMPING => cfg.pred_damping as i32,
-        MODE_YAS_TOUCH_PROFILE => cfg.touch_profile() as i32,
+        MODE_YAS_PRED_DAMPING => 50,
+        MODE_YAS_TOUCH_PROFILE => TOUCH_PROFILE_BALANCED as i32,
         _ => 0,
     }
 }
@@ -406,34 +380,56 @@ mod tests {
         let mut interp = AdaptiveInterpolator::new();
         edge.reset(&cfg);
 
-        // Game mode ON
+        // Game mode ON: scoped strictly to edge/grip zones (never forwards to IC,
+        // never changes 240 Hz IC rate or 500 ms auto-idle timer).
         let r = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_GAME_MODE, 1);
         assert_eq!(r.status, 0);
-        assert!(r.forward_to_ic);
+        assert!(!r.forward_to_ic);
         assert!(cfg.game_mode);
         assert_eq!(cfg.ic_report_rate_hz, 240);
-        assert_eq!(cfg.idle_time_ms, 10_000);
+        assert_eq!(cfg.idle_time_ms, 500);
+        assert_eq!(cfg.interp_target_hz, 240);
 
-        // Tolerance / Aim / Tap stability
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TOLERANCE, 2);
-        assert_eq!(cfg.alpha_angle_const, 20);
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_AIM_SENSITIVITY, 2);
-        assert_eq!(cfg.move_jitter_lock_dis, 2);
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TAP_STABILITY, 2);
-        assert_eq!(cfg.first_jitter_lock_dis_game, 32);
+        // Tolerance / Aim / Tap stability / Move jitter must NOT inflate deadzones.
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TOLERANCE, 0);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_AIM_SENSITIVITY, 0);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TAP_STABILITY, 4);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_MOVE_JITTER, 1);
+        assert_eq!(cfg.first_jitter_lock_dis_game, 4);
+        assert_eq!(cfg.stable_jitter_lock_dis_game, 4);
+        assert_eq!(cfg.move_jitter_lock_dis, 0);
 
-        // Reserved 1051..=1055 no-op
+        // External 1011 & 1085 must NEVER downclock hardware IC or forward to kernel.
+        let r_rate = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_REPORT_RATE_HZ, 60);
+        assert_eq!(r_rate.status, 0);
+        assert!(!r_rate.forward_to_ic);
+        assert_eq!(cfg.ic_report_rate_hz, 240);
+        let r_vsync = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_VSYNC_REPORT, 1);
+        assert_eq!(r_vsync.status, 0);
+        assert!(!cfg.vsync_active);
+
+        // Opt-in MODE_SUPER_REPORT (202) toggles 480 Hz <-> 240 Hz.
+        let r_sr = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_SUPER_REPORT, 1);
+        assert_eq!(r_sr.status, 0);
+        assert_eq!(cfg.interp_target_hz, 480);
+        assert_eq!(interp.multiplier(), 2);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_SUPER_REPORT, 0);
+        assert_eq!(cfg.interp_target_hz, 240);
+        assert_eq!(interp.multiplier(), 1);
+
+        // Fine tuning 1051..=1055 handled cleanly without kernel forward
         for m in 1051..=1055 {
             let res = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, m, 1);
             assert_eq!(res.status, 0);
             assert!(!res.forward_to_ic);
         }
 
-        // Yasvara custom modes 20000, 20001, 20002
+        // Yasvara custom mode 20000 (opt-in monotone PCHIP rates)
         let r20k = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_INTERP_TARGET_HZ, 960);
         assert_eq!(r20k.status, 0);
         assert_eq!(interp.multiplier(), 4);
         assert_eq!(alg_get_common_data(&cfg, MODE_YAS_INTERP_TARGET_HZ), 960);
+        assert_eq!(alg_get_common_data(&cfg, MODE_REPORT_RATE_HZ), 960);
 
         let r1k = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_INTERP_TARGET_HZ, 1000);
         assert_eq!(r1k.status, 0);
@@ -467,29 +463,34 @@ mod tests {
         assert_eq!(r2k.status, -22);
         assert_eq!(validate_and_forward(MODE_YAS_INTERP_TARGET_HZ, 2000), Err(-22));
 
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_PRED_DAMPING, 80);
-        assert_eq!(cfg.pred_damping, 80);
-        assert_eq!(interp.damping(), 80);
+        // Mode 20001 (PRED_DAMPING) neutralized: returns 0, keeps fixed damping=50
+        let rd = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_PRED_DAMPING, 80);
+        assert_eq!(rd.status, 0);
+        assert_eq!(cfg.pred_damping, 50);
+        assert_eq!(interp.damping(), 50);
 
-        // Touch DSP profile (mode 20002: 0 = Balanced, 1 = FPS, 2 = MOBA)
+        // Mode 20002 (TOUCH_PROFILE) neutralized to Unified 1:1 (0); rejects out-of-range
         assert_eq!(alg_get_max_value(MODE_YAS_TOUCH_PROFILE), 2);
         for p in 0..=2 {
             let rp = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_TOUCH_PROFILE, p);
             assert_eq!(rp.status, 0);
             assert!(!rp.forward_to_ic);
-            assert_eq!(cfg.touch_profile(), p as u8);
-            assert_eq!(alg_get_common_data(&cfg, MODE_YAS_TOUCH_PROFILE), p);
+            assert_eq!(cfg.touch_profile(), TOUCH_PROFILE_BALANCED);
+            assert_eq!(alg_get_common_data(&cfg, MODE_YAS_TOUCH_PROFILE), 0);
         }
         let r_bad = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_YAS_TOUCH_PROFILE, 3);
         assert_eq!(r_bad.status, -22);
         assert_eq!(validate_and_forward(MODE_YAS_TOUCH_PROFILE, 3), Err(-22));
         assert_eq!(validate_and_forward(MODE_YAS_TOUCH_PROFILE, -1), Err(-22));
 
-        // Exiting game mode must reset sticky high interpolation rate back to 240 Hz (1x bypass).
+        // Exiting game mode must reset sticky high interpolation rate back to 240 Hz (1x bypass)
+        // while keeping hardware IC locked at 240 Hz.
         let r_off = alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_GAME_MODE, 0);
         assert_eq!(r_off.status, 0);
+        assert!(!r_off.forward_to_ic);
         assert!(!cfg.game_mode);
         assert!(!cfg.super_report_mode);
+        assert_eq!(cfg.ic_report_rate_hz, 240);
         assert_eq!(cfg.interp_target_hz, 240);
         assert_eq!(interp.multiplier(), 1);
     }

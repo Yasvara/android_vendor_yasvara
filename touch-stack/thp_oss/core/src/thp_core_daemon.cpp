@@ -197,9 +197,9 @@ CachedConfigArgs g_cached_cfg{};
 
 // Yasvara custom mode state (modes 20000..20002)
 struct YasvaraModeState {
-    std::atomic<int32_t> interp_hz{0};        // 20000: 0=auto, 240|480|720|960|1000|1920|3840|7680|15360
-    std::atomic<int32_t> pred_damping{50};    // 20001: 0..100
-    std::atomic<int32_t> yasvara_profile{0};  // 20002: 0..2 (Yasvara touch profile)
+    std::atomic<int32_t> interp_hz{240};      // 20000: 0|240 (1x default), 480..15360 opt-in PCHIP
+    std::atomic<int32_t> pred_damping{50};    // 20001: neutralized (fixed monotone PCHIP damping=50)
+    std::atomic<int32_t> yasvara_profile{0};  // 20002: neutralized (fixed Unified 1:1 profile=0)
     std::atomic<int32_t> telemetry_flags{0};  // shadow diff logging flags
 };
 YasvaraModeState g_yasvara_modes{};
@@ -1254,7 +1254,7 @@ int handle_yasvara_custom_mode(common_data_t* data, int* forward_to_kernel) {
 
     switch (data->mode) {
         case THP_MODE_YASVARA_INTERP_HZ:
-            def_val = 0;
+            def_val = 240;
             min_val = 0;
             max_val = 15360;
             target = &g_yasvara_modes.interp_hz;
@@ -1297,9 +1297,15 @@ int handle_yasvara_custom_mode(common_data_t* data, int* forward_to_kernel) {
                     default:
                         return -EINVAL;
                 }
+                const int32_t norm = (v == 0) ? 240 : v;
+                target->store(norm, std::memory_order_release);
+                forward_yasvara_mode_to_submodules(data);
+                return 0;
             }
-            target->store(v, std::memory_order_release);
-            forward_yasvara_mode_to_submodules(data);
+            // Modes 20001 (PRED_DAMPING) & 20002 (TOUCH_PROFILE) are locked to
+            // Unified Pure-Hardware 1:1 (damping=50, profile=0); accept valid
+            // inputs with return 0 so AIDL callers stay clean without drifting DSP.
+            target->store(def_val, std::memory_order_release);
             return 0;
         }
         case THP_CMD_GET_CUR_VALUE:
@@ -1607,6 +1613,14 @@ THP_EXPORT int thp_daemon_cmd_process(common_data_t* data, int* forward_to_kerne
         if (forward_to_kernel != nullptr) {
             *forward_to_kernel = 1;
         }
+    }
+
+    // Keep `g_yasvara_modes.interp_hz` in sync when exiting game mode (mode 0 = 0 / reset)
+    // so daily UI always reports and runs pure 240 Hz (1x) hardware with 0% pacer wakeups.
+    if (data->mode == THP_MODE_GAME &&
+        ((data->cmd == THP_CMD_SET_CUR_VALUE && data->data_buf[0] == 0) ||
+         data->cmd == THP_CMD_RESET_MODE)) {
+        g_yasvara_modes.interp_hz.store(240, std::memory_order_release);
     }
 
     // Submodule broadcast (vtable +0x50); last non-zero return value wins.

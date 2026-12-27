@@ -1787,7 +1787,13 @@ pub fn compute_centroid_and_cov(
     }
 }
 
-/// Build the 1-node-expanded halo mask for `dom.id` over `diff_raw > reduce_level`.
+/// Build the 2-hop expanded halo mask for `dom.id` over baseline-subtracted
+/// `diff_raw > reduce_level`, strictly skipping other domains (`label_map != 0`)
+/// and guarding hop-2 against bleeding into any neighboring domain.
+///
+/// The 2-hop soft skirt ensures perimeter nodes hovering near `domain_noise = 100`
+/// keep both themselves and their outer skirt (`diff_raw = 26..99`) continuously
+/// inside the halo, eliminating both 1st-ring and 2nd-ring threshold cliffs.
 fn build_halo_mask(
     diff_raw: &Matrix18x40,
     label_map: &[u8; ROWS * STRIDE],
@@ -1795,11 +1801,12 @@ fn build_halo_mask(
     reduce_level: i16,
     out_mask: &mut [u8; ROWS * STRIDE],
 ) -> (usize, usize, usize, usize) {
-    let r0 = (dom.min_rx as usize).saturating_sub(1);
-    let r1 = ((dom.max_rx as usize) + 1).min(ROWS - 1);
-    let c0 = (dom.min_tx as usize).saturating_sub(1);
-    let c1 = ((dom.max_tx as usize) + 1).min(COLS - 1);
+    let r0 = (dom.min_rx as usize).saturating_sub(2);
+    let r1 = ((dom.max_rx as usize) + 2).min(ROWS - 1);
+    let c0 = (dom.min_tx as usize).saturating_sub(2);
+    let c1 = ((dom.max_tx as usize) + 2).min(COLS - 1);
 
+    // Pass 1: mark core (`0xFF`), hop-1 unassigned skirt (`0x01`), or clear (`0`).
     for r in r0..=r1 {
         let base = r * STRIDE;
         for c in c0..=c1 {
@@ -1811,9 +1818,44 @@ fn build_halo_mask(
                     || (r + 1 < ROWS && label_map[(r + 1) * STRIDE + c] == dom.id)
                     || (c > 0 && label_map[base + c - 1] == dom.id)
                     || (c + 1 < COLS && label_map[base + c + 1] == dom.id);
-                out_mask[idx] = if adj { 0xFF } else { 0 };
+                out_mask[idx] = if adj { 0x01 } else { 0 };
             } else {
                 out_mask[idx] = 0;
+            }
+        }
+    }
+
+    // Pass 2: mark hop-2 unassigned skirt (`0x02`) adjacent to hop-1 (`0x01`),
+    // strictly excluded if adjacent to any other domain so close fingers stay isolated.
+    for r in r0..=r1 {
+        let base = r * STRIDE;
+        for c in c0..=c1 {
+            let idx = base + c;
+            if out_mask[idx] != 0 || label_map[idx] != 0 || diff_raw.data[idx] <= reduce_level {
+                continue;
+            }
+            let touches_other = (r > 0 && {
+                let l = label_map[(r - 1) * STRIDE + c];
+                l != 0 && l != dom.id
+            }) || (r + 1 < ROWS && {
+                let l = label_map[(r + 1) * STRIDE + c];
+                l != 0 && l != dom.id
+            }) || (c > 0 && {
+                let l = label_map[base + c - 1];
+                l != 0 && l != dom.id
+            }) || (c + 1 < COLS && {
+                let l = label_map[base + c + 1];
+                l != 0 && l != dom.id
+            });
+            if touches_other {
+                continue;
+            }
+            let adj_hop1 = (r > r0 && out_mask[(r - 1) * STRIDE + c] == 0x01)
+                || (r < r1 && out_mask[(r + 1) * STRIDE + c] == 0x01)
+                || (c > c0 && out_mask[base + c - 1] == 0x01)
+                || (c < c1 && out_mask[base + c + 1] == 0x01);
+            if adj_hop1 {
+                out_mask[idx] = 0x02;
             }
         }
     }
@@ -1979,7 +2021,10 @@ pub fn extract_candidates_with_peaks(
             build_halo_mask(diff_raw, &label_map, &dom, reduce_level, &mut halo_mask);
 
         // SOTA 3-Point Log-Gaussian interior sub-pixel centroid + Half-Gaussian Virtual-Node
-        // edge projection (`sigma0 = 0.72`) over the local 5×5 neighborhood around `best_peak`.
+        // edge projection (`sigma0 = 0.72`) over the local 5×5 neighborhood around `best_peak`,
+        // using continuous soft-thresholded baseline-subtracted `(diff_raw - reduce_level).max(0)`
+        // strictly inside `halo_mask` so perimeter nodes near `filter_noise = 100` taper smoothly
+        // (`w: 0 <-> 1` instead of hard-clipped `0 <-> 100` step jumps).
         let pr = best_peak.rx as usize;
         let pc = best_peak.tx as usize;
         let mut s_row = [0.0f32; 3]; // [pr - 1, pr, pr + 1]
@@ -1997,7 +2042,7 @@ pub fn extract_candidates_with_peaks(
                 if halo_mask[idx] == 0 {
                     continue;
                 }
-                let w = (diff_filt.data[idx] as i32 - reduce_level as i32).max(0) as f32;
+                let w = (diff_raw.data[idx] as i32 - reduce_level as i32).max(0) as f32;
                 if w > 0.0 {
                     if (-1..=1).contains(&dr_i) {
                         s_row[(dr_i + 1) as usize] += w;
@@ -2010,6 +2055,7 @@ pub fn extract_candidates_with_peaks(
             }
         }
 
+        // Preserve `diff_filt` moments for PCA ellipse & water/palm 2x2 covariance parity.
         let fused = compute_centroid_and_cov(
             diff_filt,
             &halo_mask,
@@ -2019,6 +2065,17 @@ pub fn extract_candidates_with_peaks(
             c1,
             best_peak.val,
         );
+
+        // Continuous soft-thresholded centroid strictly over `halo_mask` on baseline-subtracted
+        // `diff_raw` (`(diff_raw - reduce_level).max(0)`): eliminates 4-10 px single-frame cliffs
+        // when perimeter nodes flicker across `filter_noise = 100`.
+        let soft_centroid =
+            neon_accumulate_centroid(diff_raw, &halo_mask, r0, r1, c0, c1, reduce_level);
+        let dom_centroid = if soft_centroid.weight_sum > 0 {
+            soft_centroid
+        } else {
+            fused.centroid
+        };
 
         let (x_raw_f, y_raw_f, used_edge_x, used_edge_y) = if s_row[1] > 0.0 && s_col[1] > 0.0 {
             let row_on_edge = pr == 0 || pr == ROWS - 1;
@@ -2042,13 +2099,16 @@ pub fn extract_candidates_with_peaks(
             let x_lg = map_node_to_super_res(row_pos, &DEFAULT_MAP_X_ROW, ROWS - 1);
             let y_lg = map_node_to_super_res(col_pos, &DEFAULT_MAP_Y_COL, COLS - 1);
 
-            // Smoothly blend from 3-point Log-Gaussian to NEON full-domain weighted centroid
-            // (`fused.centroid`) on wide, flat, near-tied, or multi-peak finger plateaus.
-            // Eliminates argmax peak-hopping cliffs (e.g. ±23 px when a flat thumb's 2D argmax
-            // flips by 1 node on ±5 ADC thermal noise) and invalid off-peak 3-point windows
-            // while keeping sharp fingertip & bezel-edge Half-Gaussian precision intact.
-            if fused.centroid.weight_sum > 0 {
-                let w_area = (((dom.node_cnt as f32) - 6.0) * 0.25).clamp(0.0, 1.0);
+            // Smoothly blend from 3-point Log-Gaussian to NEON full-domain soft-threshold centroid
+            // (`dom_centroid`) using continuous soft-energy ratio `w_sum / peak_val` (zero discrete
+            // `dom.node_cnt` ±0.25 step cliffs, zero peak-hop teleports).
+            if dom_centroid.weight_sum > 0 {
+                let w_area = if best_peak.val > 0 && dom_centroid.weight_sum > 0 {
+                    let energy_ratio = (dom_centroid.weight_sum as f32) / (best_peak.val as f32);
+                    ((energy_ratio - 2.6) * 0.45).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 let w_multi = if dom.peak_cnt >= 2 { 1.0f32 } else { 0.0f32 };
 
                 let wx = if row_on_edge {
@@ -2075,8 +2135,8 @@ pub fn extract_candidates_with_peaks(
                 };
 
                 (
-                    x_lg + wx * (fused.centroid.x_raw - x_lg),
-                    y_lg + wy * (fused.centroid.y_raw - y_lg),
+                    x_lg + wx * (dom_centroid.x_raw - x_lg),
+                    y_lg + wy * (dom_centroid.y_raw - y_lg),
                     row_on_edge,
                     col_on_edge,
                 )
@@ -2084,12 +2144,10 @@ pub fn extract_candidates_with_peaks(
                 (x_lg, y_lg, row_on_edge, col_on_edge)
             }
         } else {
-            let centroid =
-                neon_accumulate_centroid(diff_raw, &halo_mask, r0, r1, c0, c1, reduce_level);
-            if centroid.weight_sum <= 0 {
+            if dom_centroid.weight_sum <= 0 {
                 continue;
             }
-            (centroid.x_raw, centroid.y_raw, false, false)
+            (dom_centroid.x_raw, dom_centroid.y_raw, false, false)
         };
 
         let x_int = round_i32(x_raw_f).clamp(0, MAX_X);
@@ -2564,5 +2622,54 @@ mod tests {
             dx_right < 1.5 && dy_right < 1.5,
             "Peak hop r=4->r=5 must not teleport: dx={dx_right:.2} px, dy={dy_right:.2} px"
         );
+    }
+
+    #[test]
+    fn test_soft_threshold_centroid_continuity_across_filter_noise_cliff() {
+        // Verify that perimeter nodes flickering 99 <-> 101 across `filter_noise = 100`
+        // produce sub-pixel continuous centroid motion (zero 5-8 px hard-clipping cliff)
+        // AND that `cand.area` strictly reflects core `dom.node_cnt` (not halo_mask count).
+        let cfg = AlgConfig::for_csot();
+        let hold = HoldHysteresisState::new();
+
+        let mut raw_a = Matrix18x40::new();
+        stamp_gaussian(&mut raw_a, 8.2, 19.3, 620.0, 1.25);
+        // Place two perimeter nodes right at the filter_noise = 100 boundary on the +X/+Y side.
+        raw_a.set(10, 19, 101);
+        raw_a.set(10, 20, 101);
+        raw_a.set(8, 21, 101);
+
+        let mut raw_b = raw_a;
+        raw_b.set(10, 19, 99);
+        raw_b.set(10, 20, 99);
+        raw_b.set(8, 21, 99);
+
+        // Apply hard `filter_noise = 100` clipping to produce `diff_filt` (matching preprocess).
+        let mut filt_a = raw_a;
+        let mut filt_b = raw_b;
+        for idx in 0..(ROWS * STRIDE) {
+            if filt_a.data[idx] < cfg.filter_noise {
+                filt_a.data[idx] = 0;
+            }
+            if filt_b.data[idx] < cfg.filter_noise {
+                filt_b.data[idx] = 0;
+            }
+        }
+
+        let mut ca = [TouchCandidate::default(); MAX_SLOTS];
+        let mut cb = [TouchCandidate::default(); MAX_SLOTS];
+        let (na, _) = extract_candidates(&filt_a, &raw_a, &cfg, &hold, &mut ca);
+        let (nb, _) = extract_candidates(&filt_b, &raw_b, &cfg, &hold, &mut cb);
+        assert_eq!((na, nb), (1, 1));
+
+        let dx_px = (ca[0].x - cb[0].x).abs() as f32 / (SUPER_RES as f32);
+        let dy_px = (ca[0].y - cb[0].y).abs() as f32 / (SUPER_RES as f32);
+        assert!(
+            dx_px < 1.0 && dy_px < 1.0,
+            "perimeter 101->99 flicker must not cause hard-clip jump: dx={dx_px:.2} px, dy={dy_px:.2} px"
+        );
+        // Core `cand.area` must track `dom.node_cnt` (>= 100), so dropping 3 nodes from 101->99
+        // lowers `cand.area` by exactly 3 (proving halo_mask count did not leak into cand.area).
+        assert_eq!(ca[0].area - cb[0].area, 3, "cand.area must equal core dom.node_cnt");
     }
 }

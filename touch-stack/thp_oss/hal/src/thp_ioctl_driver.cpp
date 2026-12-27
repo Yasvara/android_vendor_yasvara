@@ -278,6 +278,9 @@ void ReportRateController::SetSender(SendRateFn sender) {
 
 void ReportRateController::SetGameMode(bool enabled) {
     state_.game_mode = enabled;
+    if (!enabled) {
+        state_.super_report = false;
+    }
     EvaluateAndApply();
 }
 
@@ -323,48 +326,35 @@ void ReportRateController::Reset() {
     EvaluateAndApply();
 }
 
+void ReportRateController::RetryIfFailed() {
+    if (last_send_failed_) {
+        EvaluateAndApply();
+    }
+}
+
 ReportRateState ReportRateController::EvaluateAndApply() {
-    int32_t ic_rate = cfg_.ic_rate_normal;
-    int32_t thp_rate = cfg_.rate_normal;
-
-    if (state_.game_mode) {
-        ic_rate = cfg_.ic_rate_game;
-        thp_rate = cfg_.rate_game;
-
-        if (state_.super_report) {
-            const bool fps_ok = (cfg_.dynamic_fps_report == 0) ||
-                                (state_.display_fps > cfg_.low_fps_limit);
-            if (fps_ok) {
-                ic_rate = cfg_.ic_rate_game_super;
-                thp_rate = cfg_.rate_game_super;
-            }
-        }
-        if (state_.power_save && cfg_.dynamic_fps_report == 1 &&
-            state_.display_fps <= cfg_.low_fps_limit) {
-            ic_rate = cfg_.ic_rate_normal;
-            thp_rate = cfg_.rate_normal;
-        }
-    } else if (state_.vsync_active && state_.vsync_state >= 5 &&
-               state_.vsync_state <= 8) {
-        ic_rate = cfg_.ic_rate_vsync;  // 60 Hz
-        thp_rate = (state_.display_fps <= 60) ? 68 : 135;
-    }
-
-    if (cfg_.camera_rate_mode != 0 && state_.camera_rate_active) {
-        ic_rate = cfg_.ic_rate_normal;
-        thp_rate = cfg_.ic_rate_normal;
-    }
-
-    if (state_.force_high_rate) {
-        ic_rate = 240;
-        thp_rate = 240;
-    }
+    // Unified Pure-Hardware 1:1 architecture:
+    // - Hardware touch IC scan rate is ALWAYS locked to native 240 Hz across all
+    //   apps and games (Novatek op_mode=2 auto-idles in 500 ms when untouched).
+    //   Never downclock IC to 60/120 Hz on vsync_active, power_save, or camera.
+    // - Default THP output rate is 240 Hz (1x, pacer asleep). Opt-in 480 Hz
+    //   monotone PCHIP is activated only via MODE_SUPER_REPORT (202) (or higher
+    //   rates via MODE_YASVARA_INTERP_HZ (20000) directly on the SHM sink).
+    const int32_t ic_rate = 240;
+    const int32_t thp_rate = state_.super_report ? 480 : 240;
 
     state_.ic_rate = ic_rate;
     state_.thp_rate = thp_rate;
 
-    if (sender_) {
-        sender_(ic_rate, thp_rate);
+    if (sender_ &&
+        (ic_rate != last_sent_ic_rate_ || thp_rate != last_sent_thp_rate_ ||
+         last_send_failed_)) {
+        const int rc = sender_(ic_rate, thp_rate);
+        last_send_failed_ = (rc != 0);
+        if (!last_send_failed_) {
+            last_sent_ic_rate_ = ic_rate;
+            last_sent_thp_rate_ = thp_rate;
+        }
     }
     return state_;
 }
@@ -901,6 +891,7 @@ void ThpShmSink::Close() {
     }
     last_capture_ts_ns_ = 0;
     last_pushed_ts_ns_ = 0;
+    substep_idx_ = 0;
     if (was_attached) {
         SetTransportProperty("evdev");
     }
@@ -941,6 +932,7 @@ int ThpShmSink::Attach(int* out_memfd, int* out_efd, uint32_t* out_ring_bytes,
     }
     last_capture_ts_ns_ = 0;
     last_pushed_ts_ns_ = 0;
+    substep_idx_ = 0;
     ++generation_;
     ring_->header.generation = generation_;
     ring_->header.max_x = max_x_;
@@ -992,6 +984,7 @@ void ThpShmSink::Detach() {
     }
     last_capture_ts_ns_ = 0;
     last_pushed_ts_ns_ = 0;
+    substep_idx_ = 0;
     SetTransportProperty("evdev");
     ALOGI("ThpShmSink::Detach: switched transport back to evdev");
 }
@@ -1007,17 +1000,36 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
     const uint64_t now_ns = MonotonicNowNs();
     uint64_t ts_ns = now_ns;
     // Prefer hardware SPI capture timestamp on real hardware frames (first push for
-    // a given capture_ts_ns) so InputConsumerNoResampling sees accurate sample times
-    // and avoids skipping VSyncs at the frameTime - 2 ms boundary. Paced interpolated
-    // sub-steps reuse the same capture_ts_ns and naturally fall through to now_ns.
+    // a given capture_ts_ns) so InputConsumerNoResampling sees exact hardware times.
+    // When opt-in monotone PCHIP pacing is active (mult > 1), sub-steps reuse the
+    // same capture_ts_ns and are paced directly from capture_ts_ns inside
+    // [T_N, T_N + 4.117 ms) so a late pacer wakeup can NEVER overtake Frame N+1's
+    // hardware capture_ts_ns or trigger dt == 0.
     uint64_t next_capture_ts_ns = last_capture_ts_ns_;
-    if (capture_ts_ns != 0ULL && capture_ts_ns != last_capture_ts_ns_ &&
-        capture_ts_ns <= now_ns && (now_ns - capture_ts_ns) < 50000000ULL) {
+    uint32_t next_substep_idx = substep_idx_;
+    uint16_t slot_sub_step = 0u;
+    const bool valid_capture =
+        (capture_ts_ns != 0ULL && capture_ts_ns <= now_ns &&
+         (now_ns - capture_ts_ns) < 50000000ULL);
+    if (valid_capture && capture_ts_ns != last_capture_ts_ns_) {
         ts_ns = capture_ts_ns;
         next_capture_ts_ns = capture_ts_ns;
+        next_substep_idx = 0u;
+        slot_sub_step = 0u;
+    } else if (valid_capture && capture_ts_ns == last_capture_ts_ns_) {
+        next_substep_idx = substep_idx_ + 1u;
+        slot_sub_step = static_cast<uint16_t>(
+            std::min<uint32_t>(next_substep_idx, 65535u));
+        const uint32_t rate_hz =
+            std::max<uint32_t>(240u, target_rate_hz_.load(std::memory_order_acquire));
+        const uint64_t sub_tick_ns = 1000000000ULL / static_cast<uint64_t>(rate_hz);
+        constexpr uint64_t kMaxSubOffsetNs = 4116667ULL;  // strictly < 4.167 ms (240 Hz period)
+        const uint64_t offset_ns = std::min<uint64_t>(
+            static_cast<uint64_t>(next_substep_idx) * sub_tick_ns, kMaxSubOffsetNs);
+        ts_ns = std::min<uint64_t>(capture_ts_ns + offset_ns, now_ns);
     }
-    if (ts_ns < last_pushed_ts_ns_) {
-        ts_ns = last_pushed_ts_ns_;
+    if (ts_ns <= last_pushed_ts_ns_) {
+        ts_ns = last_pushed_ts_ns_ + 1ULL;
     }
 
     // Stage tracking_ids_ locally and commit only after ring push succeeds,
@@ -1124,7 +1136,7 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
         }
     }
 
-    if (!thp_shm_ring_try_push(ring_, ts_ns, slot_flags, /*sub_step=*/0u,
+    if (!thp_shm_ring_try_push(ring_, ts_ns, slot_flags, slot_sub_step,
                                shm_pts, out_n)) {
         return -EAGAIN;
     }
@@ -1133,6 +1145,7 @@ int ThpShmSink::PushPoints(const hal_report_piont_t* pts, size_t count,
     next_tracking_id_ = staged_next_tid;
     last_capture_ts_ns_ = next_capture_ts_ns;
     last_pushed_ts_ns_ = ts_ns;
+    substep_idx_ = next_substep_idx;
 
     // Kick eventfd via SeqCst-fenced CAS wake check (preventing ARM64 lost-wakeup race)
     // or immediately on URGENT_EDGE (DOWN/UP/CANCEL).
@@ -2165,11 +2178,20 @@ int HalModuleInit(uint8_t touch_id) {
         return -1;
     }
 
-    rt.rate_ctrl.SetSender([&rt](int32_t ic_rate, int32_t thp_rate) {
+    int32_t last_kernel_ic_rate = 0;
+    rt.rate_ctrl.SetSender([&rt, last_kernel_ic_rate](int32_t ic_rate, int32_t thp_rate) mutable {
         if (thp_rate > 0) {
             rt.driver.SetShmTargetRateHz(static_cast<uint32_t>(thp_rate));
         }
-        return rt.driver.SendToDriver(4, &ic_rate, 1);
+        // Avoid redundant 10-11 ms ts->lock SPI stalls when hardware IC rate is unchanged.
+        if (ic_rate == last_kernel_ic_rate) {
+            return 0;
+        }
+        const int rc = rt.driver.SendToDriver(4, &ic_rate, 1);
+        if (rc == 0) {
+            last_kernel_ic_rate = ic_rate;
+        }
+        return rc;
     });
 
     std::string resolved_cfg;
@@ -2253,6 +2275,7 @@ int HalSuspendResume(uint32_t is_suspended) {
     } else {
         int32_t active = 0;
         rt.driver.SendToDriver(1, &active, 1);
+        rt.rate_ctrl.RetryIfFailed();
     }
     return 0;
 }
@@ -2283,24 +2306,19 @@ int HalReceiveCommonData(common_data_t* data, int* /*fwd*/) {
         switch (data->mode) {
             case MODE_GAME_MODE:
                 rt.rate_ctrl.SetGameMode(val != 0);
+                if (val == 0) {
+                    rt.driver.SetShmTargetRateHz(240u);
+                }
                 break;
             case MODE_SUPER_REPORT:
                 rt.rate_ctrl.SetSuperReport(val != 0);
                 break;
             case MODE_POWER_SAVE:
-                rt.rate_ctrl.SetPowerSave(val != 0);
-                break;
             case MODE_IME_CAMERA:
-                rt.rate_ctrl.SetCameraRateMode(val);
-                break;
             case MODE_DISPLAY_FPS:
-                rt.rate_ctrl.SetDisplayFps(val);
-                break;
             case MODE_VSYNC_ENABLE:
-                rt.rate_ctrl.SetVsyncState(val != 0, val != 0 ? 5 : 1);
-                break;
             case MODE_THP_FORCE_H_REPORT_RATE:
-                rt.rate_ctrl.SetForceHighRate(val != 0);
+                // Hardware IC rate stays locked at 240 Hz; never downclock on mode/vsync triggers.
                 break;
             case MODE_GAME_IDLE_THD_CMD: {
                 int32_t thd = (val != 0) ? rt.params.game_idle_thd : 0;
@@ -2309,18 +2327,14 @@ int HalReceiveCommonData(common_data_t* data, int* /*fwd*/) {
             }
             case MODE_YASVARA_INTERP_HZ: {
                 const uint32_t rate =
-                    (val > 0) ? static_cast<uint32_t>(val)
-                              : static_cast<uint32_t>(
-                                    std::max(1, rt.rate_ctrl.state().thp_rate));
+                    (val > 240) ? static_cast<uint32_t>(val) : 240u;
                 rt.driver.SetShmTargetRateHz(rate);
                 break;
             }
-            case MODE_YASVARA_PROFILE: {
-                if (val >= 0 && val <= 2) {
-                    rt.driver.SetShmActiveProfile(static_cast<uint32_t>(val));
-                }
+            case MODE_YASVARA_PROFILE:
+                // Unified 1:1 profile (always 0).
+                rt.driver.SetShmActiveProfile(0u);
                 break;
-            }
             default:
                 break;
         }

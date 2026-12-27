@@ -1088,8 +1088,8 @@ impl ModeAtomicMirror {
             panel_orientation: AtomicI32::new(0),
             fod_mode: AtomicI32::new(1),
             move_jitter_mode: AtomicI32::new(0),
-            ic_report_rate_hz: AtomicI32::new(120),
-            vsync_report_enable: AtomicI32::new(1),
+            ic_report_rate_hz: AtomicI32::new(240),
+            vsync_report_enable: AtomicI32::new(0),
             hok_mode: AtomicI32::new(0),
             interp_target_hz: AtomicI32::new(240),
             pred_damping: AtomicI32::new(50),
@@ -1140,8 +1140,7 @@ impl ModeAtomicMirror {
                     self.move_jitter_mode.store(0, Ordering::Release);
                     self.interp_target_hz.store(240, Ordering::Release);
                 }
-                self.ic_report_rate_hz
-                    .store(if on { 240 } else { 120 }, Ordering::Release);
+                self.ic_report_rate_hz.store(240, Ordering::Release);
             }
             modes::MODE_UP_THRESHOLD | modes::MODE_FINE_UP_THRESHOLD => {
                 self.up_threshold_step
@@ -1164,8 +1163,7 @@ impl ModeAtomicMirror {
                 self.fod_mode.store(value.clamp(0, 3), Ordering::Release);
             }
             modes::MODE_MOVE_JITTER => {
-                self.move_jitter_mode
-                    .store(i32::from(value != 0), Ordering::Release);
+                self.move_jitter_mode.store(0, Ordering::Release);
             }
             modes::MODE_SUPER_REPORT => {
                 let on = value != 0;
@@ -1177,13 +1175,11 @@ impl ModeAtomicMirror {
                 }
             }
             modes::MODE_REPORT_RATE_HZ => {
-                if value > 0 {
-                    self.ic_report_rate_hz.store(value, Ordering::Release);
-                }
+                // Hardware IC scan rate stays locked at 240 Hz.
+                self.ic_report_rate_hz.store(240, Ordering::Release);
             }
             modes::MODE_VSYNC_REPORT => {
-                self.vsync_report_enable
-                    .store(i32::from(value != 0), Ordering::Release);
+                self.vsync_report_enable.store(0, Ordering::Release);
             }
             modes::MODE_HONOR_OF_KINGS => {
                 self.hok_mode
@@ -1194,12 +1190,10 @@ impl ModeAtomicMirror {
                 self.interp_target_hz.store(hz, Ordering::Release);
             }
             modes::MODE_YAS_PRED_DAMPING => {
-                self.pred_damping
-                    .store(value.clamp(0, 100), Ordering::Release);
+                self.pred_damping.store(50, Ordering::Release);
             }
             modes::MODE_YAS_TOUCH_PROFILE => {
-                self.touch_profile
-                    .store(value.clamp(0, modes::TOUCH_PROFILE_MAX), Ordering::Release);
+                self.touch_profile.store(0, Ordering::Release);
             }
             _ => {}
         }
@@ -1218,7 +1212,11 @@ impl ModeAtomicMirror {
             modes::MODE_PANEL_ORIENTATION => self.panel_orientation.load(Ordering::Acquire),
             modes::MODE_FOD_ENABLE => self.fod_mode.load(Ordering::Acquire),
             modes::MODE_MOVE_JITTER => self.move_jitter_mode.load(Ordering::Acquire),
-            modes::MODE_REPORT_RATE_HZ => self.ic_report_rate_hz.load(Ordering::Acquire),
+            modes::MODE_REPORT_RATE_HZ => self
+                .interp_target_hz
+                .load(Ordering::Acquire)
+                .max(self.ic_report_rate_hz.load(Ordering::Acquire))
+                .max(240),
             modes::MODE_VSYNC_REPORT => self.vsync_report_enable.load(Ordering::Acquire),
             modes::MODE_HONOR_OF_KINGS => self.hok_mode.load(Ordering::Acquire),
             modes::MODE_YAS_INTERP_TARGET_HZ => self.interp_target_hz.load(Ordering::Acquire),
@@ -1446,17 +1444,20 @@ unsafe extern "C" fn alg_mod_parse_config(
                 let rd = |k: &[u8], def: i32| -> i32 { get_int(tree, k.as_ptr(), def) };
                 cfg.use_diff_frame = rd(b"project_infor.use_diff_frame\0", i32::from(cfg.use_diff_frame)) != 0;
                 cfg.base_mode = rd(b"project_infor.dif_base_mode\0", cfg.base_mode);
-                cfg.first_jitter_lock_dis = rd(b"jitter.first_jitter_lock_dis\0", cfg.first_jitter_lock_dis);
-                cfg.first_jitter_lock_dis_game = rd(b"jitter.first_jitter_lock_dis_game_mode\0", cfg.first_jitter_lock_dis_game);
-                cfg.first_jitter_max = rd(b"jitter.first_jitter_lock_dis_max\0", cfg.first_jitter_max);
-                cfg.first_jitter_min = rd(b"jitter.first_jitter_lock_dis_min\0", cfg.first_jitter_min);
-                cfg.stable_jitter_lock_dis = rd(b"jitter.stable_jitter_lock_dis\0", cfg.stable_jitter_lock_dis);
-                cfg.stable_jitter_lock_dis_game = rd(b"jitter.stable_jitter_lock_dis_game_mode\0", cfg.stable_jitter_lock_dis_game);
-                cfg.move_jitter_lock_dis = rd(b"jitter.move_jitter_lock_dis\0", cfg.move_jitter_lock_dis);
-                cfg.move_jitter_max = rd(b"jitter.move_jitter_lock_dis_max\0", cfg.move_jitter_max);
-                cfg.move_jitter_min = rd(b"jitter.move_jitter_lock_dis_min\0", cfg.move_jitter_min);
-                cfg.up_jitter_lock_dis = rd(b"jitter.up_jitter_lock_dis\0", cfg.up_jitter_lock_dis);
-                cfg.big_thumb_lock_dis = rd(b"jitter.big_thumb_lock_dis\0", cfg.big_thumb_lock_dis);
+                cfg.first_jitter_lock_dis = rd(b"jitter.first_jitter_lock_dis\0", cfg.first_jitter_lock_dis).clamp(1, 8);
+                cfg.first_jitter_lock_dis_game = rd(b"jitter.first_jitter_lock_dis_game_mode\0", cfg.first_jitter_lock_dis_game).clamp(1, 8);
+                cfg.first_jitter_max = rd(b"jitter.first_jitter_lock_dis_max\0", cfg.first_jitter_max).clamp(1, 8);
+                cfg.first_jitter_min = rd(b"jitter.first_jitter_lock_dis_min\0", cfg.first_jitter_min).clamp(1, 8);
+                cfg.stable_jitter_lock_dis = rd(b"jitter.stable_jitter_lock_dis\0", cfg.stable_jitter_lock_dis).clamp(1, 8);
+                cfg.stable_jitter_lock_dis_game = rd(b"jitter.stable_jitter_lock_dis_game_mode\0", cfg.stable_jitter_lock_dis_game).clamp(1, 8);
+                cfg.move_jitter_lock_dis = 0;
+                cfg.move_jitter_max = 0;
+                cfg.move_jitter_min = 0;
+                cfg.up_jitter_lock_dis = rd(b"jitter.up_jitter_lock_dis\0", cfg.up_jitter_lock_dis).max(30);
+                cfg.big_thumb_lock_dis = rd(b"jitter.big_thumb_lock_dis\0", cfg.big_thumb_lock_dis).clamp(4, 8);
+                cfg.ic_report_rate_hz = 240;
+                cfg.idle_time_ms = 500;
+                cfg.idle_baseline_time_ms = 400;
                 cfg.filter_noise = rd(b"threshold1.filter_noise\0", cfg.filter_noise as i32) as i16;
                 cfg.domain_noise = rd(b"threshold1.domain_noise\0", cfg.domain_noise as i32) as i16;
                 cfg.mc_peak_thd = rd(b"threshold1.mc_peak_thd\0", cfg.mc_peak_thd as i32) as i16;
@@ -1748,16 +1749,16 @@ unsafe extern "C" fn alg_mod_update_diff_data(
                 .interp
                 .set_ic_rate_hz((*ctx).cfg.ic_report_rate_hz.max(60) as u32);
             let mult = (*ctx).interp.effective_multiplier();
-            // Always emit the real hardware frame (`out_points`) IMMEDIATELY on the RT thread
-            // with zero 1-frame interpolation delay, so `ThpShmSink::PushPoints` pairs the
-            // real position with `capture_ts_ns` 1:1.
             PACER.cancel();
-            PACER.emit_locked(report_fn, out_points.as_ptr(), count);
 
-            if mult > 1 && bypass_interp == 0 {
-                // Check if every active finger is stationary (`pred1 == out_points`):
-                // skip publishing `mult - 1` duplicate sub-steps so holding a finger still
-                // emits 0 duplicate ACTION_MOVE floods.
+            if mult <= 1 || bypass_interp != 0 {
+                // Default Unified Pure-Hardware 1:1 (240 Hz, 1x) + immediate DOWN/UP/FOD
+                // bypass: emit real hardware frame synchronously; pacer stays asleep.
+                PACER.emit_locked(report_fn, out_points.as_ptr(), count);
+            } else {
+                // Opt-in lab/Pentas rate testing (modes 20000 / 202): strictly bounded
+                // [p1, p2] Fritsch-Carlson monotone PCHIP via eval_step(1..=mult)
+                // (0.0000 px overshoot). Skip pacer wakeups when finger is stationary.
                 let same_points = |a: &[HalReportPoint; MAX_FINGERS],
                                    a_cnt: i32,
                                    b: &[HalReportPoint; MAX_FINGERS],
@@ -1778,20 +1779,25 @@ unsafe extern "C" fn alg_mod_update_diff_data(
                     true
                 };
 
-                let mut probe1 = [HalReportPoint::empty(); MAX_FINGERS];
-                let probe1_cnt = (*ctx).interp.eval_predict(1, &mut probe1) as i32;
-                let stationary = probe1_cnt <= 0 || same_points(&probe1, probe1_cnt, &out_points, count);
-                if !stationary
-                    && PENDING_SUSPEND.load(Ordering::Acquire) != PENDING_SUSPEND_SUSPEND
+                let mut step1 = [HalReportPoint::empty(); MAX_FINGERS];
+                let step1_cnt = (*ctx).interp.eval_step(1, &mut step1) as i32;
+                let stationary =
+                    step1_cnt <= 0 || same_points(&step1, step1_cnt, &out_points, count);
+                if stationary
+                    || PENDING_SUSPEND.load(Ordering::Acquire) == PENDING_SUSPEND_SUSPEND
                 {
-                    let mut prev_emitted = out_points;
-                    let mut prev_cnt = count;
+                    PACER.emit_locked(report_fn, out_points.as_ptr(), count);
+                } else {
+                    PACER.emit_locked(report_fn, step1.as_ptr(), step1_cnt);
+                    let mut prev_emitted = step1;
+                    let mut prev_cnt = step1_cnt;
                     let delayed_cnt = ((mult - 1) as usize).min(MAX_PACER_SUB_STEPS);
                     let sub_tick_ns = (*ctx).interp.effective_sub_tick_ns();
                     PACER.publish(sub_tick_ns, report_fn, delayed_cnt as u8, |k, step| {
-                        let sub_step = (k as u32) + 1;
-                        let sub_cnt = (*ctx).interp.eval_predict(sub_step, &mut step.points) as i32;
+                        let sub_step = (k as u32) + 2; // 2..=mult (final step == exact p2)
+                        let sub_cnt = (*ctx).interp.eval_step(sub_step, &mut step.points) as i32;
                         if sub_cnt > 0
+                            && sub_step < mult
                             && same_points(&step.points, sub_cnt, &prev_emitted, prev_cnt)
                         {
                             step.count = 0;
@@ -1859,7 +1865,8 @@ mod tests {
             let ctx = thp_oss_alg_create();
             assert!(!ctx.is_null());
             assert_eq!(thp_oss_alg_configure(ctx, types::VENDOR_ID_TIANMA), 0);
-            assert_eq!(thp_oss_alg_set_mode(ctx, modes::MODE_GAME_MODE, 1), 1);
+            // Unified 1:1: MODE_GAME_MODE stays local to edge zones (never forwards to IC).
+            assert_eq!(thp_oss_alg_set_mode(ctx, modes::MODE_GAME_MODE, 1), 0);
             assert_eq!(
                 thp_oss_alg_set_mode(ctx, modes::MODE_YAS_INTERP_TARGET_HZ, 960),
                 0
@@ -2214,10 +2221,20 @@ mod tests {
         }
         unsafe extern "C" fn mock_get_int(
             _tree: *const c_void,
-            _key: *const u8,
-            _def: i32,
+            key: *const u8,
+            def: i32,
         ) -> i32 {
-            types::VENDOR_ID_CSOT as i32
+            if !key.is_null() {
+                let mut i = 0usize;
+                let target = CFG_KEY_VENDOR_ID;
+                while i < target.len() && *key.add(i) == target[i] {
+                    if target[i] == 0 {
+                        return types::VENDOR_ID_CSOT as i32;
+                    }
+                    i += 1;
+                }
+            }
+            def
         }
 
         REPORT_CALLS.store(0, Ordering::SeqCst);
@@ -2309,14 +2326,14 @@ mod tests {
             cmd.mode = modes::MODE_YAS_TOUCH_PROFILE as u16;
             cmd.data_buf[0] = 3;
             assert_eq!((ops_ref.receive_common_data.unwrap())(&mut cmd, &mut fwd), -22);
-            cmd.data_buf[0] = 1; // FPS
+            cmd.data_buf[0] = 1; // Neutralized -> accepted with 0, stays locked to Unified 1:1 (0)
             assert_eq!((ops_ref.receive_common_data.unwrap())(&mut cmd, &mut fwd), 0);
             get_cmd.mode = modes::MODE_YAS_TOUCH_PROFILE as u16;
             assert_eq!(
                 (ops_ref.receive_common_data.unwrap())(&mut get_cmd, ptr::null_mut()),
                 0
             );
-            assert_eq!(get_cmd.data_buf[0], 1);
+            assert_eq!(get_cmd.data_buf[0], 0);
 
             // Disable edge filter so center swipes report cleanly
             cmd.mode = modes::MODE_EDGE_FILTER as u16;

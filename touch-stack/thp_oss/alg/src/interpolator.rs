@@ -416,6 +416,7 @@ impl AdaptiveInterpolator {
     /// current frame `p2` (zero-lag mode: `p2` is already emitted immediately on the RT thread).
     /// Applies deceleration damping and clamps `|Δ| <= |p2 - p1|`, returning exact `p2` on
     /// direction reversal or stationary hold.
+    #[allow(dead_code)]
     pub fn eval_predict(
         &self,
         sub_step: u32,
