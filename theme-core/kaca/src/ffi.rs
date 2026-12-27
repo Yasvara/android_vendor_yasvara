@@ -5,6 +5,10 @@
 
 use crate::{
     needs_sharp_backdrop, parse_custom_csv, plan_pyramid, solve_region, uses_r8_pyramid,
+    vk_engine::{
+        get_spv_words, plan_kaca_vk, record_vk_passes, YasKacaVkExecCtx, YasKacaVkPlan,
+        YasKacaVkQuery,
+    },
     YasKacaConfig, YasKacaPyramidPlan, YasKacaSurfaceUniforms,
 };
 
@@ -127,4 +131,77 @@ pub unsafe extern "C" fn yasvara_kaca_solve_region(
     unsafe {
         *out_uniforms = uniforms;
     }
+}
+
+/// Returns pointer + byte size of the embedded Vulkan 1.3 SPIR-V shader owned by `yasvara_kaca`.
+///
+/// # Safety
+/// `out_byte_len` may be null or a valid writable pointer.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_kaca_get_spv(
+    shader_id: u32,
+    out_byte_len: *mut usize,
+) -> *const u32 {
+    match get_spv_words(shader_id) {
+        Some(words) => {
+            if !out_byte_len.is_null() {
+                // SAFETY: per contract.
+                unsafe {
+                    *out_byte_len = core::mem::size_of_val(words);
+                }
+            }
+            words.as_ptr()
+        }
+        None => {
+            if !out_byte_len.is_null() {
+                // SAFETY: per contract.
+                unsafe {
+                    *out_byte_len = 0;
+                }
+            }
+            core::ptr::null()
+        }
+    }
+}
+
+/// Plans the dual-output Kaca Vulkan 1.3 blur + crisp optical glass pyramid in pure Rust.
+///
+/// # Safety
+/// `query` must be readable and `out_plan` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_kaca_plan_vk_pyramid(
+    query: *const YasKacaVkQuery,
+    out_plan: *mut YasKacaVkPlan,
+) {
+    if out_plan.is_null() {
+        return;
+    }
+    if query.is_null() {
+        // SAFETY: per contract.
+        unsafe {
+            *out_plan = YasKacaVkPlan::default();
+        }
+        return;
+    }
+    // SAFETY: per contract.
+    unsafe {
+        plan_kaca_vk(&*query, &mut *out_plan);
+    }
+}
+
+/// Records all Vulkan 1.3 blur + crisp optical glass passes directly into Skia's primary
+/// `VkCommandBuffer` from pure Rust (returns `1` on success, `0` on invalid input).
+///
+/// # Safety
+/// `ctx` and `plan` must be valid readable pointers with live Vulkan handles inside `ctx`.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_kaca_vk_record_passes(
+    ctx: *const YasKacaVkExecCtx,
+    plan: *const YasKacaVkPlan,
+) -> u32 {
+    if ctx.is_null() || plan.is_null() {
+        return 0;
+    }
+    // SAFETY: per contract.
+    unsafe { record_vk_passes(&*ctx, &*plan) }
 }

@@ -12,4 +12,5 @@ name = "yasvara_theme_core_bench"
 path = "src/bin/bench.rs"
 
 [dependencies]
+yasvara_hw = { path = "../../yasvara-hw/rust", features = ["std"] }
 yasvara_kaca = { path = "../kaca" }

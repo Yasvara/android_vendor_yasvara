@@ -1,0 +1,25 @@
+//
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+
+// Personal prebuilt iOS 27.2.1 variable fonts installed to /system_ext/fonts/ for 1:1 Lock Screen
+// and UI typography (`SFUI.ttf` wdth[30..150]/wght[1..1000]/opsz[17..96], `SFUIRounded.ttf`, `NewYork.ttf`).
+
+prebuilt_font {
+    name: "SFUI.ttf",
+    src: "SFUI.ttf",
+    system_ext_specific: true,
+}
+
+prebuilt_font {
+    name: "SFUIRounded.ttf",
+    src: "SFUIRounded.ttf",
+    system_ext_specific: true,
+}
+
+prebuilt_font {
+    name: "NewYork.ttf",
+    src: "NewYork.ttf",
+    system_ext_specific: true,
+}

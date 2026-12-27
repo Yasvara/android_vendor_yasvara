@@ -57,7 +57,44 @@ int main() {
         return 3;
     }
 
-    std::printf("yasvara_kaca_abi_check: OK (Config=%zu, Plan=%zu, Uniforms=%zu)\n",
-                sizeof(YasKacaConfig), sizeof(YasKacaPyramidPlan), sizeof(YasKacaSurfaceUniforms));
+    cfg.backdrop_archetype = YAS_KACA_IOS27_PASSCODE;
+    cfg.surface_archetype = YAS_KACA_IOS27_GLASS;
+    yasvara_kaca_solve_region(360.0f, 180.0f, 48.0f, 45, 10.0f, true, &cfg, &u);
+    if (u.shader_path != YAS_KACA_PATH_LIQUID_GLASS || u.needs_sharp_backdrop != 1) {
+        return 4;
+    }
+
+    size_t spvBytes = 0;
+    const uint32_t* spv = yasvara_kaca_get_spv(YAS_KACA_SPV_CRISP_GLASS_FRAG, &spvBytes);
+    if (!spv || spvBytes < 64 || spv[0] != 0x07230203u) {
+        return 5;
+    }
+
+    YasKacaVkQuery vkq{};
+    vkq.src_w = 1280;
+    vkq.src_h = 2772;
+    vkq.level_low = plan.level_low;
+    vkq.level_high = plan.level_high;
+    vkq.offset_low = plan.offset_low;
+    vkq.offset_high = plan.offset_high;
+    vkq.octave_blend_weight = plan.octave_blend_weight;
+    vkq.want_crisp_glass = 1;
+    vkq.crisp_step_px = 2.1f;
+    for (int i = 0; i < 4; ++i) {
+        vkq.level_width[i] = plan.level_width[i];
+        vkq.level_height[i] = plan.level_height[i];
+        vkq.level_clamp_max_x[i] = plan.level_clamp_max_x[i];
+        vkq.level_clamp_max_y[i] = plan.level_clamp_max_y[i];
+    }
+    YasKacaVkPlan vkPlan{};
+    yasvara_kaca_plan_vk_pyramid(&vkq, &vkPlan);
+    if (vkPlan.valid != 1 || vkPlan.has_crisp_glass != 1 ||
+        vkPlan.max_slot != YAS_KACA_VK_CRISP_SLOT) {
+        return 6;
+    }
+
+    std::printf("yasvara_kaca_abi_check: OK (Config=%zu, Plan=%zu, Uniforms=%zu, VkPlan=%zu)\n",
+                sizeof(YasKacaConfig), sizeof(YasKacaPyramidPlan), sizeof(YasKacaSurfaceUniforms),
+                sizeof(YasKacaVkPlan));
     return 0;
 }

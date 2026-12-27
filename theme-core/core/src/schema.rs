@@ -7,16 +7,120 @@
 //! `Secure.yasvara_theme` so malformed or unknown keys fall back strictly per-field.
 
 use yasvara_kaca::{
-    ARCH_CUSTOM, ARCH_FLUENT_ACRYLIC, ARCH_FROSTED_HAZE, ARCH_HYPER_FROST,
-    ARCH_LIQUID_GLASS_CLEAR, ARCH_LIQUID_GLASS_REGULAR, ARCH_OFF, ARCH_PRISMATIC_CROWN,
-    ARCH_STOCK_AOSP,
+    ARCH_CUSTOM, ARCH_FLUENT_ACRYLIC, ARCH_FROSTED_HAZE, ARCH_HYPER_FROST, ARCH_IOS27_GLASS,
+    ARCH_IOS27_PASSCODE, ARCH_LIQUID_GLASS_CLEAR, ARCH_LIQUID_GLASS_REGULAR, ARCH_OFF,
+    ARCH_PRISMATIC_CROWN, ARCH_STOCK_AOSP,
 };
+
+/// Unified top-level skin preset (`aosp`, `hyperos4`, `coloros`, `ios27`).
+/// Individual surfaces may still override the preset independently.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkinPreset {
+    Aosp = 0,
+    HyperOs4 = 1,
+    ColorOs = 2,
+    Ios27 = 3,
+}
+
+impl SkinPreset {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "hyperos4" | "hyperos" => Self::HyperOs4,
+            "coloros" | "coloros16" | "cos" => Self::ColorOs,
+            "ios27" | "ios" => Self::Ios27,
+            _ => Self::Aosp,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Aosp => "aosp",
+            Self::HyperOs4 => "hyperos4",
+            Self::ColorOs => "coloros",
+            Self::Ios27 => "ios27",
+        }
+    }
+}
+
+/// Pluggable Lock Screen skin style (`aosp`, `ios27`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockscreenStyle {
+    Stock = 0,
+    Ios27 = 1,
+}
+
+impl LockscreenStyle {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "ios27" | "ios" => Self::Ios27,
+            _ => Self::Stock,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Stock => "aosp",
+            Self::Ios27 => "ios27",
+        }
+    }
+}
+
+/// CoverSheet notification presentation mode for iOS 27 Lock Screen.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockscreenNotifMode {
+    Stack = 0,
+    Count = 1,
+    List = 2,
+}
+
+impl LockscreenNotifMode {
+    pub fn from_wire(s: &str) -> Self {
+        match s {
+            "count" => Self::Count,
+            "list" => Self::List,
+            _ => Self::Stack,
+        }
+    }
+
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Stack => "stack",
+            Self::Count => "count",
+            Self::List => "list",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LockscreenConfig {
+    pub style: LockscreenStyle,
+    pub notif_mode: LockscreenNotifMode,
+    pub clock_glass: bool,
+    pub adaptive_stretch: bool,
+    pub home_indicator: bool,
+}
+
+impl Default for LockscreenConfig {
+    fn default() -> Self {
+        Self {
+            style: LockscreenStyle::Stock,
+            notif_mode: LockscreenNotifMode::Stack,
+            clock_glass: true,
+            adaptive_stretch: true,
+            home_indicator: true,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsStyle {
     Stock,
     HyperOs4,
     ColorOs,
+    Ios27,
 }
 
 impl QsStyle {
@@ -24,6 +128,7 @@ impl QsStyle {
         match s {
             "hyperos4" | "hyperos" => Self::HyperOs4,
             "coloros" | "cos" => Self::ColorOs,
+            "ios27" | "ios" => Self::Ios27,
             _ => Self::Stock,
         }
     }
@@ -33,6 +138,7 @@ impl QsStyle {
             Self::Stock => "aosp",
             Self::HyperOs4 => "hyperos4",
             Self::ColorOs => "coloros",
+            Self::Ios27 => "ios27",
         }
     }
 }
@@ -42,6 +148,7 @@ pub enum PowerMenuStyle {
     Stock,
     HyperOs4,
     ColorOs,
+    Ios27,
 }
 
 impl PowerMenuStyle {
@@ -49,6 +156,7 @@ impl PowerMenuStyle {
         match s {
             "hyperos4" | "hyperos" => Self::HyperOs4,
             "coloros" | "cos" => Self::ColorOs,
+            "ios27" | "ios" => Self::Ios27,
             _ => Self::Stock,
         }
     }
@@ -58,6 +166,7 @@ impl PowerMenuStyle {
             Self::Stock => "aosp",
             Self::HyperOs4 => "hyperos4",
             Self::ColorOs => "coloros",
+            Self::Ios27 => "ios27",
         }
     }
 }
@@ -84,6 +193,7 @@ pub enum VolumeDialogStyle {
     Stock,
     HyperOs4,
     ColorOs,
+    Ios27,
 }
 
 impl VolumeDialogStyle {
@@ -91,6 +201,7 @@ impl VolumeDialogStyle {
         match s {
             "hyperos4" | "hyperos" => Self::HyperOs4,
             "coloros" | "cos" => Self::ColorOs,
+            "ios27" | "ios" => Self::Ios27,
             _ => Self::Stock,
         }
     }
@@ -100,6 +211,7 @@ impl VolumeDialogStyle {
             Self::Stock => "aosp",
             Self::HyperOs4 => "hyperos4",
             Self::ColorOs => "coloros",
+            Self::Ios27 => "ios27",
         }
     }
 }
@@ -153,6 +265,8 @@ pub fn archetype_from_wire(s: &str) -> u32 {
         "fluent_acrylic" => ARCH_FLUENT_ACRYLIC,
         "prismatic_crown" => ARCH_PRISMATIC_CROWN,
         "custom" => ARCH_CUSTOM,
+        "ios27_glass" | "ios_glass" => ARCH_IOS27_GLASS,
+        "ios27_passcode" | "ios_passcode" => ARCH_IOS27_PASSCODE,
         _ => ARCH_STOCK_AOSP,
     }
 }
@@ -168,6 +282,8 @@ pub const fn archetype_to_wire(id: u32) -> &'static str {
         ARCH_FLUENT_ACRYLIC => "fluent_acrylic",
         ARCH_PRISMATIC_CROWN => "prismatic_crown",
         ARCH_CUSTOM => "custom",
+        ARCH_IOS27_GLASS => "ios27_glass",
+        ARCH_IOS27_PASSCODE => "ios27_passcode",
         _ => "stock_aosp",
     }
 }
@@ -533,10 +649,24 @@ mod tests {
 
     #[test]
     fn archetype_wire_roundtrip() {
-        for id in 0..=8 {
+        for id in 0..=10 {
             assert_eq!(archetype_from_wire(archetype_to_wire(id)), id);
         }
         assert_eq!(archetype_from_wire("unknown_future"), ARCH_STOCK_AOSP);
+    }
+
+    #[test]
+    fn skin_preset_and_lockscreen_wire_roundtrip() {
+        for p in [SkinPreset::Aosp, SkinPreset::HyperOs4, SkinPreset::ColorOs, SkinPreset::Ios27] {
+            assert_eq!(SkinPreset::from_wire(p.wire()), p);
+        }
+        for ls in [LockscreenStyle::Stock, LockscreenStyle::Ios27] {
+            assert_eq!(LockscreenStyle::from_wire(ls.wire()), ls);
+        }
+        for nm in [LockscreenNotifMode::Stack, LockscreenNotifMode::Count, LockscreenNotifMode::List] {
+            assert_eq!(LockscreenNotifMode::from_wire(nm.wire()), nm);
+        }
+        assert_eq!(LockscreenConfig::default().style, LockscreenStyle::Stock);
     }
 
     #[test]

@@ -14,6 +14,7 @@
 pub mod audio_pack;
 pub mod bootanim_pack;
 pub mod charger_pack;
+pub mod ios27_optics;
 pub mod qs_layout;
 pub mod schema;
 pub mod sfnt;

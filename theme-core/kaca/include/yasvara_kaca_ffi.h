@@ -24,6 +24,9 @@ enum YasKacaArchetype : uint32_t {
     YAS_KACA_FLUENT_ACRYLIC       = 6, /* Deep acrylic (dialogs / popups, WCAG 6.62:1) */
     YAS_KACA_PRISMATIC_CROWN      = 7, /* High-dispersion interactive press / morph */
     YAS_KACA_CUSTOM               = 8, /* Studio custom parameters */
+    YAS_KACA_IOS27_GLASS          = 9, /* iOS 27.2.1 CoreMaterial Liquid Glass */
+    YAS_KACA_IOS27_PASSCODE       = 10, /* iOS 27.2.1 CoverSheet Passcode backdrop (r=20, t=0.15) */
+    YAS_KACA_MAX_ARCHETYPE        = 10,
 };
 
 /* Shader dispatch class returned by yasvara_kaca_solve_region(). */
@@ -138,6 +141,128 @@ void yasvara_kaca_solve_region(
     bool is_rounded_region,
     const YasKacaConfig* cfg,
     YasKacaSurfaceUniforms* out_uniforms);
+
+/* ── Pure-Rust Direct Vulkan 1.3 Dual-Output Kaca Blur & Optical Glass Engine ── */
+
+#define YAS_KACA_VK_MAX_PASSES 12u
+#define YAS_KACA_VK_MAX_SLOTS  5u
+#define YAS_KACA_VK_CRISP_SLOT 4u
+#define YAS_KACA_VK_SRC_INPUT  255u
+#define YAS_KACA_NUM_PIPES     5u
+
+enum YasKacaSpvShaderId : uint32_t {
+    YAS_KACA_SPV_FULLSCREEN_VERT   = 0,
+    YAS_KACA_SPV_QUARTER_DOWN_FRAG = 1,
+    YAS_KACA_SPV_HALF_DOWN_FRAG    = 2,
+    YAS_KACA_SPV_STOCK_UP_FRAG     = 3,
+    YAS_KACA_SPV_KACA_UP_FRAG      = 4,
+    YAS_KACA_SPV_CRISP_GLASS_FRAG  = 5,
+};
+
+enum YasKacaVkPipeId : uint8_t {
+    YAS_KACA_PIPE_QUARTER_DOWN = 0,
+    YAS_KACA_PIPE_HALF_DOWN    = 1,
+    YAS_KACA_PIPE_STOCK_UP     = 2,
+    YAS_KACA_PIPE_KACA_UP      = 3,
+    YAS_KACA_PIPE_CRISP_GLASS  = 4,
+};
+
+typedef struct YasKacaVkQuery {
+    uint32_t src_w;
+    uint32_t src_h;
+    float blur_rect_left;
+    float blur_rect_top;
+    uint32_t level_low;
+    uint32_t level_high;
+    float offset_low;
+    float offset_high;
+    float octave_blend_weight;
+    uint32_t want_crisp_glass;
+    float crisp_step_px;
+    uint32_t _pad;
+    uint32_t level_width[4];
+    uint32_t level_height[4];
+    float level_clamp_max_x[4];
+    float level_clamp_max_y[4];
+} YasKacaVkQuery;
+
+typedef struct YasKacaVkPass {
+    uint8_t src_slot;
+    uint8_t dst_slot;
+    uint8_t shader;
+    uint8_t blend_src_over;
+    uint32_t dst_w;
+    uint32_t dst_h;
+    float uv_scale_x;
+    float uv_scale_y;
+    float uv_bias_x;
+    float uv_bias_y;
+    float clamp_min_x;
+    float clamp_min_y;
+    float clamp_max_x;
+    float clamp_max_y;
+    float step_scale_x;
+    float step_scale_y;
+    float cross_fade;
+    float weighted_cross_fade;
+} YasKacaVkPass;
+
+typedef struct YasKacaVkPlan {
+    uint8_t pass_count;
+    uint8_t max_slot;
+    uint8_t has_crisp_glass;
+    uint8_t valid;
+    float output_inv_scale;
+    YasKacaVkPass passes[YAS_KACA_VK_MAX_PASSES];
+} YasKacaVkPlan;
+
+typedef struct YasKacaVkSlotBinding {
+    uint64_t framebuffer;
+    uint64_t desc_set;
+    uint32_t width;
+    uint32_t height;
+} YasKacaVkSlotBinding;
+
+typedef void (*YasKacaPfnCmdBeginRenderPass)(void* cmd, const void* begin_info, uint32_t contents);
+typedef void (*YasKacaPfnCmdEndRenderPass)(void* cmd);
+typedef void (*YasKacaPfnCmdBindPipeline)(void* cmd, uint32_t bind_point, uint64_t pipeline);
+typedef void (*YasKacaPfnCmdSetViewport)(void* cmd, uint32_t first, uint32_t count, const void* vp);
+typedef void (*YasKacaPfnCmdSetScissor)(void* cmd, uint32_t first, uint32_t count, const void* sc);
+typedef void (*YasKacaPfnCmdBindDescriptorSets)(void* cmd, uint32_t bind_point, uint64_t layout,
+                                                uint32_t first_set, uint32_t set_count,
+                                                const uint64_t* sets, uint32_t dyn_count,
+                                                const uint32_t* dyn_offsets);
+typedef void (*YasKacaPfnCmdPushConstants)(void* cmd, uint64_t layout, uint32_t stage_flags,
+                                           uint32_t offset, uint32_t size, const void* values);
+typedef void (*YasKacaPfnCmdDraw)(void* cmd, uint32_t vertex_count, uint32_t instance_count,
+                                  uint32_t first_vertex, uint32_t first_instance);
+
+typedef struct YasKacaVkExecCtx {
+    void* cmd;
+    uint64_t pipeline_layout;
+    uint64_t render_pass_discard;
+    uint64_t render_pass_load;
+    uint64_t pipelines_src[YAS_KACA_NUM_PIPES];
+    uint64_t pipelines_over[YAS_KACA_NUM_PIPES];
+    uint64_t input_desc_set;
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t slot_count;
+    uint32_t _pad;
+    YasKacaVkSlotBinding slots[YAS_KACA_VK_MAX_SLOTS];
+    YasKacaPfnCmdBeginRenderPass cmd_begin_render_pass;
+    YasKacaPfnCmdEndRenderPass cmd_end_render_pass;
+    YasKacaPfnCmdBindPipeline cmd_bind_pipeline;
+    YasKacaPfnCmdSetViewport cmd_set_viewport;
+    YasKacaPfnCmdSetScissor cmd_set_scissor;
+    YasKacaPfnCmdBindDescriptorSets cmd_bind_descriptor_sets;
+    YasKacaPfnCmdPushConstants cmd_push_constants;
+    YasKacaPfnCmdDraw cmd_draw;
+} YasKacaVkExecCtx;
+
+const uint32_t* yasvara_kaca_get_spv(uint32_t shader_id, size_t* out_byte_len);
+void yasvara_kaca_plan_vk_pyramid(const YasKacaVkQuery* query, YasKacaVkPlan* out_plan);
+uint32_t yasvara_kaca_vk_record_passes(const YasKacaVkExecCtx* ctx, const YasKacaVkPlan* plan);
 
 #ifdef __cplusplus
 } // extern "C"
