@@ -1019,6 +1019,21 @@ DisplayError ConcurrencyMgr::SetPowerMode(uint64_t display, int32_t int_mode) {
     return kErrorParameters;
   }
 
+  // Cancel any queued async POWER_MODE_OFF or wait for an in-flight one on this display
+  // so a subsequent POWER_MODE_ON/DOZE can never be overwritten by a delayed worker OFF.
+  if (enable_async_powermode_off_) {
+    std::unique_lock<std::mutex> lk(async_power_off_mutex_);
+    if (async_power_off_pending_ && async_power_off_display_ == display) {
+      if (int_mode == INT32(SDMPowerMode::POWER_MODE_OFF)) {
+        return kErrorNone;
+      }
+      async_power_off_pending_ = false;
+    }
+    if (async_power_off_in_progress_ && async_power_off_display_ == display) {
+      async_power_off_done_cv_.wait(lk, [this]() { return !async_power_off_in_progress_; });
+    }
+  }
+
   bool is_builtin = false;
   bool is_power_off = false;
   {
@@ -1039,7 +1054,12 @@ DisplayError ConcurrencyMgr::SetPowerMode(uint64_t display, int32_t int_mode) {
 }
 
 void ConcurrencyMgr::InitAsyncPowerModeOffThread() {
-  async_power_off_exit_ = false;
+  {
+    std::lock_guard<std::mutex> lk(async_power_off_mutex_);
+    async_power_off_exit_ = false;
+    async_power_off_pending_ = false;
+    async_power_off_in_progress_ = false;
+  }
   async_power_off_thread_ = std::thread(&ConcurrencyMgr::AsyncSetPowerModeOffHandler, this);
 }
 
@@ -1048,6 +1068,7 @@ void ConcurrencyMgr::DeinitAsyncPowerModeOffThread() {
     {
       std::lock_guard<std::mutex> lk(async_power_off_mutex_);
       async_power_off_exit_ = true;
+      async_power_off_pending_ = false;
     }
     async_power_off_cv_.notify_one();
     async_power_off_thread_.join();
@@ -1055,12 +1076,13 @@ void ConcurrencyMgr::DeinitAsyncPowerModeOffThread() {
 }
 
 DisplayError ConcurrencyMgr::AsyncSetPowerModeOff(Display display) {
-  if (async_power_off_processing_.load(std::memory_order_acquire)) {
-    return kErrorDeviceBusy;
-  }
   {
     std::lock_guard<std::mutex> lk(async_power_off_mutex_);
+    if (async_power_off_pending_ || async_power_off_in_progress_) {
+      return kErrorDeviceBusy;
+    }
     async_power_off_display_ = display;
+    async_power_off_pending_ = true;
   }
   async_power_off_cv_.notify_one();
   return kErrorNone;
@@ -1070,16 +1092,22 @@ void ConcurrencyMgr::AsyncSetPowerModeOffHandler() {
   prctl(PR_SET_NAME, "AsyncPowerOff", 0, 0, 0);
   std::unique_lock<std::mutex> lk(async_power_off_mutex_);
   while (true) {
-    async_power_off_cv_.wait(lk);
+    async_power_off_cv_.wait(lk, [this]() {
+      return async_power_off_exit_ || async_power_off_pending_;
+    });
     if (async_power_off_exit_) {
       break;
     }
     Display d = async_power_off_display_;
+    async_power_off_pending_ = false;
+    async_power_off_in_progress_ = true;
     async_power_off_processing_.store(true, std::memory_order_release);
     lk.unlock();
     MiSetPowerMode(d, INT32(SDMPowerMode::POWER_MODE_OFF));
     lk.lock();
+    async_power_off_in_progress_ = false;
     async_power_off_processing_.store(false, std::memory_order_release);
+    async_power_off_done_cv_.notify_all();
   }
 }
 
@@ -1162,31 +1190,50 @@ DisplayError ConcurrencyMgr::MiSetPowerMode(Display display, int int_mode) {
     return kErrorNotSupported;
   }
 
-  SDMPowerMode last_power_mode = sdm_display_[display]->GetCurrentPowerMode();
+  SDMPowerMode last_power_mode = SDMPowerMode::POWER_MODE_OFF;
+  {
+    SCOPE_LOCK(locker_[display]);
+    if (!sdm_display_[display]) {
+      DTRACE_END();
+      return kErrorParameters;
+    }
+    last_power_mode = sdm_display_[display]->GetCurrentPowerMode();
+  }
 
   if (last_power_mode == mode) {
     DTRACE_END();
     return kErrorNone;
   }
 
-  if (mode == SDMPowerMode::POWER_MODE_OFF || mode == SDMPowerMode::POWER_MODE_DOZE_SUSPEND) {
-    disp_->GetActiveDisplays().erase(display);
-  } else {
-    DisplayMapInfo *disp_map_info = nullptr;
-    int display_type = qdutilsDisplayType::DISPLAY_PRIMARY;
+  DisplayMapInfo *prev_active_info = nullptr;
+  bool had_prev_active = false;
+  {
+    std::lock_guard<std::mutex> active_lk(active_displays_mutex_);
+    auto &active_displays = disp_->GetActiveDisplays();
+    auto prev_it = active_displays.find(display);
+    if (prev_it != active_displays.end()) {
+      had_prev_active = true;
+      prev_active_info = prev_it->second;
+    }
+    if (mode == SDMPowerMode::POWER_MODE_OFF || mode == SDMPowerMode::POWER_MODE_DOZE_SUSPEND) {
+      active_displays.erase(display);
+    } else {
+      DisplayMapInfo *disp_map_info = nullptr;
+      int display_type = qdutilsDisplayType::DISPLAY_PRIMARY;
 
-    for (; display_type <= qdutilsDisplayType::DISPLAY_VIRTUAL_2; display_type++) {
-      for (auto &map_info : disp_->GetDisplayMapInfo(display_type)) {
-        if (display != map_info.client_id)
-          continue;
+      for (; display_type <= qdutilsDisplayType::DISPLAY_VIRTUAL_2; display_type++) {
+        for (auto &map_info : disp_->GetDisplayMapInfo(display_type)) {
+          if (display != map_info.client_id)
+            continue;
 
-        disp_map_info = &map_info;
-        break;
-      }
+          disp_map_info = &map_info;
+          break;
+        }
 
-      if (disp_map_info != nullptr) {
-        disp_->GetActiveDisplays().insert(std::make_pair(disp_map_info->client_id, disp_map_info));
-        break;
+        if (disp_map_info != nullptr) {
+          active_displays.insert(std::make_pair(disp_map_info->client_id, disp_map_info));
+          break;
+        }
       }
     }
   }
@@ -1194,11 +1241,19 @@ DisplayError ConcurrencyMgr::MiSetPowerMode(Display display, int int_mode) {
   auto error = CallDisplayFunction(display, &SDMDisplay::SetPowerMode, mode,
                                    false /* teardown */);
   if (error != kErrorNone) {
+    std::lock_guard<std::mutex> active_lk(active_displays_mutex_);
+    auto &active_displays = disp_->GetActiveDisplays();
+    if (had_prev_active) {
+      active_displays[display] = prev_active_info;
+    } else {
+      active_displays.erase(display);
+    }
     DTRACE_END();
     return error;
   }
   // Reset idle pc ref count on suspend, as we enable idle pc during suspend.
   if (mode == SDMPowerMode::POWER_MODE_OFF) {
+    SCOPE_LOCK(locker_[display]);
     idle_pc_ref_cnt_ = 0;
   }
 
@@ -1561,12 +1616,15 @@ void ConcurrencyMgr::HandlePendingPowerMode(
 
     SDMPowerMode pending_mode = sdm_display_[display]->GetPendingPowerMode();
 
-    if (pending_mode == SDMPowerMode::POWER_MODE_OFF ||
-        pending_mode == SDMPowerMode::POWER_MODE_DOZE_SUSPEND) {
-      disp_->GetActiveDisplays().erase(display);
-    } else {
-      if (disp_map_info != nullptr) {
-        disp_->GetActiveDisplays().insert(std::make_pair(disp_map_info->client_id, disp_map_info));
+    {
+      std::lock_guard<std::mutex> active_lk(active_displays_mutex_);
+      if (pending_mode == SDMPowerMode::POWER_MODE_OFF ||
+          pending_mode == SDMPowerMode::POWER_MODE_DOZE_SUSPEND) {
+        disp_->GetActiveDisplays().erase(display);
+      } else {
+        if (disp_map_info != nullptr) {
+          disp_->GetActiveDisplays().insert(std::make_pair(disp_map_info->client_id, disp_map_info));
+        }
       }
     }
     DisplayError error =
@@ -2094,8 +2152,12 @@ DisplayError ConcurrencyMgr::CommitOrPrepare(
   {
     SEQUENCE_ENTRY_SCOPE_LOCK(locker_[display]);
     sdm_display_[display]->ProcessActiveConfigChange();
-    sdm_display_[display]->IsMultiDisplay(
-        (disp_->GetActiveDisplays().size() > 1) ? true : false);
+    bool is_multi_display = false;
+    {
+      std::lock_guard<std::mutex> active_lk(active_displays_mutex_);
+      is_multi_display = (disp_->GetActiveDisplays().size() > 1);
+    }
+    sdm_display_[display]->IsMultiDisplay(is_multi_display);
     status = sdm_display_[display]->CommitOrPrepare(
         validate_only, out_retire_fence, out_num_types, out_num_requests,
         needs_commit);

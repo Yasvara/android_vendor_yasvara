@@ -273,7 +273,7 @@ void DRMPPManager::Init(const DRMPropertyManager &pm , uint32_t object_type) {
 void DRMPPManager::GetPPInfo(DRMPPFeatureInfo *info) {
   if (!info)
     return;
-  if (info->id > kPPFeaturesMax)
+  if (info->id >= kPPFeaturesMax)
     return;
 
   info->version = pp_prop_map_[info->id].version;
@@ -348,26 +348,32 @@ int DRMPPManager::SetPPBlobProperty(drmModeAtomicReq *req, uint32_t obj_id,
     return 0;
   }
 
-  /* free previously created blob for this feature if exist */
-  if (prop_info->blob_id[prop_info->blob_id_index] > 0) {
-    ret = drmModeDestroyPropertyBlob(fd_, prop_info->blob_id[prop_info->blob_id_index]);
-    if (ret) {
-      DRM_LOGE("failed to destroy property blob for feature %d, ret = %d", feature.id, ret);
-      return ret;
-    } else {
-      prop_info->blob_id[prop_info->blob_id_index] = 0;
-    }
-  }
-
   ret = drmModeCreatePropertyBlob(fd_, feature.payload, feature.payload_size, &blob_id);
   if (ret || blob_id == 0) {
     DRM_LOGE("failed to create property blob ret %d, blob_id = %d", ret, blob_id);
     return DRM_ERR_INVALID;
   }
 
+  int add_ret = drmModeAtomicAddProperty(req, obj_id, prop_info->prop_id, blob_id);
+  if (add_ret < 0) {
+    DRM_LOGE("failed to add blob property ret %d id %u blob %u", add_ret, prop_info->prop_id,
+             blob_id);
+    drmModeDestroyPropertyBlob(fd_, blob_id);
+    return add_ret;
+  }
+
+  /* free previously created blob in this ring slot only after new blob is created & staged */
+  if (prop_info->blob_id[prop_info->blob_id_index] > 0) {
+    int rm_ret = drmModeDestroyPropertyBlob(fd_, prop_info->blob_id[prop_info->blob_id_index]);
+    if (rm_ret) {
+      DRM_LOGW("failed to destroy old property blob %u for feature %d, ret = %d",
+               prop_info->blob_id[prop_info->blob_id_index], feature.id, rm_ret);
+    }
+    prop_info->blob_id[prop_info->blob_id_index] = 0;
+  }
+
   prop_info->blob_id[prop_info->blob_id_index] = blob_id;
-  prop_info->blob_id_index = (++prop_info->blob_id_index) % NUM_CACHED_BLOB_ID;
-  drmModeAtomicAddProperty(req, obj_id, prop_info->prop_id, blob_id);
+  prop_info->blob_id_index = (prop_info->blob_id_index + 1) % NUM_CACHED_BLOB_ID;
 
 #endif
   return ret;

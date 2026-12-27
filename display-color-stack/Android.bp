@@ -54,6 +54,7 @@ cc_defaults {
 // ---------------------------------------------------------------------------
 rust_ffi_static {
     name: "libyasvara_display_color_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
     crate_name: "yasvara_display_color_rs",
     srcs: ["rust/src/lib.rs"],
     export_include_dirs: ["rust/include"],

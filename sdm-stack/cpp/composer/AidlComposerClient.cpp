@@ -40,6 +40,22 @@ namespace composer3 {
 using MetadataType = vendor_qti_hardware_display_common_MetadataType;
 using sdm::HWCParcel;
 
+static Error ToHwc3Error(sdm::DisplayError err, Error fallback = Error::BadParameter) {
+  switch (err) {
+    case sdm::kErrorNone:
+      return Error::None;
+    case sdm::kErrorParameters:
+      return Error::BadParameter;
+    case sdm::kErrorResources:
+    case sdm::kErrorMemory:
+      return Error::NoResources;
+    case sdm::kErrorNotSupported:
+      return Error::Unsupported;
+    default:
+      return fallback;
+  }
+}
+
 ComposerHandleImporter mHandleImporter;
 
 BufferCacheEntry::BufferCacheEntry() : mHandle(nullptr) {}
@@ -117,6 +133,10 @@ AidlComposerClient::~AidlComposerClient() {
   ALOGW("%s: Destroying composer client", __FUNCTION__);
 
   lifecycle_->RegisterCompositorCallback(nullptr, false);
+  {
+    std::lock_guard<std::mutex> lock(m_callback_mutex_);
+    callback_.reset();
+  }
 
   // no need to grab the mutex as any in-flight hwbinder call would have
   // kept the client alive
@@ -804,7 +824,10 @@ ScopedAStatus AidlComposerClient::getDisplayDecorationSupport(
 
 ScopedAStatus AidlComposerClient::registerCallback(
     const std::shared_ptr<IComposerCallback> &in_callback) {
-  callback_ = in_callback;
+  {
+    std::lock_guard<std::mutex> lock(m_callback_mutex_);
+    callback_ = in_callback;
+  }
   lifecycle_->RegisterCompositorCallback(this, in_callback != nullptr);
   return ScopedAStatus::ok();
 }
@@ -1018,7 +1041,8 @@ ScopedAStatus AidlComposerClient::setIdleTimerEnabled(int64_t in_display, int32_
 }
 
 void AidlComposerClient::OnHotplug(uint64_t in_display, bool in_connected) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
     return;
   }
@@ -1030,7 +1054,7 @@ void AidlComposerClient::OnHotplug(uint64_t in_display, bool in_connected) {
     }
   }
 
-  callback_->onHotplug(in_display, in_connected);
+  cb->onHotplug(in_display, in_connected);
 
   if (!in_connected) {
     // Trigger refresh to make sure disconnect event received/updated properly by SurfaceFlinger.
@@ -1054,36 +1078,40 @@ void AidlComposerClient::OnHotplug(uint64_t in_display, bool in_connected) {
 }
 
 void AidlComposerClient::OnRefresh(uint64_t in_display) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
     return;
   }
-  callback_->onRefresh(in_display);
+  cb->onRefresh(in_display);
   // hwc2_callback_data_t used here originally with a callback ret status log
 }
 
 void AidlComposerClient::OnSeamlessPossible(uint64_t in_display) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
     return;
   }
 
-  callback_->onSeamlessPossible(in_display);
+  cb->onSeamlessPossible(in_display);
 }
 
 void AidlComposerClient::OnVsync(uint64_t in_display, int64_t in_timestamp,
                                  int32_t in_vsync_period_nanos) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
     return;
   }
-  callback_->onVsync(in_display, in_timestamp, in_vsync_period_nanos);
+  cb->onVsync(in_display, in_timestamp, in_vsync_period_nanos);
   // hwc2_callback_data_t used here originally with a callback ret status log
 }
 
 void AidlComposerClient::OnVsyncPeriodTimingChanged(
     uint64_t in_display, const SDMVsyncPeriodChangeTimeline &in_updated_timeline) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
 
     return;
@@ -1094,16 +1122,17 @@ void AidlComposerClient::OnVsyncPeriodTimingChanged(
   timeline.refreshRequired = in_updated_timeline.refreshRequired;
   timeline.refreshTimeNanos = in_updated_timeline.refreshTimeNanos;
 
-  callback_->onVsyncPeriodTimingChanged(in_display, timeline);
+  cb->onVsyncPeriodTimingChanged(in_display, timeline);
   // hwc2_callback_data_t used here originally with a callback ret status log
 }
 
 void AidlComposerClient::OnVsyncIdle(uint64_t in_display) {
-  if (!callback_) {
+  auto cb = getCallback();
+  if (!cb) {
     ALOGW("%s: Callback not registered or SF is unavailable.", __FUNCTION__);
     return;
   }
-  callback_->onVsyncIdle(in_display);
+  cb->onVsyncIdle(in_display);
 }
 
 Error AidlComposerClient::getDisplayReadbackBuffer(int64_t display,
@@ -1300,10 +1329,11 @@ void AidlComposerClient::CommandEngine::executeSetClientTarget(int64_t display,
   auto fd = sfd.get();
   *sfd.getR() = -1;
 
-  fence = Fence::Create(fd, "fbt");
-  if (fence == nullptr) {
-    ALOGV("%s: Failed to dup fence %d", __FUNCTION__, fd);
-    sync_wait(fd, -1);
+  if (fd >= 0) {
+    fence = Fence::Create(fd, "fbt");
+    if (fence == nullptr) {
+      ALOGE("%s: Failed to create fence from fd %d", __FUNCTION__, fd);
+    }
   }
 
   uint32_t size = command.damage.size();
@@ -1317,10 +1347,17 @@ void AidlComposerClient::CommandEngine::executeSetClientTarget(int64_t display,
   if (err == Error::None) {
     auto error = mClient.drawcycle_->SetClientTarget(display, clientTarget, fence,
                                                      INT32(command.dataspace), region, 0);
-    auto updateBufErr = updateBuffer(display, -1, BufferCache::CLIENT_TARGETS, command.buffer.slot,
-                                     useCache, clientTarget);
     if (error == sdm::kErrorNone) {
-      err = updateBufErr;
+      err = updateBuffer(display, -1, BufferCache::CLIENT_TARGETS, command.buffer.slot,
+                         useCache, clientTarget);
+      if (err != Error::None && !useCache && clientTarget) {
+        mHandleImporter.freeBuffer(clientTarget);
+      }
+    } else {
+      if (!useCache && clientTarget) {
+        mHandleImporter.freeBuffer(clientTarget);
+      }
+      err = ToHwc3Error(error, Error::BadParameter);
     }
   }
 
@@ -1372,20 +1409,28 @@ void AidlComposerClient::CommandEngine::executeSetOutputBuffer(uint64_t display,
   auto fd = sfd.get();
   *sfd.getR() = -1;
 
-  fence = Fence::Create(fd, "outbuf");
-  if (fence == nullptr) {
-    ALOGV("%s: Failed to dup fence %d", __FUNCTION__, fd);
-    sync_wait(fd, -1);
+  if (fd >= 0) {
+    fence = Fence::Create(fd, "outbuf");
+    if (fence == nullptr) {
+      ALOGE("%s: Failed to create fence from fd %d", __FUNCTION__, fd);
+    }
   }
 
   auto err = lookupBuffer(display, -1, BufferCache::OUTPUT_BUFFERS, buffer.slot, useCache,
                           &outputBuffer);
   if (err == Error::None) {
-    mClient.drawcycle_->SetOutputBuffer(display, outputBuffer, fence);
-    auto updateBufErr =
-        updateBuffer(display, -1, BufferCache::OUTPUT_BUFFERS, buffer.slot, useCache, outputBuffer);
-    if (err == Error::None) {
-      err = updateBufErr;
+    auto error = mClient.drawcycle_->SetOutputBuffer(display, outputBuffer, fence);
+    if (error == sdm::kErrorNone) {
+      err = updateBuffer(display, -1, BufferCache::OUTPUT_BUFFERS, buffer.slot, useCache,
+                         outputBuffer);
+      if (err != Error::None && !useCache && outputBuffer) {
+        mHandleImporter.freeBuffer(outputBuffer);
+      }
+    } else {
+      if (!useCache && outputBuffer) {
+        mHandleImporter.freeBuffer(outputBuffer);
+      }
+      err = ToHwc3Error(error, Error::BadParameter);
     }
   }
 
@@ -1506,10 +1551,11 @@ void AidlComposerClient::CommandEngine::executeSetLayerBuffer(int64_t display, i
   auto fd = sfd.get();
   *sfd.getR() = -1;
 
-  fence = Fence::Create(fd, "layer");
-  if (fence == nullptr) {
-    ALOGV("%s: Failed to dup fence %d", __FUNCTION__, fd);
-    sync_wait(fd, -1);
+  if (fd >= 0) {
+    fence = Fence::Create(fd, "layer");
+    if (fence == nullptr) {
+      ALOGE("%s: Failed to create fence from fd %d", __FUNCTION__, fd);
+    }
   }
 
   auto error = lookupBuffer(display, layer, BufferCache::LAYER_BUFFERS, buffer.slot, useCache,
@@ -1517,10 +1563,17 @@ void AidlComposerClient::CommandEngine::executeSetLayerBuffer(int64_t display, i
 
   if (error == Error::None) {
     auto err = mClient.layer_builder_->SetLayerBuffer(display, layer, layerBuffer, fence);
-    auto updateBufErr = updateBuffer(display, layer, BufferCache::LAYER_BUFFERS, buffer.slot,
-                                     useCache, layerBuffer);
-    if (static_cast<Error>(error) == Error::None) {
-      error = updateBufErr;
+    if (err == sdm::kErrorNone) {
+      error = updateBuffer(display, layer, BufferCache::LAYER_BUFFERS, buffer.slot,
+                           useCache, layerBuffer);
+      if (error != Error::None && !useCache && layerBuffer) {
+        mHandleImporter.freeBuffer(layerBuffer);
+      }
+    } else {
+      if (!useCache && layerBuffer) {
+        mHandleImporter.freeBuffer(layerBuffer);
+      }
+      error = ToHwc3Error(err, Error::BadLayer);
     }
   }
 
@@ -1891,10 +1944,11 @@ void AidlComposerClient::CommandEngine::executeSetClientTarget_3_1(int64_t displ
   auto fd = sfd.get();
   *sfd.getR() = -1;
 
-  fence = Fence::Create(fd, "fbt");
-  if (fence == nullptr) {
-    ALOGW("%s: Failed to dup fence %d", __FUNCTION__, fd);
-    sync_wait(fd, -1);
+  if (fd >= 0) {
+    fence = Fence::Create(fd, "fbt");
+    if (fence == nullptr) {
+      ALOGE("%s: Failed to create fence from fd %d", __FUNCTION__, fd);
+    }
   }
 
   sdm::SDMRegion region = {};
@@ -1903,10 +1957,11 @@ void AidlComposerClient::CommandEngine::executeSetClientTarget_3_1(int64_t displ
   if (err == Error::None) {
     auto error = mClient.drawcycle_->SetClientTarget(
         display, clientTarget, fence, INT32(command.dataspace), region, 3 /* version*/);
-    auto updateBufErr = updateBuffer(display, -1, BufferCache::CLIENT_TARGETS, command.buffer.slot,
-                                     useCache, clientTarget);
     if (error == sdm::kErrorNone) {
-      err = updateBufErr;
+      err = updateBuffer(display, -1, BufferCache::CLIENT_TARGETS, command.buffer.slot,
+                         useCache, clientTarget);
+    } else {
+      err = ToHwc3Error(error, Error::BadParameter);
     }
   }
   if (err != Error::None) {

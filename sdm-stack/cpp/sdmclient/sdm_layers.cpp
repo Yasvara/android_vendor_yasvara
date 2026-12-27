@@ -601,14 +601,47 @@ DisplayError SDMLayer::SetLayerColor(SDMColor color) {
     layer_->solid_fill_color = GetUint32Color(color);
     layer_->update_mask.set(kSurfaceInvalidate);
     surface_updated_ = true;
-  } else {
-    surface_updated_ = false;
   }
 
-  layer_->input_buffer.format = kFormatARGB8888;
+  if (!layer_->input_buffer.buffer_id) {
+    layer_->input_buffer.format = kFormatARGB8888;
+  }
   DLOGV_IF(kTagClient, "[%" PRIu64 "][%" PRIu64 "] Layer color set to %x",
            display_id_, id_, layer_->solid_fill_color);
   return kErrorNone;
+}
+
+void SDMLayer::SaveBufferDimsForSolidFill() {
+  if (!layer_) {
+    return;
+  }
+  if (!solid_fill_saved_buffer_ && layer_->input_buffer.buffer_id != 0) {
+    solid_fill_saved_buffer_ = true;
+    saved_sf_buffer_id_ = layer_->input_buffer.buffer_id;
+    saved_sf_width_ = layer_->input_buffer.width;
+    saved_sf_height_ = layer_->input_buffer.height;
+    saved_sf_unaligned_width_ = layer_->input_buffer.unaligned_width;
+    saved_sf_unaligned_height_ = layer_->input_buffer.unaligned_height;
+    saved_sf_format_ = layer_->input_buffer.format;
+    saved_sf_src_rect_ = layer_->src_rect;
+  }
+}
+
+void SDMLayer::RestoreBufferDimsFromSolidFill() {
+  if (!solid_fill_saved_buffer_) {
+    return;
+  }
+  if (layer_ && layer_->input_buffer.buffer_id != 0 &&
+      layer_->input_buffer.buffer_id == saved_sf_buffer_id_) {
+    layer_->input_buffer.width = saved_sf_width_;
+    layer_->input_buffer.height = saved_sf_height_;
+    layer_->input_buffer.unaligned_width = saved_sf_unaligned_width_;
+    layer_->input_buffer.unaligned_height = saved_sf_unaligned_height_;
+    layer_->input_buffer.format = saved_sf_format_;
+    layer_->src_rect = saved_sf_src_rect_;
+  }
+  solid_fill_saved_buffer_ = false;
+  saved_sf_buffer_id_ = 0;
 }
 
 DisplayError SDMLayer::SetLayerCompositionType(SDMCompositionType type) {

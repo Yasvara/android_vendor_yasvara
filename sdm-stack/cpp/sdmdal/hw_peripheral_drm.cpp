@@ -294,6 +294,9 @@ DisplayError HWPeripheralDRM::UpdateTransferTime(uint32_t transfer_time) {
 }
 
 DisplayError HWPeripheralDRM::Validate(HWLayersInfo *hw_layers_info) {
+  if (registry_.Register(hw_layers_info)) {
+    return kErrorParameters;
+  }
   SetDestScalarData(*hw_layers_info);
   SetIdlePCState();
   SetSelfRefreshState();
@@ -383,16 +386,25 @@ DisplayError HWPeripheralDRM::ConfigureLoopbackCAC(bool cac_enabled) {
 }
 
 DisplayError HWPeripheralDRM::Commit(HWLayersInfo *hw_layers_info) {
-  SetDestScalarData(*hw_layers_info);
+  // Register layer FBs and configure CAC loopback BEFORE queuing any properties or
+  // stack-local fence pointers (&cwb_fence_fd) into drm_atomic_intf_, so an early
+  // error return can never leave dangling pointers or stale props in drm_atomic_req_.
+  if (registry_.Register(hw_layers_info)) {
+    DLOGE("Registry::Register failed in HWPeripheralDRM::Commit!");
+    return kErrorParameters;
+  }
 
-  int64_t cwb_fence_fd = -1;
-  bool has_fence = SetupConcurrentWriteback(*hw_layers_info, false, &cwb_fence_fd);
   bool cac_enabled = IsCACEnabled(hw_layers_info);
   auto error = ConfigureLoopbackCAC(cac_enabled);
   if (error != kErrorNone) {
     DLOGE("Failed to configure CacLoopback!");
     return error;
   }
+
+  SetDestScalarData(*hw_layers_info);
+
+  int64_t cwb_fence_fd = -1;
+  bool has_fence = SetupConcurrentWriteback(*hw_layers_info, false, &cwb_fence_fd);
 
   SetIdlePCState();
   SetSelfRefreshState();

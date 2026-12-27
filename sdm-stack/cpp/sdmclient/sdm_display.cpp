@@ -859,6 +859,16 @@ void SDMDisplay::BuildLayerStack() {
                sdm_layer->GetId(), id_, type_);
     } else if (requested_composition == SDMCompositionType::COMP_SOLID_COLOR) {
       layer->flags.solid_fill = true;
+    } else if ((requested_composition == SDMCompositionType::COMP_DEVICE ||
+                requested_composition == SDMCompositionType::COMP_CURSOR) &&
+               (!layer->input_buffer.buffer_id || layer->input_buffer.planes[0].fd < 0)) {
+      layer->flags.skip = true;
+      DLOGW("Layer [%" PRIu64 "] marked as skip due to missing buffer (id=%" PRIu64 " fd=%d)",
+            sdm_layer->GetId(), layer->input_buffer.buffer_id, layer->input_buffer.planes[0].fd);
+    }
+
+    if (!layer->flags.solid_fill) {
+      sdm_layer->RestoreBufferDimsFromSolidFill();
     }
 
 #ifdef UDFPS_ZPOS
@@ -1026,19 +1036,25 @@ void SDMDisplay::BuildLayerStack() {
     }
     sdm_layer->SetLayerDisplayFrame(scaled_display_frame);
     sdm_layer->ResetPerFrameData();
-    // SDM requires these details even for solid fill
+    // SDM requires these details even for solid fill; preserve cached buffer dims across transitions
     if (layer->flags.solid_fill) {
+      sdm_layer->SaveBufferDimsForSolidFill();
       LayerBuffer *layer_buffer = &layer->input_buffer;
-      layer_buffer->width =
-          UINT32(layer->dst_rect.right - layer->dst_rect.left);
-      layer_buffer->height =
-          UINT32(layer->dst_rect.bottom - layer->dst_rect.top);
-      layer_buffer->unaligned_width = layer_buffer->width;
-      layer_buffer->unaligned_height = layer_buffer->height;
+      const uint32_t sf_w = (layer->dst_rect.right > layer->dst_rect.left)
+                                ? UINT32(layer->dst_rect.right - layer->dst_rect.left)
+                                : 0u;
+      const uint32_t sf_h = (layer->dst_rect.bottom > layer->dst_rect.top)
+                                ? UINT32(layer->dst_rect.bottom - layer->dst_rect.top)
+                                : 0u;
+      layer_buffer->width = sf_w;
+      layer_buffer->height = sf_h;
+      layer_buffer->unaligned_width = sf_w;
+      layer_buffer->unaligned_height = sf_h;
+      layer_buffer->format = kFormatARGB8888;
       layer->src_rect.left = 0;
       layer->src_rect.top = 0;
-      layer->src_rect.right = layer_buffer->width;
-      layer->src_rect.bottom = layer_buffer->height;
+      layer->src_rect.right = sf_w;
+      layer->src_rect.bottom = sf_h;
     }
 
     if (sdm_layer->HasMetaDataRefreshRate()) {

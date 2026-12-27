@@ -480,7 +480,13 @@ class AidlComposerClient : public BnComposerClient,
 
   QServiceBackend *qservice_ = nullptr;
 
+  std::shared_ptr<IComposerCallback> getCallback() {
+    std::lock_guard<std::mutex> lock(m_callback_mutex_);
+    return callback_;
+  }
+
   std::shared_ptr<IComposerCallback> callback_ = nullptr;
+  std::mutex m_callback_mutex_;
   std::mutex m_command_mutex_;
   std::mutex m_display_data_mutex_;
   std::mutex m_power_mode_mutex_;

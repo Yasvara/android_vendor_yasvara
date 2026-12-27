@@ -661,10 +661,14 @@ private:
   bool enable_async_powermode_off_ = false;
   std::thread async_power_off_thread_;
   bool async_power_off_exit_ = false;
+  bool async_power_off_pending_ = false;
+  bool async_power_off_in_progress_ = false;
   std::mutex async_power_off_mutex_;
   std::condition_variable async_power_off_cv_;
+  std::condition_variable async_power_off_done_cv_;
   Display async_power_off_display_ = 0;
   std::atomic<bool> async_power_off_processing_{false};
+  std::mutex active_displays_mutex_;
 
   CoreInterface *core_intf_ = nullptr;
   SDMCompositorCallbacks callbacks_{};

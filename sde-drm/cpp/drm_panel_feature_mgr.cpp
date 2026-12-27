@@ -103,6 +103,10 @@ DRMPanelFeatureMgrIntf *GetPanelFeatureManagerIntf() {
   return &panel_feature_mgr;
 }
 
+void NotifyPanelFeaturePostCommit(const DRMDisplayToken &token, bool success) {
+  panel_feature_mgr.PostCommit(token, success);
+}
+
 void DRMPanelFeatureMgr::Init(int fd, drmModeRes* res) {
   lock_guard<mutex> lock(lock_);
 
@@ -254,22 +258,25 @@ void DRMPanelFeatureMgr::Init(int fd, drmModeRes* res) {
 }
 
 void DRMPanelFeatureMgr::Deinit() {
-  int ret = 0;
-  for (int i = kDRMPanelFeatureDsppIndex; i < kDRMPanelFeatureMax; i++) {
-    DRMPanelFeatureID prop_id = static_cast<DRMPanelFeatureID>(i);
-    DRM_LOGD("size of queue %zu, feature %d", drm_prop_blob_ids_cache_[prop_id].size(), prop_id);
-    for (; drm_prop_blob_ids_cache_[prop_id].size();
-         drm_prop_blob_ids_cache_[prop_id].pop_front()) {
-      uint32_t blob_id = drm_prop_blob_ids_cache_[prop_id].front();
+  lock_guard<mutex> lock(lock_);
+  for (auto &entry : drm_prop_blob_ids_cache_) {
+    auto &queue = entry.second;
+    DRM_LOGD("size of queue %zu, key 0x%" PRIx64, queue.size(), entry.first);
+    while (!queue.empty()) {
+      uint32_t blob_id = queue.front();
+      queue.pop_front();
       if (blob_id) {
-        ret = drmModeDestroyPropertyBlob(dev_fd_, blob_id);
+        int ret = drmModeDestroyPropertyBlob(dev_fd_, blob_id);
         if (ret) {
-          DRM_LOGE("failed to destroy blob for feature %d, ret = %d", prop_id, ret);
-          return;
+          DRM_LOGE("failed to destroy blob %u for key 0x%" PRIx64 ", ret = %d",
+                   blob_id, entry.first, ret);
         }
       }
     }
   }
+  drm_prop_blob_ids_cache_.clear();
+  dirty_features_.clear();
+  inflight_features_.clear();
 }
 
 int DRMPanelFeatureMgr::InitObjectProps(int obj_id, int obj_type) {
@@ -604,6 +611,7 @@ void DRMPanelFeatureMgr::CommitPanelFeatures(drmModeAtomicReq *req, const DRMDis
     if (it->obj_id == token.crtc_id || it->obj_id == token.conn_id) {
       DRMPanelFeatureInfo info = *it;
       ApplyDirtyFeature(req, token, info);
+      inflight_features_.push_back(info);
       it = dirty_features_.erase(it);
     } else {
       it++;
@@ -630,10 +638,37 @@ void DRMPanelFeatureMgr::NullCommitPanelFeatures(drmModeAtomicReq *req,
       }
 
       ApplyDirtyFeature(req, token, info);
+      inflight_features_.push_back(info);
       it = dirty_features_.erase(it);
       apply_in_null_commit_.erase(info.obj_id);
     } else {
       it++;
+    }
+  }
+}
+
+void DRMPanelFeatureMgr::PostCommit(const DRMDisplayToken &token, bool success) {
+  lock_guard<mutex> lock(lock_);
+  if (inflight_features_.empty()) {
+    return;
+  }
+  for (auto it = inflight_features_.begin(); it != inflight_features_.end();) {
+    if (it->obj_id == token.crtc_id || it->obj_id == token.conn_id) {
+      if (!success) {
+        bool already_cached = false;
+        for (const auto &d : dirty_features_) {
+          if (d.obj_id == it->obj_id && d.prop_id == it->prop_id) {
+            already_cached = true;
+            break;
+          }
+        }
+        if (!already_cached) {
+          dirty_features_.push_back(*it);
+        }
+      }
+      it = inflight_features_.erase(it);
+    } else {
+      ++it;
     }
   }
 }
@@ -710,6 +745,7 @@ void DRMPanelFeatureMgr::ApplyDirtyFeature(drmModeAtomicReq *req, const DRMDispl
   }
   uint64_t value = 0;
 
+  uint32_t created_blob_id = 0;
   if (DRMPropType::kPropBlob == drm_prop_type_map_[info.prop_id]) {
     uint32_t blob_id = 0;
     if (!info.prop_ptr) {
@@ -731,32 +767,7 @@ void DRMPanelFeatureMgr::ApplyDirtyFeature(drmModeAtomicReq *req, const DRMDispl
       return;
     }
 
-    if (drm_prop_blob_ids_cache_[info.prop_id].size() > 2) {
-      DRM_LOGE("invalid blob count %zu, for feature = %d, clearing stale blobs",
-               drm_prop_blob_ids_cache_[info.prop_id].size(), info.prop_id);
-      for (; drm_prop_blob_ids_cache_[info.prop_id].size();
-           drm_prop_blob_ids_cache_[info.prop_id].pop_front()) {
-        uint32_t stale_blob_id = drm_prop_blob_ids_cache_[info.prop_id].front();
-        if (stale_blob_id) {
-          ret = drmModeDestroyPropertyBlob(dev_fd_, stale_blob_id);
-          if (ret) {
-            DRM_LOGE("failed to destroy blob for feature %d, ret = %d", info.prop_id, ret);
-            return;
-          }
-        }
-      }
-    } else if (drm_prop_blob_ids_cache_[info.prop_id].size() == 2) {
-      ret = drmModeDestroyPropertyBlob(dev_fd_, drm_prop_blob_ids_cache_[info.prop_id].front());
-      if (ret) {
-        DRM_LOGE("failed to destroy blob for feature %d, ret = %d", info.prop_id, ret);
-        return;
-      }
-      drm_prop_blob_ids_cache_[info.prop_id].pop_front();
-    }
-    drm_prop_blob_ids_cache_[info.prop_id].push_back(blob_id);
-    DRM_LOGD("size of queue %zu, property %d", drm_prop_blob_ids_cache_[info.prop_id].size(),
-             info.prop_id);
-
+    created_blob_id = blob_id;
     value = blob_id;
   } else if (DRMPropType::kPropRange == drm_prop_type_map_[info.prop_id]) {
     if (!info.prop_ptr) {
@@ -775,12 +786,35 @@ void DRMPanelFeatureMgr::ApplyDirtyFeature(drmModeAtomicReq *req, const DRMDispl
     value = info.prop_ptr;
   } else {
     DRM_LOGE("Unsupported property type id = %d size:%d", info.prop_id, info.prop_size);
+    return;
   }
 
   ret = drmModeAtomicAddProperty(req, info.obj_id, prop_id, value);
   if (ret < 0) {
     DRM_LOGE("failed to add property ret:%d, obj_id:%d prop_id:%x value:%" PRIu64,
               ret, info.obj_id, prop_id, value);
+    if (created_blob_id) {
+      drmModeDestroyPropertyBlob(dev_fd_, created_blob_id);
+    }
+    return;
+  }
+
+  if (created_blob_id) {
+    const uint64_t cache_key = MakeBlobCacheKey(info.obj_id, info.prop_id);
+    auto &queue = drm_prop_blob_ids_cache_[cache_key];
+    while (queue.size() >= 2) {
+      uint32_t stale_blob_id = queue.front();
+      queue.pop_front();
+      if (stale_blob_id) {
+        int rm_ret = drmModeDestroyPropertyBlob(dev_fd_, stale_blob_id);
+        if (rm_ret) {
+          DRM_LOGW("failed to destroy old blob %u for obj %u feature %d, ret = %d",
+                   stale_blob_id, info.obj_id, info.prop_id, rm_ret);
+        }
+      }
+    }
+    queue.push_back(created_blob_id);
+    DRM_LOGD("size of queue %zu, obj %u property %d", queue.size(), info.obj_id, info.prop_id);
   }
   DLOGI("Commited panel feature [enabled]: %u-%u", info.prop_id, prop_id);
 }

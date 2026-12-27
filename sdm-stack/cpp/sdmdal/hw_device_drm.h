@@ -322,6 +322,7 @@ class HWDeviceDRM : public HWInterface {
     uint32_t GetOutputFbId(uint64_t handle_id);
 
    private:
+    void SyncFastCache();
     void GetBufInfoForTunnelPipe(HWCacColorComponent color, BufferInfo *loopback_cac_info,
                                  AllocatedBufferInfo *buf_info, DRMBuffer *layout);
     bool disable_fbid_cache_ = false;
@@ -333,6 +334,7 @@ class HWDeviceDRM : public HWInterface {
     CacVersion cac_version_ = kCacVersionNone;
     uint32_t core_id_;
     YasFbIdCache fb_fast_cache_ = {};
+    uint64_t seen_fb_destroy_seq_ = 0;
   };
 
  protected:

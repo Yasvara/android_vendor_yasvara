@@ -399,7 +399,7 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
   }
   for (sdm::Layer *l : stack->layers) {
     if (!l) continue;
-    if (l->flags.solid_fill || l->composition == sdm::kCompositionNone) {
+    if (l->composition == sdm::kCompositionNone) {
       l->input_buffer.release_fence.reset();
       continue;
     }
@@ -410,10 +410,10 @@ void YasResourceProxy::SpecFenceGetReleaseFences(DispEntry *disp, sdm::LayerStac
         break;
       }
     }
-    // Only use CRTC fallback_fence for SDE-composed layers; GPU-composed layers still
-    // inherit any cached slot.fence from Frame K-1 (SDE -> GPU transition) without
-    // picking up a speculative fallback fence.
-    if (!f && fallback_fence && l->composition != sdm::kCompositionGPU) {
+    // Only use CRTC fallback_fence for buffered SDE-composed layers; GPU-composed and
+    // solid_fill layers still inherit any cached slot.fence from Frame K-1 once (e.g.
+    // SDE -> GPU or SDE -> solid_fill transition) without picking up a speculative fallback.
+    if (!f && fallback_fence && !l->flags.solid_fill && l->composition != sdm::kCompositionGPU) {
       f = fallback_fence;
     }
     l->input_buffer.release_fence = std::move(f);
@@ -1235,10 +1235,10 @@ sdm::DisplayError YasResourceProxy::Perform(int cmd, ...) {
 sdm::DisplayError YasResourceProxy::Start(sdm::Handle display_ctx, sdm::LayerStack *layer_stack) {
   DispEntry *disp = FindDisplay(display_ctx);
   const bool stack_fits = (!layer_stack || layer_stack->layers.size() <= kMaxFenceSlots);
-  if (disp && layer_stack && stack_fits) {
+  if (disp && layer_stack && (stack_fits || !orig_res_)) {
     SpecFenceStart(disp, layer_stack);
   }
-  if ((CanUseM2c(disp) || (!orig_res_ && disp != nullptr)) && stack_fits) {
+  if ((CanUseM2c(disp) && stack_fits) || (!orig_res_ && disp != nullptr)) {
     disp->orig_started_this_frame = false;
     disp->orig_needs_commit_sync = false;
     disp->was_m2c_last_start = true;
@@ -1454,7 +1454,7 @@ sdm::DisplayError YasResourceProxy::Commit(sdm::Handle display_ctx,
   DispEntry *disp = FindDisplay(display_ctx);
   if (disp && (CanUseM2c(disp) || !orig_res_) && disp->draw_method != sdm::kDrawDefault &&
       disp_layer_stack && disp_layer_stack->stack &&
-      disp_layer_stack->stack->layers.size() <= kMaxFenceSlots) {
+      (disp_layer_stack->stack->layers.size() <= kMaxFenceSlots || !orig_res_)) {
     SpecFenceStart(disp, disp_layer_stack->stack);
     SpecFenceApplyStartFences(disp, disp_layer_stack->stack);
   }
@@ -1506,7 +1506,7 @@ sdm::DisplayError YasResourceProxy::PostCommit(sdm::Handle display_ctx,
   sdm::DisplayError err =
       orig_res_ ? orig_res_->PostCommit(display_ctx, disp_layer_stack) : sdm::kErrorNone;
   if (disp) {
-    if (disp_layer_stack && stack_fits) {
+    if (disp_layer_stack && (stack_fits || !orig_res_)) {
       // Keep inline SpecFenceMgr mirrored (and propagate kDrawDefault fences in zero-blob mode)
       if (!orig_res_) {
         SpecFencePostCommit(disp, disp_layer_stack);

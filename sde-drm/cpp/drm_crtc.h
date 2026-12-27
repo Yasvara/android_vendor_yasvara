@@ -95,6 +95,8 @@ class DRMCrtc {
   int fd_ = -1;
   uint32_t crtc_index_ = {};
   uint64_t mode_blob_id_ = 0;
+  uint64_t pending_mode_blob_id_ = 0;
+  bool pending_mode_blob_dirty_ = false;
   drmModeCrtc *drm_crtc_ = {};
   DRMStatus status_ = DRMStatus::FREE;
   DRMCrtcInfo crtc_info_ = {};

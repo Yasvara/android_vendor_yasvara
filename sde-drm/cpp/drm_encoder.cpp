@@ -40,7 +40,7 @@
 #include <display/drm/sde_drm.h>
 #include <drm_logger.h>
 #include <errno.h>
-#include <stdlib.h>
+#include <cstdlib>
 #include <algorithm>
 #include <map>
 #include <set>

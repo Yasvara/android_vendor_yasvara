@@ -24,6 +24,7 @@ typedef struct YasFbIdCache {
   uint32_t count;
 } YasFbIdCache;
 
+uint64_t yas_fb_cache_make_key(uint64_t handle_id, uint64_t generation_id, uint32_t core_id);
 void yas_fb_cache_init(YasFbIdCache *c);
 uint32_t yas_fb_cache_get(YasFbIdCache *c, uint64_t key);
 void yas_fb_cache_put(YasFbIdCache *c, uint64_t key, uint32_t fb_id);

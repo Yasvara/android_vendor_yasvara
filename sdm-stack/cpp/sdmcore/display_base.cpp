@@ -1904,28 +1904,42 @@ DisplayError DisplayBase::PerformHwCommit(std::map<uint32_t, HWLayersInfo> &hw_l
     return error;
   }
 
-  if (!mi_disp_base_ || !mi_disp_base_->PlugDropFrame()) {
-    error = PerformCommit(hw_layers_info);
-    if (error != kErrorNone) {
-      DLOGE("Commit IOCTL failed %d", error);
-      CleanupOnError();
-      if (disp_layer_stack_ && disp_layer_stack_->stack) {
-        for (auto &layer : disp_layer_stack_->stack->layers) {
-          layer->input_buffer.release_fence = nullptr;
-        }
-        disp_layer_stack_->stack->retire_fence = nullptr;
+  if (mi_disp_base_ && mi_disp_base_->PlugDropFrame()) {
+    // Frame was dropped before PerformCommit: do NOT invoke PostCommit() with empty
+    // kernel fences, which would wipe SpecFenceMgr's cached Frame K-1 release fences.
+    cwb_fence_wait_ = false;
+    cwb_active_ = false;
+    cwb_output_buf_ = {};
+    if (speed_touch) {
+      TurboSchedStub::getInstance().releaseHwcSchedToken();
+    }
+    return kErrorNone;
+  }
+
+  error = PerformCommit(hw_layers_info);
+  if (error != kErrorNone) {
+    DLOGE("Commit IOCTL failed %d", error);
+    CleanupOnError();
+    if (disp_layer_stack_ && disp_layer_stack_->stack) {
+      for (auto &layer : disp_layer_stack_->stack->layers) {
+        layer->input_buffer.release_fence = nullptr;
       }
-      DLOGI("Triggering flush to release fences");
-      DisplayError flush_err = FlushLocked(nullptr);
-      if (flush_err != kErrorNone) {
-        DLOGE("flush_err: %d", flush_err);
-        return flush_err;
-      }
+      disp_layer_stack_->stack->retire_fence = nullptr;
+    }
+    DLOGI("Triggering flush to release fences");
+    sdm::LayerStack *flush_stack = disp_layer_stack_ ? disp_layer_stack_->stack : nullptr;
+    DisplayError flush_err = FlushLocked(flush_stack);
+    if (flush_err != kErrorNone) {
+      DLOGE("flush_err: %d", flush_err);
       if (speed_touch) {
         TurboSchedStub::getInstance().releaseHwcSchedToken();
       }
-      return error;
+      return flush_err;
     }
+    if (speed_touch) {
+      TurboSchedStub::getInstance().releaseHwcSchedToken();
+    }
+    return error;
   }
 
   // TODO(user): Workaround for messenger app flicker issue in CWB idle fallback,

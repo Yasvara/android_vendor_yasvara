@@ -37,6 +37,7 @@
 
 #include <drm_logger.h>
 
+#include <stdlib.h>
 #include <string.h>
 #include "abi_check.hpp"
 #include "drm_atomic_req.h"

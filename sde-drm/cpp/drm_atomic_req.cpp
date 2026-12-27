@@ -72,6 +72,8 @@
 
 #include <cutils/properties.h>
 #include <drm_logger.h>
+#include <errno.h>
+#include <unistd.h>
 
 #include <cstdio>
 #include <cstring>
@@ -80,6 +82,7 @@
 #include "drm_connector.h"
 #include "drm_crtc.h"
 #include "drm_manager.h"
+#include "drm_panel_feature_mgr.h"
 #include "drm_plane.h"
 #include "string.h"
 
@@ -609,12 +612,30 @@ int DRMAtomicReq::Commit(bool synchronous, bool retain_planes) {
 
   FlushStagedBatch();
   int ret = drmModeAtomicCommit(fd_, drm_atomic_req_, flags, nullptr);
+  if (ret && !synchronous && errno == EBUSY) {
+    // Keep drm_atomic_req_ intact across bounded retries: kernel output_fence/retire_fence
+    // properties check prev_user_fd == -1 and safely reuse already-created fence FDs.
+    static constexpr uint32_t kRetryBackoffUs[3] = {500, 1000, 2000};
+    for (uint32_t delay_us : kRetryBackoffUs) {
+      usleep(delay_us);
+      ret = drmModeAtomicCommit(fd_, drm_atomic_req_, flags, nullptr);
+      if (!ret || errno != EBUSY) {
+        break;
+      }
+    }
+    if (ret && errno == EBUSY) {
+      DRM_LOGW("drmModeAtomicCommit EBUSY after retries; falling back to sync commit. crtc=%u",
+               token_.crtc_id);
+      ret = drmModeAtomicCommit(fd_, drm_atomic_req_, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
+    }
+  }
   if (ret) {
     DRM_LOGE("drmModeAtomicCommit failed with error %d (%s). crtc=%u", errno, strerror(errno), token_.crtc_id);
   }
 
   drm_mgr_->GetPlaneMgr()->PostCommit(token_.crtc_id, !ret);
   drm_mgr_->GetCrtcMgr()->PostCommit(token_.crtc_id, !ret);
+  NotifyPanelFeaturePostCommit(token_, !ret);
   if (!ret) {
     yas_atomic_batch_commit(&atomic_batch_);
   } else {

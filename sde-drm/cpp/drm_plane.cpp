@@ -726,6 +726,23 @@ void DRMPlaneManager::GetPlaneIdsFromDescriptions(FetchResourceList &description
 DRMPlane::DRMPlane(int fd, uint32_t priority) : fd_(fd), priority_(priority) {}
 
 DRMPlane::~DRMPlane() {
+  if (pending_fp16_csc_blob_id_) {
+    drmModeDestroyPropertyBlob(fd_, pending_fp16_csc_blob_id_);
+    pending_fp16_csc_blob_id_ = 0;
+  }
+  UnsetFp16CscConfig();
+  if (pending_fp16_gc_blob_id_) {
+    drmModeDestroyPropertyBlob(fd_, pending_fp16_gc_blob_id_);
+    pending_fp16_gc_blob_id_ = 0;
+  }
+  UnsetFp16GcConfig();
+#ifdef UCSC_SUPPORTED
+  if (pending_ucsc_csc_blob_id_) {
+    drmModeDestroyPropertyBlob(fd_, pending_ucsc_csc_blob_id_);
+    pending_ucsc_csc_blob_id_ = 0;
+  }
+  UnsetUcscCscConfig();
+#endif
   drmModeFreePlane(drm_plane_);
 }
 
@@ -1105,35 +1122,104 @@ bool DRMPlane::ConfigureScalerLUT(drmModeAtomicReq *req, uint32_t dir_lut_blob_i
 }
 
 void DRMPlane::CommitBlobCache() {
-  if (!blob_dirty_) {
-    return;
+  if (blob_dirty_) {
+    if (blob_dirty_ & kBlobExclRect) committed_excl_rect_ = excl_rect_copy_;
+    if (blob_dirty_ & kBlobSrcRectExt) committed_src_rect_extn_ = src_rect_extn_copy_;
+    if (blob_dirty_ & kBlobDstRectExt) committed_dst_rect_extn_ = dst_rect_extn_copy_;
+    if (blob_dirty_ & kBlobImgSizeRect) committed_img_size_rect_ = img_size_rect_copy_;
+    if (blob_dirty_ & kBlobScalerV2) committed_scaler_v2_config_ = scaler_v2_config_copy_;
+    if (blob_dirty_ & kBlobCscV1) committed_csc_type_ = staging_csc_type_;
+    if (blob_dirty_ & kBlobDgmCscV1) committed_csc_config_ = csc_config_copy_;
+    blob_committed_valid_ = blob_staging_valid_;
+    blob_committed_enabled_ = blob_staging_enabled_;
+    blob_dirty_ = 0;
   }
-  if (blob_dirty_ & kBlobExclRect) committed_excl_rect_ = excl_rect_copy_;
-  if (blob_dirty_ & kBlobSrcRectExt) committed_src_rect_extn_ = src_rect_extn_copy_;
-  if (blob_dirty_ & kBlobDstRectExt) committed_dst_rect_extn_ = dst_rect_extn_copy_;
-  if (blob_dirty_ & kBlobImgSizeRect) committed_img_size_rect_ = img_size_rect_copy_;
-  if (blob_dirty_ & kBlobScalerV2) committed_scaler_v2_config_ = scaler_v2_config_copy_;
-  if (blob_dirty_ & kBlobCscV1) committed_csc_type_ = staging_csc_type_;
-  if (blob_dirty_ & kBlobDgmCscV1) committed_csc_config_ = csc_config_copy_;
-  blob_committed_valid_ = blob_staging_valid_;
-  blob_committed_enabled_ = blob_staging_enabled_;
-  blob_dirty_ = 0;
+  if (pending_dgm_csc_dirty_) {
+    dgm_csc_in_use_ = pending_dgm_csc_in_use_;
+    pending_dgm_csc_dirty_ = false;
+  }
+  if (pending_lut_dirty_) {
+    dgm_1d_lut_igc_state_ = pending_dgm_1d_lut_igc_state_;
+    dgm_1d_lut_gc_state_ = pending_dgm_1d_lut_gc_state_;
+    vig_1d_lut_igc_state_ = pending_vig_1d_lut_igc_state_;
+    vig_3d_lut_gamut_state_ = pending_vig_3d_lut_gamut_state_;
+    pending_lut_dirty_ = false;
+  }
+  if (pending_fp16_csc_dirty_) {
+    if (fp16_csc_blob_id_ && fp16_csc_blob_id_ != pending_fp16_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, fp16_csc_blob_id_);
+    }
+    fp16_csc_blob_id_ = pending_fp16_csc_blob_id_;
+    fp16_csc_type_ = pending_fp16_csc_type_;
+    pending_fp16_csc_blob_id_ = 0;
+    pending_fp16_csc_dirty_ = false;
+  }
+  if (pending_fp16_gc_dirty_) {
+    if (fp16_gc_blob_id_ && fp16_gc_blob_id_ != pending_fp16_gc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, fp16_gc_blob_id_);
+    }
+    fp16_gc_blob_id_ = pending_fp16_gc_blob_id_;
+    fp16_gc_config_ = pending_fp16_gc_config_;
+    pending_fp16_gc_blob_id_ = 0;
+    pending_fp16_gc_dirty_ = false;
+  }
+#ifdef UCSC_SUPPORTED
+  if (pending_ucsc_csc_dirty_) {
+    if (ucsc_csc_blob_id_ && ucsc_csc_blob_id_ != pending_ucsc_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, ucsc_csc_blob_id_);
+    }
+    ucsc_csc_blob_id_ = pending_ucsc_csc_blob_id_;
+    pending_ucsc_csc_blob_id_ = 0;
+    pending_ucsc_csc_dirty_ = false;
+  }
+#endif
 }
 
 void DRMPlane::RollbackBlobCache() {
-  if (!blob_dirty_) {
-    return;
+  if (blob_dirty_) {
+    if (blob_dirty_ & kBlobExclRect) excl_rect_copy_ = committed_excl_rect_;
+    if (blob_dirty_ & kBlobSrcRectExt) src_rect_extn_copy_ = committed_src_rect_extn_;
+    if (blob_dirty_ & kBlobDstRectExt) dst_rect_extn_copy_ = committed_dst_rect_extn_;
+    if (blob_dirty_ & kBlobImgSizeRect) img_size_rect_copy_ = committed_img_size_rect_;
+    if (blob_dirty_ & kBlobScalerV2) scaler_v2_config_copy_ = committed_scaler_v2_config_;
+    if (blob_dirty_ & kBlobCscV1) staging_csc_type_ = committed_csc_type_;
+    if (blob_dirty_ & kBlobDgmCscV1) csc_config_copy_ = committed_csc_config_;
+    blob_staging_valid_ = blob_committed_valid_;
+    blob_staging_enabled_ = blob_committed_enabled_;
+    blob_dirty_ = 0;
   }
-  if (blob_dirty_ & kBlobExclRect) excl_rect_copy_ = committed_excl_rect_;
-  if (blob_dirty_ & kBlobSrcRectExt) src_rect_extn_copy_ = committed_src_rect_extn_;
-  if (blob_dirty_ & kBlobDstRectExt) dst_rect_extn_copy_ = committed_dst_rect_extn_;
-  if (blob_dirty_ & kBlobImgSizeRect) img_size_rect_copy_ = committed_img_size_rect_;
-  if (blob_dirty_ & kBlobScalerV2) scaler_v2_config_copy_ = committed_scaler_v2_config_;
-  if (blob_dirty_ & kBlobCscV1) staging_csc_type_ = committed_csc_type_;
-  if (blob_dirty_ & kBlobDgmCscV1) csc_config_copy_ = committed_csc_config_;
-  blob_staging_valid_ = blob_committed_valid_;
-  blob_staging_enabled_ = blob_committed_enabled_;
-  blob_dirty_ = 0;
+  pending_dgm_csc_dirty_ = false;
+  pending_dgm_csc_in_use_ = dgm_csc_in_use_;
+  pending_lut_dirty_ = false;
+  pending_dgm_1d_lut_igc_state_ = dgm_1d_lut_igc_state_;
+  pending_dgm_1d_lut_gc_state_ = dgm_1d_lut_gc_state_;
+  pending_vig_1d_lut_igc_state_ = vig_1d_lut_igc_state_;
+  pending_vig_3d_lut_gamut_state_ = vig_3d_lut_gamut_state_;
+  if (pending_fp16_csc_dirty_) {
+    if (pending_fp16_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_csc_blob_id_);
+      pending_fp16_csc_blob_id_ = 0;
+    }
+    pending_fp16_csc_type_ = fp16_csc_type_;
+    pending_fp16_csc_dirty_ = false;
+  }
+  if (pending_fp16_gc_dirty_) {
+    if (pending_fp16_gc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_gc_blob_id_);
+      pending_fp16_gc_blob_id_ = 0;
+    }
+    pending_fp16_gc_config_ = fp16_gc_config_;
+    pending_fp16_gc_dirty_ = false;
+  }
+#ifdef UCSC_SUPPORTED
+  if (pending_ucsc_csc_dirty_) {
+    if (pending_ucsc_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_ucsc_csc_blob_id_);
+      pending_ucsc_csc_blob_id_ = 0;
+    }
+    pending_ucsc_csc_dirty_ = false;
+  }
+#endif
 }
 
 void DRMPlane::ClearBlobCache() {
@@ -1280,30 +1366,41 @@ bool DRMPlane::SetFp16CscConfig(drmModeAtomicReq *req, DRMFp16CscType csc_type) 
   }
 
   if (csc_type == kFP16CscTypeMax) {
-// Since logic for setting FP16 properties is in SetupAtomic, adding optimization for setting and
-// resetting blob properties leads to AddProperty being called in Validate and ignored during
-// Commit call. This invalidates the current FP16 test cases, and to avoid this we need to add
-// SDM_VIRTUAL_DRIVER checks in both SetFp16CscConfig and SetFp16GcConfig
 #ifndef SDM_VIRTUAL_DRIVER
-    if (!fp16_csc_blob_id_) {
+    if (!fp16_csc_blob_id_ && !pending_fp16_csc_dirty_) {
       return true;
     }
 #endif
-    UnsetFp16CscConfig();
+    if (pending_fp16_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_csc_blob_id_);
+      pending_fp16_csc_blob_id_ = 0;
+    }
+    pending_fp16_csc_type_ = kFP16CscTypeMax;
+    pending_fp16_csc_dirty_ = true;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id, 0, false /* cache */, prop_cache_);
   } else {
 #ifndef SDM_VIRTUAL_DRIVER
-    if (csc_type == fp16_csc_type_) {
+    if (!pending_fp16_csc_dirty_ && csc_type == fp16_csc_type_ && fp16_csc_blob_id_) {
       return true;
     }
 #endif
-    UnsetFp16CscConfig();
-    drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(&csc_fp16_convert[csc_type]),
-                              sizeof(drm_msm_fp16_csc), &fp16_csc_blob_id_);
-    AddCachedProperty(req, drm_plane_->plane_id, prop_id, fp16_csc_blob_id_, false /* cache */,
+    uint32_t new_blob_id = 0;
+    int ret = drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(&csc_fp16_convert[csc_type]),
+                                        sizeof(drm_msm_fp16_csc), &new_blob_id);
+    if (ret || new_blob_id == 0) {
+      DRM_LOGE("Plane %d: drmModeCreatePropertyBlob failed for FP16 CSC ret=%d",
+               drm_plane_->plane_id, ret);
+      return false;
+    }
+    if (pending_fp16_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_csc_blob_id_);
+    }
+    pending_fp16_csc_blob_id_ = new_blob_id;
+    pending_fp16_csc_type_ = csc_type;
+    pending_fp16_csc_dirty_ = true;
+    AddCachedProperty(req, drm_plane_->plane_id, prop_id, new_blob_id, false /* cache */,
                 prop_cache_);
   }
-  fp16_csc_type_ = csc_type;
 
   return true;
 }
@@ -1336,30 +1433,46 @@ bool DRMPlane::SetFp16GcConfig(drmModeAtomicReq *req, drm_msm_fp16_gc *fp16_gc_c
     return false;
   }
 
-
   if (fp16_gc_config->mode == FP16_GC_MODE_INVALID) {
 #ifndef SDM_VIRTUAL_DRIVER
-    if (!fp16_gc_blob_id_) {
+    if (!fp16_gc_blob_id_ && !pending_fp16_gc_dirty_) {
       return true;
     }
 #endif
-    UnsetFp16GcConfig();
+    if (pending_fp16_gc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_gc_blob_id_);
+      pending_fp16_gc_blob_id_ = 0;
+    }
+    pending_fp16_gc_config_.mode = FP16_GC_MODE_INVALID;
+    pending_fp16_gc_config_.flags = 0;
+    pending_fp16_gc_dirty_ = true;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id, 0, false /* cache */, prop_cache_);
   } else {
 #ifndef SDM_VIRTUAL_DRIVER
-    if (fp16_gc_config->mode == fp16_gc_config_.mode &&
+    if (!pending_fp16_gc_dirty_ && fp16_gc_blob_id_ &&
+        fp16_gc_config->mode == fp16_gc_config_.mode &&
         fp16_gc_config->flags == fp16_gc_config_.flags) {
       return true;
     }
 #endif
-    UnsetFp16GcConfig();
-    drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(fp16_gc_config),
-                              sizeof(drm_msm_fp16_gc), &fp16_gc_blob_id_);
-    AddCachedProperty(req, drm_plane_->plane_id, prop_id, fp16_gc_blob_id_, false /* cache */,
+    uint32_t new_blob_id = 0;
+    int ret = drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(fp16_gc_config),
+                                        sizeof(drm_msm_fp16_gc), &new_blob_id);
+    if (ret || new_blob_id == 0) {
+      DRM_LOGE("Plane %d: drmModeCreatePropertyBlob failed for FP16 GC ret=%d",
+               drm_plane_->plane_id, ret);
+      return false;
+    }
+    if (pending_fp16_gc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_fp16_gc_blob_id_);
+    }
+    pending_fp16_gc_blob_id_ = new_blob_id;
+    pending_fp16_gc_config_.mode = fp16_gc_config->mode;
+    pending_fp16_gc_config_.flags = fp16_gc_config->flags;
+    pending_fp16_gc_dirty_ = true;
+    AddCachedProperty(req, drm_plane_->plane_id, prop_id, new_blob_id, false /* cache */,
                 prop_cache_);
   }
-  fp16_gc_config_.mode = fp16_gc_config->mode;
-  fp16_gc_config_.flags = fp16_gc_config->flags;
 
   return true;
 }
@@ -1385,15 +1498,29 @@ void DRMPlane::SetUcscCscConfig(drmModeAtomicReq *req, drm_msm_ucsc_csc *ucsc_cs
     return;
   }
 
-  UnsetUcscCscConfig();
-
   if (ucsc_csc_config == nullptr) {
+    if (pending_ucsc_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_ucsc_csc_blob_id_);
+      pending_ucsc_csc_blob_id_ = 0;
+    }
+    pending_ucsc_csc_dirty_ = true;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id, 0, false /* cache */, prop_cache_);
     DRM_LOGD("Plane %d: Resetting UCSC CSC", drm_plane_->plane_id);
   } else {
-    drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(ucsc_csc_config),
-                              sizeof(drm_msm_ucsc_csc), &ucsc_csc_blob_id_);
-    AddCachedProperty(req, drm_plane_->plane_id, prop_id, ucsc_csc_blob_id_, false /* cache */,
+    uint32_t new_blob_id = 0;
+    int ret = drmModeCreatePropertyBlob(fd_, reinterpret_cast<void *>(ucsc_csc_config),
+                                        sizeof(drm_msm_ucsc_csc), &new_blob_id);
+    if (ret || new_blob_id == 0) {
+      DRM_LOGE("Plane %d: drmModeCreatePropertyBlob failed for UCSC CSC ret=%d",
+               drm_plane_->plane_id, ret);
+      return;
+    }
+    if (pending_ucsc_csc_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_ucsc_csc_blob_id_);
+    }
+    pending_ucsc_csc_blob_id_ = new_blob_id;
+    pending_ucsc_csc_dirty_ = true;
+    AddCachedProperty(req, drm_plane_->plane_id, prop_id, new_blob_id, false /* cache */,
                 prop_cache_);
     DRM_LOGD("Plane %d: Setting UCSC CSC", drm_plane_->plane_id);
   }
@@ -1468,13 +1595,12 @@ void DRMPlane::SetDecimation(drmModeAtomicReq *req, uint32_t prop_id, uint32_t p
 void DRMPlane::PostValidate(uint32_t crtc_id, bool success) {
   if (requested_crtc_id_ == crtc_id) {
     SetRequestedCrtc(0);
-    if (!success) {
-      ResetColorLUTs(true, nullptr);
-    }
+    pending_unset_ = false;
     yas_prop_cache_rollback(&prop_cache_);
     RollbackBlobCache();
   } else if (assigned_crtc_id_ == crtc_id) {
     // Roll back pending property writes from Unset(is_commit=false) during Validate()
+    pending_unset_ = false;
     yas_prop_cache_rollback(&prop_cache_);
     RollbackBlobCache();
   }
@@ -1483,7 +1609,7 @@ void DRMPlane::PostValidate(uint32_t crtc_id, bool success) {
 void DRMPlane::PostCommit(uint32_t crtc_id, bool success) {
   DRM_LOGD("crtc %d", crtc_id);
   if (!success) {
-    // To reset
+    // Roll back staged prop cache, blobs, LUT/DGM tracking, and pending_unset_
     PostValidate(crtc_id, success);
     return;
   }
@@ -1509,8 +1635,18 @@ void DRMPlane::PostCommit(uint32_t crtc_id, bool success) {
 
   // If we have set a pipe OR unset a pipe during commit, update states
   if (requested_crtc == crtc_id || assigned_crtc == crtc_id) {
-    yas_prop_cache_commit(&prop_cache_);
+    // Always promote/destroy staged blobs & DGM/LUT state first
     CommitBlobCache();
+    if (pending_unset_ && requested_crtc == 0 && assigned_crtc == crtc_id) {
+      // Deferred teardown clears: executed ONLY after drmModeAtomicCommit succeeded
+      dgm_csc_in_use_ = false;
+      ResetColorLUTs(true, nullptr);
+      yas_prop_cache_clear(&prop_cache_);
+      ClearBlobCache();
+    } else {
+      yas_prop_cache_commit(&prop_cache_);
+    }
+    pending_unset_ = false;
     SetAssignedCrtc(requested_crtc);
     SetRequestedCrtc(0);
   }
@@ -1524,31 +1660,40 @@ void DRMPlane::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
     // TODO(user): Check if these exist in map before attempting to access
     case DRMOps::PLANE_SET_SRC_RECT: {
       DRMRect rect = va_arg(args, DRMRect);
+      const uint64_t src_x = static_cast<uint64_t>(rect.left) << 16;
+      const uint64_t src_y = static_cast<uint64_t>(rect.top) << 16;
+      const uint64_t src_w = (rect.right >= rect.left)
+                                 ? (static_cast<uint64_t>(rect.right - rect.left) << 16)
+                                 : 0ULL;
+      const uint64_t src_h = (rect.bottom >= rect.top)
+                                 ? (static_cast<uint64_t>(rect.bottom - rect.top) << 16)
+                                 : 0ULL;
       // source co-ordinates accepted by DRM are 16.16 fixed point
       AddCachedRect4(req, obj_id,
                      prop_mgr_.GetPropertyId(DRMProperty::SRC_X),
                      prop_mgr_.GetPropertyId(DRMProperty::SRC_Y),
                      prop_mgr_.GetPropertyId(DRMProperty::SRC_W),
                      prop_mgr_.GetPropertyId(DRMProperty::SRC_H),
-                     rect.left << 16, rect.top << 16,
-                     (rect.right - rect.left) << 16, (rect.bottom - rect.top) << 16,
+                     src_x, src_y, src_w, src_h,
                      prop_cache_);
-      DRM_LOGV("Plane %d: Setting crop [x,y,w,h][%d,%d,%d,%d]", obj_id, rect.left,
-               rect.top, (rect.right - rect.left), (rect.bottom - rect.top));
+      DRM_LOGV("Plane %d: Setting crop [x,y,w,h][%u,%u,%u,%u]", obj_id, rect.left,
+               rect.top, (rect.right >= rect.left) ? (rect.right - rect.left) : 0u,
+               (rect.bottom >= rect.top) ? (rect.bottom - rect.top) : 0u);
     } break;
 
     case DRMOps::PLANE_SET_DST_RECT: {
       DRMRect rect = va_arg(args, DRMRect);
+      const uint32_t dst_w = (rect.right >= rect.left) ? (rect.right - rect.left) : 0u;
+      const uint32_t dst_h = (rect.bottom >= rect.top) ? (rect.bottom - rect.top) : 0u;
       AddCachedRect4(req, obj_id,
                      prop_mgr_.GetPropertyId(DRMProperty::CRTC_X),
                      prop_mgr_.GetPropertyId(DRMProperty::CRTC_Y),
                      prop_mgr_.GetPropertyId(DRMProperty::CRTC_W),
                      prop_mgr_.GetPropertyId(DRMProperty::CRTC_H),
-                     rect.left, rect.top,
-                     (rect.right - rect.left), (rect.bottom - rect.top),
+                     rect.left, rect.top, dst_w, dst_h,
                      prop_cache_);
-      DRM_LOGV("Plane %d: Setting dst [x,y,w,h][%d,%d,%d,%d]", obj_id, rect.left,
-               rect.top, (rect.right - rect.left), (rect.bottom - rect.top));
+      DRM_LOGV("Plane %d: Setting dst [x,y,w,h][%u,%u,%u,%u]", obj_id, rect.left,
+               rect.top, dst_w, dst_h);
     } break;
 
     case DRMOps::PLANE_SET_EXCL_RECT: {
@@ -1902,20 +2047,28 @@ void DRMPlane::UpdatePPLutFeatureInuse(DRMPPFeatureInfo *data) {
     return;
   }
 
+  if (!pending_lut_dirty_) {
+    pending_dgm_1d_lut_igc_state_ = dgm_1d_lut_igc_state_;
+    pending_dgm_1d_lut_gc_state_ = dgm_1d_lut_gc_state_;
+    pending_vig_1d_lut_igc_state_ = vig_1d_lut_igc_state_;
+    pending_vig_3d_lut_gamut_state_ = vig_3d_lut_gamut_state_;
+    pending_lut_dirty_ = true;
+  }
+
   const auto state = data->payload ? kActive : kInactive;
 
   switch (lut_type) {
     case DRMTonemapLutType::DMA_1D_GC:
-      dgm_1d_lut_gc_state_ = state;
+      pending_dgm_1d_lut_gc_state_ = state;
       break;
     case DRMTonemapLutType::DMA_1D_IGC:
-      dgm_1d_lut_igc_state_ = state;
+      pending_dgm_1d_lut_igc_state_ = state;
       break;
     case DRMTonemapLutType::VIG_1D_IGC:
-      vig_1d_lut_igc_state_ = state;
+      pending_vig_1d_lut_igc_state_ = state;
       break;
     case DRMTonemapLutType::VIG_3D_GAMUT:
-      vig_3d_lut_gamut_state_ = state;
+      pending_vig_3d_lut_gamut_state_ = state;
       break;
     default:
       DRM_LOGE("Invalid lut_type = %d state = %d", lut_type, state);
@@ -2010,22 +2163,54 @@ void DRMPlane::Unset(bool is_commit, drmModeAtomicReq *req) {
   }
   PerformWrapper(DRMOps::PLANE_SET_ROTATION, req, 0u);
   PerformWrapper(DRMOps::PLANE_SET_ALPHA, req, static_cast<uint32_t>(UINT16_MAX));
+  if (prop_mgr_.IsPropertyAvailable(DRMProperty::BG_ALPHA)) {
+    PerformWrapper(DRMOps::PLANE_SET_BG_ALPHA, req, static_cast<uint32_t>(UINT16_MAX));
+  }
+  if (prop_mgr_.IsPropertyAvailable(DRMProperty::ZPOS)) {
+    PerformWrapper(DRMOps::PLANE_SET_ZORDER, req, 0u);
+  }
   PerformWrapper(DRMOps::PLANE_SET_BLEND_TYPE, req, DRMBlendType::PREMULTIPLIED);
   PerformWrapper(DRMOps::PLANE_SET_MULTIRECT_MODE, req, DRMMultiRectMode::NONE);
   PerformWrapper(DRMOps::PLANE_SET_CAC_TYPE, req, DRMCacMode::CAC_MODE_DISABLED);
+  if (plane_type_info_.type != DRMPlaneType::DMA && !plane_type_info_.master_plane_id) {
+    if (prop_mgr_.IsPropertyAvailable(DRMProperty::H_DECIMATE)) {
+      PerformWrapper(DRMOps::PLANE_SET_H_DECIMATION, req, 0u);
+    }
+    if (prop_mgr_.IsPropertyAvailable(DRMProperty::V_DECIMATE)) {
+      PerformWrapper(DRMOps::PLANE_SET_V_DECIMATION, req, 0u);
+    }
+  }
+  if (prop_mgr_.IsPropertyAvailable(DRMProperty::SRC_CONFIG)) {
+    PerformWrapper(DRMOps::PLANE_SET_SRC_CONFIG, req, 0u);
+  }
+  if (prop_mgr_.IsPropertyAvailable(DRMProperty::FB_TRANSLATION_MODE)) {
+    PerformWrapper(DRMOps::PLANE_SET_FB_SECURE_MODE, req,
+                   static_cast<int>(DRMSecureMode::NON_SECURE));
+  }
+  if (plane_type_info_.type == DRMPlaneType::VIG) {
+    if (prop_mgr_.IsPropertyAvailable(DRMProperty::CSC_V1)) {
+      uint32_t csc_reset = static_cast<uint32_t>(kCscTypeMax);
+      PerformWrapper(DRMOps::PLANE_SET_CSC_CONFIG, req, &csc_reset);
+    }
+    if (prop_mgr_.IsPropertyAvailable(DRMProperty::SCALER_V2)) {
+      sde_drm_scaler_v2 scaler_reset = {};
+      SetScalerConfig(req, reinterpret_cast<uint64_t>(&scaler_reset));
+    }
+  }
 
-  // Reset the sspp tonemap properties if they were set and update the in-use only if
-  // its a Commit as Unset is called in Validate as well.
-  if (dgm_csc_in_use_) {
+  // Queue DGM CSC and LUT clears without mutating committed tracking state before commit;
+  // state updates & cache clears are deferred to PostCommit(crtc_id, true) via pending_unset_.
+  if (dgm_csc_in_use_ && prop_mgr_.IsPropertyAvailable(DRMProperty::CSC_DMA_V1)) {
     auto prop_id = prop_mgr_.GetPropertyId(DRMProperty::CSC_DMA_V1);
     uint64_t csc_v1 = 0;
     AddCachedProperty(req, drm_plane_->plane_id, prop_id, csc_v1, false /* cache */, prop_cache_);
     DRM_LOGV("Plane %d Clearing DGM CSC", drm_plane_->plane_id);
-    dgm_csc_in_use_ = !is_commit;
+    pending_dgm_csc_in_use_ = false;
+    pending_dgm_csc_dirty_ = true;
   }
-  ResetColorLUTs(is_commit, req);
+  ResetColorLUTs(false /* update_state */, req);
 
-  // Reset FP16 properties
+  // Reset FP16 properties (staged commit-atomically)
   PerformWrapper(DRMOps::PLANE_SET_FP16_CSC_CONFIG, req, kFP16CscTypeMax);
   PerformWrapper(DRMOps::PLANE_SET_FP16_IGC_CONFIG, req, 0);
   PerformWrapper(DRMOps::PLANE_SET_FP16_UNMULT_CONFIG, req, 0);
@@ -2041,10 +2226,7 @@ void DRMPlane::Unset(bool is_commit, drmModeAtomicReq *req) {
   PerformWrapper(DRMOps::PLANE_SET_UCSC_ALPHA_DITHER_CONFIG, req, 0u);
 #endif
 
-  if (is_commit) {
-    yas_prop_cache_clear(&prop_cache_);
-    ClearBlobCache();
-  }
+  pending_unset_ = is_commit;
 }
 
 bool DRMPlane::SetDgmCscConfig(drmModeAtomicReq *req, uint64_t handle) {
@@ -2079,8 +2261,9 @@ bool DRMPlane::SetDgmCscConfig(drmModeAtomicReq *req, uint64_t handle) {
     AddCachedProperty(req, drm_plane_->plane_id, prop_id,
                 csc_v1_data, false /* cache */,
                 prop_cache_);
-    dgm_csc_in_use_ = non_zero;
-    DRM_LOGV("Plane %d in_use = %d", drm_plane_->plane_id, dgm_csc_in_use_);
+    pending_dgm_csc_in_use_ = non_zero;
+    pending_dgm_csc_dirty_ = true;
+    DRM_LOGV("Plane %d pending dgm_csc_in_use = %d", drm_plane_->plane_id, pending_dgm_csc_in_use_);
 
     return true;
   }

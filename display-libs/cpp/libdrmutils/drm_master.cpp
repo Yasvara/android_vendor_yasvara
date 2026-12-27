@@ -131,6 +131,15 @@ int DRMMaster::CreateFbId(const DRMBuffer &drm_buffer, uint32_t *fb_id) {
   int ret1 = drmIoctl(dev_fd_, DRM_IOCTL_GEM_CLOSE, &gem_close);
   if (ret1) {
     DRM_LOGE("drmIoctl::DRM_IOCTL_GEM_CLOSE failed with error %d", ret1);
+    if (!ret && cmd2.fb_id) {
+#ifdef DRM_IOCTL_MSM_RMFB2
+      int rm_ret = drmIoctl(dev_fd_, DRM_IOCTL_MSM_RMFB2, &cmd2.fb_id);
+      if (rm_ret) {
+        DRM_LOGE("Cleanup DRM_IOCTL_MSM_RMFB2 failed for fb_id %u err %d", cmd2.fb_id, errno);
+      }
+#endif
+      *fb_id = 0;
+    }
     return ret1;
   }
   return ret;

@@ -178,8 +178,15 @@ bool MiSDMDisplay::Vsync(uint32_t *vsync_period) {
   if (it != mi_variable_config_map_.end()) {
     const auto &mi = it->second;
     if (mi.ddic_mode != 0 && mi.timing_fps != mi.sf_fps) {
-      if (te_multiples_ == 0 || --te_multiples_ == 0) {
-        te_multiples_ = mi.sf_fps ? (mi.timing_fps / mi.sf_fps) : 1u;
+      const uint32_t epoch = te_epoch_.load(std::memory_order_acquire);
+      if (epoch != te_last_epoch_) {
+        te_last_epoch_ = epoch;
+        const uint32_t div = te_div_.load(std::memory_order_relaxed);
+        te_countdown_ = (div > 0u) ? div : 1u;
+      }
+      if (te_countdown_ == 0u || --te_countdown_ == 0u) {
+        uint32_t next_div = mi.sf_fps ? (mi.timing_fps / mi.sf_fps) : 1u;
+        te_countdown_ = (next_div > 0u) ? next_div : 1u;
         uint32_t fps = mi.sf_fps ? mi.sf_fps : mi.timing_fps;
         if (vsync_period) {
           *vsync_period = fps ? (1000000000u / fps) : 0u;
@@ -193,13 +200,16 @@ bool MiSDMDisplay::Vsync(uint32_t *vsync_period) {
 }
 
 void MiSDMDisplay::SetTeMultiples(uint32_t config_id) {
+  uint32_t div = 1u;
   auto it = mi_variable_config_map_.find(config_id);
   if (it != mi_variable_config_map_.end()) {
     const auto &mi = it->second;
-    te_multiples_ = mi.sf_fps ? (mi.timing_fps / mi.sf_fps) : 1u;
-  } else {
-    te_multiples_ = 1u;
+    if (mi.sf_fps != 0 && mi.timing_fps >= mi.sf_fps) {
+      div = mi.timing_fps / mi.sf_fps;
+    }
   }
+  te_div_.store((div > 0u) ? div : 1u, std::memory_order_relaxed);
+  te_epoch_.fetch_add(1u, std::memory_order_release);
 }
 
 bool MiSDMDisplay::ForbidFpsSwitch(uint32_t config,

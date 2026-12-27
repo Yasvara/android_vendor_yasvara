@@ -853,11 +853,8 @@ void DRMConnector::ParseModeProperties(uint64_t blob_id, DRMConnectorInfo *info)
     return;
   }
 
-  if (!info->modes.size()) {
-    return;
-  }
-
-  if (!blob->data) {
+  if (!info->modes.size() || !blob->data) {
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
@@ -1169,11 +1166,13 @@ void DRMConnector::ParseCapabilities(uint64_t blob_id, uint64_t *panel_id) {
   }
 
   if (!blob->data) {
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
   if (blob->length != sizeof(uint64_t)) {
     DRM_LOGE("Expecting %zu bytes but got %u", sizeof(uint64_t), blob->length);
+    drmModeFreePropertyBlob(blob);
     return;
   }
 
@@ -1275,27 +1274,31 @@ int DRMConnector::GetInfo(DRMConnectorInfo *info) {
     index = std::distance(props->props,
                           std::find(props->props, props->props + props->count_props,
                                     prop_mgr_.GetPropertyId(DRMProperty::TOPOLOGY_CONTROL)));
-    info->topology_control = props->prop_values[index];
+    if (index < props->count_props)
+      info->topology_control = props->prop_values[index];
   }
   if (prop_mgr_.IsPropertyAvailable(DRMProperty::EDID)) {
     index = std::distance(props->props,
                           std::find(props->props, props->props + props->count_props,
                                     prop_mgr_.GetPropertyId(DRMProperty::EDID)));
-    ParseCapabilities(props->prop_values[index], &info->edid);
+    if (index < props->count_props)
+      ParseCapabilities(props->prop_values[index], &info->edid);
   }
 
   if (prop_mgr_.IsPropertyAvailable(DRMProperty::SUPPORTED_COLORSPACES)) {
     index = std::distance(props->props,
                           std::find(props->props, props->props + props->count_props,
                                     prop_mgr_.GetPropertyId(DRMProperty::SUPPORTED_COLORSPACES)));
-    info->supported_colorspaces = props->prop_values[index];
+    if (index < props->count_props)
+      info->supported_colorspaces = props->prop_values[index];
   }
 
   if (prop_mgr_.IsPropertyAvailable(DRMProperty::DEMURA_PANEL_ID)) {
     index = std::distance(props->props,
                           std::find(props->props, props->props + props->count_props,
                                     prop_mgr_.GetPropertyId(DRMProperty::DEMURA_PANEL_ID)));
-    ParseCapabilities(props->prop_values[index], &info->panel_id);
+    if (index < props->count_props)
+      ParseCapabilities(props->prop_values[index], &info->panel_id);
   }
 
   GetMiInfo(info, props);

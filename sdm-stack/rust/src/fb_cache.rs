@@ -133,6 +133,23 @@ fn find_active(c: &YasFbIdCache, key: u64, start: usize) -> Option<usize> {
     }
 }
 
+/// Constructs a collision-resistant, non-zero FB-ID cache key from
+/// `(handle_id, generation_id, core_id)` where `generation_id` is monotonic per
+/// `LayerBufferMap` instance (eliminating heap-address reuse aliasing).
+#[no_mangle]
+pub extern "C" fn yas_fb_cache_make_key(handle_id: u64, generation_id: u64, core_id: u32) -> u64 {
+    let mut x = handle_id ^ generation_id.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= (core_id as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    if x == 0 {
+        1
+    } else {
+        x
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn yas_fb_cache_init(c: *mut YasFbIdCache) {
     if c.is_null() {
@@ -284,6 +301,52 @@ mod tests {
             yas_fb_cache_evict(&mut c, 0x1001);
             assert_eq!(yas_fb_cache_get(&mut c, 0x1001), 0);
             assert_eq!(yas_fb_cache_get(&mut c, 0x1002), 43);
+        }
+    }
+
+    #[test]
+    fn test_fb_cache_generation_isolation_and_evict_epoch() {
+        let mut c = empty_cache();
+        unsafe {
+            yas_fb_cache_init(&mut c);
+
+            // Same handle_id & core_id across consecutive LayerBufferMap generations must never alias
+            let k_gen1 = yas_fb_cache_make_key(0xDEAD_BEEF, 1, 0);
+            let k_gen2 = yas_fb_cache_make_key(0xDEAD_BEEF, 2, 0);
+            let k_core1 = yas_fb_cache_make_key(0xDEAD_BEEF, 1, 1);
+            assert_ne!(k_gen1, 0);
+            assert_ne!(k_gen2, 0);
+            assert_ne!(k_gen1, k_gen2);
+            assert_ne!(k_gen1, k_core1);
+            assert_ne!(yas_fb_cache_make_key(0, 0, 0), 0);
+
+            // Destroyed layer's generation 1 FB must never be hit by recreated layer's generation 2
+            yas_fb_cache_put(&mut c, k_gen1, 101);
+            assert_eq!(yas_fb_cache_get(&mut c, k_gen1), 101);
+            assert_eq!(yas_fb_cache_get(&mut c, k_gen2), 0);
+
+            // Simulate tombstone probe-chain preservation when evicting one of multiple colliding keys
+            let mut keys = [0u64; 16];
+            for i in 0..16 {
+                keys[i] = yas_fb_cache_make_key(100 + i as u64, 5, 0);
+                yas_fb_cache_put(&mut c, keys[i], 200 + i as u32);
+            }
+            // Evict even keys (simulating fd < 0 / format mismatch) and verify odd keys survive
+            for i in (0..16).step_by(2) {
+                yas_fb_cache_evict(&mut c, keys[i]);
+                assert_eq!(yas_fb_cache_get(&mut c, keys[i]), 0);
+            }
+            for i in (1..16).step_by(2) {
+                assert_eq!(yas_fb_cache_get(&mut c, keys[i]), 200 + i as u32);
+            }
+
+            // Simulate ~FrameBufferObject() bumping fb_destroy_seq_ -> SyncFastCache() clear
+            yas_fb_cache_clear(&mut c);
+            assert_eq!(c.count, 0);
+            assert_eq!(yas_fb_cache_get(&mut c, k_gen1), 0);
+            for i in (1..16).step_by(2) {
+                assert_eq!(yas_fb_cache_get(&mut c, keys[i]), 0);
+            }
         }
     }
 

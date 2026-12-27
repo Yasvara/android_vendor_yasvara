@@ -6,6 +6,7 @@
 #include <core/sdm_types.h>
 #include <utils/RefBase.h>
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -60,7 +61,10 @@ class MiSDMDisplay {
   bool has_deferred_config_ = false;
   uint32_t deferred_config_ = 0;
   std::map<uint32_t, MiDisplayConfigVariableInfo> mi_variable_config_map_;
-  uint32_t te_multiples_ = 1;
+  std::atomic<uint32_t> te_div_{1};
+  std::atomic<uint32_t> te_epoch_{0};
+  uint32_t te_countdown_ = 1;
+  uint32_t te_last_epoch_ = 0;
   android::sp<DisplayFeatureIntf> display_feature_intf_;
   SDMDisplay *sdm_display_ = nullptr;
   MiDisplayBase *mi_display_base_ = nullptr;

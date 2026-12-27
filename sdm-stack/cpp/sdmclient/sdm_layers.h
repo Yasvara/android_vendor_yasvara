@@ -186,6 +186,8 @@ public:
   void IgnoreSdrHistogramMetadata(bool disable) {
     ignore_sdr_histogram_md_ = disable;
   }
+  void SaveBufferDimsForSolidFill();
+  void RestoreBufferDimsFromSolidFill();
 #ifdef UDFPS_ZPOS
   bool IsFodPressed() { return fod_pressed_; }
 #endif
@@ -244,6 +246,14 @@ private:
   YasSnapMetaCache snap_meta_cache_ = {};
   CachedColorPod snap_color_slots_[YAS_SNAP_META_CACHE_CAP] = {};
   bool has_anamorphic_md_ = false;
+  bool solid_fill_saved_buffer_ = false;
+  uint64_t saved_sf_buffer_id_ = 0;
+  uint32_t saved_sf_width_ = 0;
+  uint32_t saved_sf_height_ = 0;
+  uint32_t saved_sf_unaligned_width_ = 0;
+  uint32_t saved_sf_unaligned_height_ = 0;
+  LayerBufferFormat saved_sf_format_ = kFormatInvalid;
+  LayerRect saved_sf_src_rect_ = {};
 
   void GetUBWCStatsFromMetaData(UBWCStats *cr_stats, UbwcCrStatsVector *cr_vec);
   DisplayError SetMetaData(const SnapHandle *handle, Layer *layer,

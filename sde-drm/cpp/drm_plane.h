@@ -163,19 +163,35 @@ class DRMPlane {
   bool is_lut_configured_ = false;
 
   bool dgm_csc_in_use_ = false;
-  // Tone-mapping lut properties
+  bool pending_dgm_csc_dirty_ = false;
+  bool pending_dgm_csc_in_use_ = false;
+  bool pending_unset_ = false;
+  // Tone-mapping lut properties (committed vs staged)
   DRMPlaneLutState dgm_1d_lut_igc_state_ = kInactive;
   DRMPlaneLutState dgm_1d_lut_gc_state_ = kInactive;
   DRMPlaneLutState vig_1d_lut_igc_state_ = kInactive;
   DRMPlaneLutState vig_3d_lut_gamut_state_ = kInactive;
+  bool pending_lut_dirty_ = false;
+  DRMPlaneLutState pending_dgm_1d_lut_igc_state_ = kInactive;
+  DRMPlaneLutState pending_dgm_1d_lut_gc_state_ = kInactive;
+  DRMPlaneLutState pending_vig_1d_lut_igc_state_ = kInactive;
+  DRMPlaneLutState pending_vig_3d_lut_gamut_state_ = kInactive;
 
-  // FP16 / UCSC properties
+  // FP16 / UCSC properties (commit-atomic: never destroy committed blobs during Validate)
   uint32_t fp16_csc_blob_id_ = 0;
+  uint32_t pending_fp16_csc_blob_id_ = 0;
+  bool pending_fp16_csc_dirty_ = false;
   DRMFp16CscType fp16_csc_type_ = kFP16CscTypeMax;
+  DRMFp16CscType pending_fp16_csc_type_ = kFP16CscTypeMax;
   uint32_t fp16_gc_blob_id_ = 0;
+  uint32_t pending_fp16_gc_blob_id_ = 0;
+  bool pending_fp16_gc_dirty_ = false;
   drm_msm_fp16_gc fp16_gc_config_ = {.flags = 0, .mode = FP16_GC_MODE_INVALID};
+  drm_msm_fp16_gc pending_fp16_gc_config_ = {.flags = 0, .mode = FP16_GC_MODE_INVALID};
 #ifdef UCSC_SUPPORTED
   uint32_t ucsc_csc_blob_id_ = 0;
+  uint32_t pending_ucsc_csc_blob_id_ = 0;
+  bool pending_ucsc_csc_dirty_ = false;
 #endif
 };
 

@@ -87,8 +87,12 @@ class DRMPanelFeatureMgr : public DRMPanelFeatureMgrIntf {
   void NullCommitPanelFeatures(drmModeAtomicReq *req, const DRMDisplayToken &token);
   void ResetPanelFeatures(drmModeAtomicReq *req, const DRMDisplayToken &token);
   void MarkForNullCommit(const DRMDisplayToken &token, const DRMPanelFeatureID &id);
+  void PostCommit(const DRMDisplayToken &token, bool success);
 
  private:
+  static inline uint64_t MakeBlobCacheKey(uint32_t obj_id, DRMPanelFeatureID prop_id) {
+    return (static_cast<uint64_t>(obj_id) << 32) | static_cast<uint32_t>(prop_id);
+  }
   int InitObjectProps(int obj_id, int obj_type);
   void ParseCapabilities(uint32_t blob_id, char* value, uint32_t max_len, const std::string str);
   void ParseDsppCapabilities(uint32_t blob_id, std::vector<int> *values, uint32_t *size,
@@ -103,14 +107,17 @@ class DRMPanelFeatureMgr : public DRMPanelFeatureMgrIntf {
   drmModeRes* drm_res_ = nullptr;
   DRMPropertyManager prop_mgr_ {};
   std::vector<struct DRMPanelFeatureInfo> dirty_features_ {};
+  std::vector<struct DRMPanelFeatureInfo> inflight_features_ {};
   std::map<DRMPanelFeatureID, DRMProperty> drm_property_map_ {};
   std::map<DRMPanelFeatureID, DRMPropType> drm_prop_type_map_ {};
-  std::map<DRMPanelFeatureID, std::deque<uint32_t>> drm_prop_blob_ids_cache_{};
+  std::map<uint64_t, std::deque<uint32_t>> drm_prop_blob_ids_cache_{};
   std::array<DRMPanelFeatureInfo, kDRMPanelFeatureMax> feature_info_tbl_ {};
   std::map<uint32_t /* obj_id */, DRMPanelFeatureID> apply_in_null_commit_ {};
   bool enable_ai_scaler_ = false;
   bool enable_abc_ = false;
 };
+
+void NotifyPanelFeaturePostCommit(const DRMDisplayToken &token, bool success);
 
 }  // namespace sde_drm
 

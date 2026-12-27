@@ -348,4 +348,45 @@ mod tests {
             assert_eq!(yas_prop_cache_batch_rect(&mut c, pids.as_ptr(), v2.as_ptr()), 0x0F);
         }
     }
+
+    #[test]
+    fn deferred_unset_rollback_preserves_committed_on_ebusy() {
+        let mut c = YasPropCache::new();
+        // Committed active plane properties: FB_ID=77, CRTC_ID=90, ZPOS=3, BG_ALPHA=32768, SRC_CFG=1
+        assert!(c.check_and_set(1, 77, true));
+        assert!(c.check_and_set(2, 90, true));
+        assert!(c.check_and_set(3, 3, true));
+        assert!(c.check_and_set(4, 32768, true));
+        assert!(c.check_and_set(5, 1, true));
+        c.commit();
+
+        // Simulate DRMPlane::Unset(is_commit=true) staging teardown without pre-commit clear
+        assert!(c.check_and_set(1, 0, true));
+        assert!(c.check_and_set(2, 0, true));
+        assert!(c.check_and_set(3, 0, true));
+        assert!(c.check_and_set(4, 65535, true));
+        assert!(c.check_and_set(5, 0, true));
+
+        // Commit fails with EBUSY -> PostCommit(false) rolls back staging to committed
+        c.rollback();
+
+        // Kernel still holds active values; setting the old values again must be cache hits,
+        // and re-attempting Unset(0/65535) must re-emit every teardown property!
+        assert!(!c.check_and_set(1, 77, true));
+        assert!(!c.check_and_set(2, 90, true));
+        assert!(!c.check_and_set(3, 3, true));
+        assert!(!c.check_and_set(4, 32768, true));
+        assert!(!c.check_and_set(5, 1, true));
+
+        assert!(c.check_and_set(1, 0, true));
+        assert!(c.check_and_set(2, 0, true));
+        assert!(c.check_and_set(3, 0, true));
+        assert!(c.check_and_set(4, 65535, true));
+        assert!(c.check_and_set(5, 0, true));
+
+        // Retry commit succeeds -> deferred clear in PostCommit(true)
+        c.clear();
+        assert!(c.check_and_set(1, 0, true));
+        assert!(c.check_and_set(3, 0, true));
+    }
 }

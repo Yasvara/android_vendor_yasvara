@@ -357,6 +357,8 @@ static void GetDRMFormat(LayerBufferFormat format, uint32_t *drm_format,
   }
 }
 
+static std::atomic<uint64_t> g_fb_destroy_seq{0};
+
 FrameBufferObject::FrameBufferObject(uint32_t fb_id, uint32_t core_id, LayerBufferFormat format,
                                      uint32_t width, uint32_t height, bool shallow, bool secure)
     : fb_id_(fb_id),
@@ -373,6 +375,8 @@ FrameBufferObject::~FrameBufferObject() {
     DLOGI("FBID: %d is a shallow copy", fb_id_);
     return;
   }
+
+  g_fb_destroy_seq.fetch_add(1, std::memory_order_release);
 
   DRMMaster *master;
   DRMMaster::GetInstance(&master, core_id_);
@@ -405,9 +409,19 @@ void HWDeviceDRM::Registry::Init(Handle master, CacVersion cac_version, uint32_t
   cac_version_ = cac_version;
   core_id_ = core_id;
   yas_fb_cache_init(&fb_fast_cache_);
+  seen_fb_destroy_seq_ = g_fb_destroy_seq.load(std::memory_order_acquire);
+}
+
+void HWDeviceDRM::Registry::SyncFastCache() {
+  const uint64_t seq = g_fb_destroy_seq.load(std::memory_order_acquire);
+  if (__builtin_expect(seq != seen_fb_destroy_seq_, 0)) {
+    yas_fb_cache_clear(&fb_fast_cache_);
+    seen_fb_destroy_seq_ = seq;
+  }
 }
 
 int HWDeviceDRM::Registry::Register(HWLayersInfo *hw_layers_info) {
+  SyncFastCache();
   uint32_t hw_layer_count = UINT32(hw_layers_info->hw_layers.size());
   int err = 0;
   bool fb_modified = false;
@@ -499,9 +513,8 @@ int HWDeviceDRM::Registry::CreateFbId(const LayerBuffer &buffer, std::vector<uin
 }
 
 static inline uint64_t MakeFbCacheKey(const Layer *layer, uint64_t handle_id, uint32_t core_id) {
-  uint64_t map_tag = reinterpret_cast<uintptr_t>(layer->buffer_map.get());
-  uint64_t key = (handle_id ^ (map_tag * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(core_id) << 56));
-  return key ? key : 1ULL;
+  const uint64_t gen_id = layer->buffer_map ? layer->buffer_map->generation_id : 0ULL;
+  return yas_fb_cache_make_key(handle_id, gen_id, core_id);
 }
 
 int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buffer,
@@ -509,6 +522,11 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
                                            BufferInfo &loopback_cac_info) {
   if (buffer.planes[0].fd < 0) {
     if (buffer.handle_id) {
+      auto it = layer->buffer_map->buffer_map.find(buffer.handle_id);
+      if (it != layer->buffer_map->buffer_map.end()) {
+        layer->buffer_map->buffer_map.erase(it);
+        g_fb_destroy_seq.fetch_add(1, std::memory_order_release);
+      }
       yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, buffer.handle_id, core_id_));
     }
     return 0;
@@ -568,7 +586,7 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
       if (itr != it->second.end()) {
         FrameBufferObject *fb_obj = static_cast<FrameBufferObject*>(itr->second[kCacNone].get());
         if (fb_obj->IsEqual(buffer.format, buffer.width, buffer.height, secure_present) &&
-            (it->second.size() >= fb_id_size)) {
+            (itr->second.size() >= fb_id_size)) {
           // Found fb_id for given handle_id key
           if (!is_cac_buffer) {
             yas_fb_cache_put(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_),
@@ -578,6 +596,7 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
         } else {
           // Erase from fb_id map if format or size have been modified
           layer->buffer_map->buffer_map.erase(it);
+          g_fb_destroy_seq.fetch_add(1, std::memory_order_release);
           yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_));
         }
       }
@@ -621,6 +640,9 @@ int HWDeviceDRM::Registry::MapBufferToFbId(Layer *layer, const LayerBuffer &buff
     }
     *fb_modified = true;
   } else {
+    if (handle_id) {
+      yas_fb_cache_evict(&fb_fast_cache_, MakeFbCacheKey(layer, handle_id, core_id_));
+    }
     // Never commit a pipe with fb_id 0: the layer would vanish for that frame.
     return ret;
   }
@@ -676,10 +698,12 @@ void HWDeviceDRM::Registry::MapOutputBufferToFbId(std::shared_ptr<LayerBuffer> o
 void HWDeviceDRM::Registry::Clear() {
   output_buffer_map_.clear();
   yas_fb_cache_clear(&fb_fast_cache_);
+  seen_fb_destroy_seq_ = g_fb_destroy_seq.load(std::memory_order_acquire);
 }
 
 uint32_t HWDeviceDRM::Registry::GetFastFbId(Layer *layer, uint64_t handle_id) {
-  if (layer->buffer_map->buffer_map.empty()) {
+  SyncFastCache();
+  if (!layer || !layer->buffer_map || layer->buffer_map->buffer_map.empty()) {
     return 0;
   }
   if (handle_id && !disable_fbid_cache_) {
@@ -1572,13 +1596,15 @@ DisplayError HWDeviceDRM::PowerOn(const HWQosData &qos_data, SyncPoints *sync_po
     }
   }
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  shared_ptr<Fence> retire_fence = Fence::Create(INT(retire_fence_fd), "retire_power_on");
+  shared_ptr<Fence> release_fence = Fence::Create(INT(release_fence_fd), "release_power_on");
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
   }
 
-  sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_power_on");
-  sync_points->release_fence = Fence::Create(INT(release_fence_fd), "release_power_on");
+  sync_points->retire_fence = std::move(retire_fence);
+  sync_points->release_fence = std::move(release_fence);
   DLOGD_IF(kTagDriverConfig, "RELEASE fence: fd: %d", INT(release_fence_fd));
   pending_power_state_ = kPowerStateNone;
 
@@ -1651,6 +1677,7 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
     is_synchronous = true;
   }
   int ret = NullCommit(is_synchronous, false /* retain_planes */);
+  shared_ptr<Fence> retire_fence = Fence::Create(INT(retire_fence_fd), "retire_power_off");
   if (ret) {
     DLOGE(
         "Failed with error: %d, dynamic_fps=%d, seamless_mode_switch_=%d, vrefresh_=%d,"
@@ -1676,7 +1703,7 @@ DisplayError HWDeviceDRM::PowerOff(bool teardown, SyncPoints *sync_points) {
     bpp_mode_changed_ = 0;
   }
 
-  sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_power_off");
+  sync_points->retire_fence = std::move(retire_fence);
   pending_power_state_ = kPowerStateNone;
 
   last_power_mode_ = DRMPowerMode::OFF;
@@ -1725,13 +1752,15 @@ DisplayError HWDeviceDRM::Doze(const HWQosData &qos_data, SyncPoints *sync_point
     is_synchronous = true;
   }
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  shared_ptr<Fence> retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze");
+  shared_ptr<Fence> release_fence = Fence::Create(INT(release_fence_fd), "release_doze");
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
   }
 
-  sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze");
-  sync_points->release_fence = Fence::Create(release_fence_fd, "release_doze");
+  sync_points->retire_fence = std::move(retire_fence);
+  sync_points->release_fence = std::move(release_fence);
   DLOGD_IF(kTagDriverConfig, "RELEASE fence: fd: %d", INT(release_fence_fd));
 
   pending_power_state_ = kPowerStateNone;
@@ -1797,6 +1826,8 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
     is_synchronous = true;
   }
   int ret = NullCommit(is_synchronous, true /* retain_planes */);
+  shared_ptr<Fence> retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze_suspend");
+  shared_ptr<Fence> release_fence = Fence::Create(INT(release_fence_fd), "release_doze_suspend");
   if (ret) {
     DLOGE("Failed with error: %d", ret);
     return kErrorHardware;
@@ -1822,8 +1853,8 @@ DisplayError HWDeviceDRM::DozeSuspend(const HWQosData &qos_data, SyncPoints *syn
     }
   }
 
-  sync_points->retire_fence = Fence::Create(INT(retire_fence_fd), "retire_doze_suspend");
-  sync_points->release_fence = Fence::Create(release_fence_fd, "release_doze_suspend");
+  sync_points->retire_fence = std::move(retire_fence);
+  sync_points->release_fence = std::move(release_fence);
   DLOGD_IF(kTagDriverConfig, "RELEASE fence: fd: %d", INT(release_fence_fd));
 
   pending_power_state_ = kPowerStateNone;
@@ -2031,7 +2062,6 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
 
   for (uint32_t i = 0; i < hw_layer_count; i++) {
     Layer &layer = hw_layers_info->hw_layers.at(i);
-    LayerBuffer *input_buffer = &layer.input_buffer;
     HWLayerConfig &layer_config = hw_layers_info->config[i];
     HWRotatorSession *hw_rotator_session = &layer_config.hw_rotator_session;
 
@@ -2058,6 +2088,7 @@ void HWDeviceDRM::SetupAtomic(Fence::ScopedRef &scoped_ref, HWLayersInfo *hw_lay
 
     for (size_t count = 0; count < pipe_info_count; count++) {
       HWPipeInfo *pipe_info = pipe_info_buf[count];
+      LayerBuffer *input_buffer = &layer.input_buffer;
 
       // offline rotator is unsupported with quad pipe (max 2 rotator blocks can be used)
       if (hw_rotator_session->mode == kRotatorOffline && count < kMaxRotatePerLayer) {
@@ -2571,7 +2602,11 @@ DisplayError HWDeviceDRM::Commit(HWLayersInfo *hw_layers_info) {
   DTRACE_SCOPED();
 
   DisplayError err = kErrorNone;
-  registry_.Register(hw_layers_info);
+  int ret = registry_.Register(hw_layers_info);
+  if (ret) {
+    DLOGE("Registry::Register failed with error %d for %s", ret, device_name_);
+    return kErrorParameters;
+  }
 
   if (default_mode_) {
     err = DefaultCommit(hw_layers_info);
@@ -2936,10 +2971,10 @@ void HWDeviceDRM::SelectFp16Config(const LayerBuffer &input_buffer, int *igc_en,
 }
 
 void HWDeviceDRM::SetRect(const LayerRect &source, DRMRect *target) {
-  target->left = UINT32(source.left);
-  target->top = UINT32(source.top);
-  target->right = UINT32(source.right);
-  target->bottom = UINT32(source.bottom);
+  target->left = (source.left > 0.0f) ? UINT32(source.left) : 0u;
+  target->top = (source.top > 0.0f) ? UINT32(source.top) : 0u;
+  target->right = (source.right > 0.0f) ? UINT32(source.right) : 0u;
+  target->bottom = (source.bottom > 0.0f) ? UINT32(source.bottom) : 0u;
 }
 
 void HWDeviceDRM::SetRotation(LayerTransform transform, const HWLayerConfig &layer_config,

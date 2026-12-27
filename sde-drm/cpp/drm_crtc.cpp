@@ -360,6 +360,14 @@ void DRMCrtcManager::GetCrtcList(std::vector<uint32_t> *crtc_ids) {
 #define __CLASS__ "DRMCrtc"
 
 DRMCrtc::~DRMCrtc() {
+  if (pending_mode_blob_id_) {
+    drmModeDestroyPropertyBlob(fd_, pending_mode_blob_id_);
+    pending_mode_blob_id_ = 0;
+  }
+  if (mode_blob_id_) {
+    drmModeDestroyPropertyBlob(fd_, mode_blob_id_);
+    mode_blob_id_ = 0;
+  }
   if (drm_crtc_) {
     drmModeFreeCrtc(drm_crtc_);
   }
@@ -732,7 +740,11 @@ void DRMCrtc::Perform(DRMOps code, drmModeAtomicReq *req, va_list args) {
       }
 
       AddCachedProperty(req, obj_id, prop_id, blob_id, true /* cache */, prop_cache_);
-      SetModeBlobID(blob_id);
+      if (pending_mode_blob_id_) {
+        drmModeDestroyPropertyBlob(fd_, pending_mode_blob_id_);
+      }
+      pending_mode_blob_id_ = blob_id;
+      pending_mode_blob_dirty_ = true;
       DRM_LOGD("CRTC %d: Set mode %s", obj_id, mode ? mode->name : "null");
     } break;
 
@@ -1213,9 +1225,24 @@ void DRMCrtc::PostCommit(bool success) {
     if (is_lut_validated_) {
       is_lut_configured_ = true;
     }
+    if (pending_mode_blob_dirty_) {
+      if (mode_blob_id_ && mode_blob_id_ != pending_mode_blob_id_) {
+        drmModeDestroyPropertyBlob(fd_, mode_blob_id_);
+      }
+      mode_blob_id_ = pending_mode_blob_id_;
+      pending_mode_blob_id_ = 0;
+      pending_mode_blob_dirty_ = false;
+    }
     yas_prop_cache_commit(&prop_cache_);
     CommitBlobCache();
   } else {
+    if (pending_mode_blob_dirty_) {
+      if (pending_mode_blob_id_) {
+        drmModeDestroyPropertyBlob(fd_, pending_mode_blob_id_);
+        pending_mode_blob_id_ = 0;
+      }
+      pending_mode_blob_dirty_ = false;
+    }
     yas_prop_cache_rollback(&prop_cache_);
     RollbackBlobCache();
   }
@@ -1224,6 +1251,14 @@ void DRMCrtc::PostCommit(bool success) {
 void DRMCrtc::PostValidate(bool success) {
   if (success && is_lut_validation_in_progress_)  {
     is_lut_validated_ = true;
+  }
+
+  if (pending_mode_blob_dirty_) {
+    if (pending_mode_blob_id_) {
+      drmModeDestroyPropertyBlob(fd_, pending_mode_blob_id_);
+      pending_mode_blob_id_ = 0;
+    }
+    pending_mode_blob_dirty_ = false;
   }
 
   yas_prop_cache_rollback(&prop_cache_);
