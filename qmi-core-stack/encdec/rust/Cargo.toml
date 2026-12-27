@@ -1,0 +1,15 @@
+[package]
+name = "yasvara-qmi-encdec"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Yasvara OSS Spec-0 drop-in Rust + NEON128 replacement for vendor/lib64/libqmi_encdec.so"
+
+[lib]
+name = "yasvara_qmi_encdec"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+standalone = []

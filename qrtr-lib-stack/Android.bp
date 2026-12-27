@@ -1,0 +1,123 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Clean-Room `#![no_std]` + `alloc` Rust + ARM64 NEON128 replacement
+// for Qualcomm's proprietary `libqrtr.so` and `libqrtrclient.so` (SM8735 / onyx).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// ============================================================================
+// 1. libqrtr_yasvara (`libqrtr.so` drop-in replacement, libc-only)
+// ============================================================================
+
+rust_ffi_static {
+    name: "libyasvara_qrtr_lib_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qrtr_lib",
+    srcs: ["rust/qrtr_lib/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qrtr_lib_test",
+    crate_name: "yasvara_qrtr_lib_test",
+    srcs: ["rust/qrtr_lib/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqrtr_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqrtr",
+    overrides: ["libqrtr"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    local_include_dirs: ["include"],
+    srcs: ["cpp/qrtr_shim.c"],
+    version_script: "libqrtr.map.txt",
+    static_libs: [
+        "libyasvara_qrtr_lib_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+        "-Wl,--as-needed",
+    ],
+}
+
+// ============================================================================
+// 2. libqrtrclient_yasvara (`libqrtrclient.so` drop-in replacement, direct AF_QIPCRTR)
+// ============================================================================
+
+rust_ffi_static {
+    name: "libyasvara_qrtrclient_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qrtrclient",
+    srcs: ["rust/qrtr_client/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qrtrclient_test",
+    crate_name: "yasvara_qrtrclient_test",
+    srcs: ["rust/qrtr_client/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqrtrclient_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqrtrclient",
+    overrides: ["libqrtrclient"],
+    vendor: true,
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    stl: "none",
+    local_include_dirs: ["include"],
+    srcs: ["cpp/qrtr_client_shim.cpp"],
+    version_script: "libqrtrclient.map.txt",
+    shared_libs: [
+        "liblog",
+    ],
+    static_libs: [
+        "libyasvara_qrtrclient_rs",
+    ],
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+        "-Wl,--as-needed",
+    ],
+}

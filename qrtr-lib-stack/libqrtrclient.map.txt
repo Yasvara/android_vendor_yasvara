@@ -1,0 +1,8 @@
+{
+    global:
+        CreateQrtrClientInterface;
+        DestroyQrtrClientInterface;
+
+    local:
+        *;
+};

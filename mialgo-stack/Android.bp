@@ -1,0 +1,231 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Clean-Room MIVI Camera Orchestration Stack (`libmialgoengine`) for POCO F7 (onyx / SM8735).
+// Contains:
+//   1. `libyasvara_mialgo_core`  — Pure `#![no_std]` Rust core (18-format calcOffset, FP16, union-find, QTimer)
+//   2. `libmialgoengine_shim`    — Phase-1 drop-in 1-symbol trace proxy (13-slot shadow vtable)
+//   3. `libmialgoengine_yasvara` — Phase-2 clean-room C++20/Rust replacement for `libmialgoengine.so`
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+cc_defaults {
+    name: "yasvara_mialgo_bti_cc_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    cflags: [
+        "-fno-exceptions",
+        "-fno-rtti",
+        "-fvisibility=hidden",
+        "-Wall",
+        "-Wextra",
+    ],
+    target: {
+        android_arm64: {
+            // Emit BTI+PAC-RET in our TUs; omit -Wl,-z,bti-report=error because
+            // onyx's global crtbegin_so/crtend_so are built without BTI.
+            cflags: ["-mbranch-protection=standard"],
+        },
+    },
+}
+
+rust_ffi_static {
+    name: "libyasvara_mialgo_core",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    crate_name: "yasvara_mialgo_core",
+    srcs: ["rust/src/lib.rs"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    // Note: Soong builds libcore.rust_sysroot without -Z branch-protection on cortex-a720;
+    // rustc rejects mixing -Z branch-protection across crate boundaries.
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "libyasvara_mialgo_core_test",
+    crate_name: "yasvara_mialgo_core",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_mialgo_core_host",
+    host_supported: true,
+    device_supported: false,
+    compile_multilib: "64",
+    crate_name: "yasvara_mialgo_core",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    export_include_dirs: ["rust/include"],
+}
+
+cc_test_host {
+    name: "libyasvara_mialgo_host_test",
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    gtest: false,
+    cflags: [
+        "-fno-exceptions",
+        "-Wall",
+        "-Wextra",
+    ],
+    local_include_dirs: ["include"],
+    srcs: [
+        "src/MiaUtil.cpp",
+        "src/MiaJsonUtils.cpp",
+        "src/MiaBufferManager.cpp",
+        "src/MiaPluginModule.cpp",
+        "src/MiaPipelinePruner.cpp",
+        "src/MiaNode.cpp",
+        "src/MiaPipeline.cpp",
+        "src/MiaOfflineSession.cpp",
+        "custom/mialgo_custom.cpp",
+        "camlog/camlog.cpp",
+        "camdfx/camdfx.cpp",
+        "utils/mialgo_utils.cpp",
+        "tests/mialgo_host_test.cpp",
+    ],
+    static_libs: [
+        "libyasvara_mialgo_core_host",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+    test_suites: ["general-tests"],
+}
+
+// Phase-1: Thin 1-symbol intercept/trace proxy forwarding to `/vendor/lib64/libmialgoengine_real.so`
+cc_library_shared {
+    name: "libmialgoengine_shim",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    vendor: true,
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,libmialgoengine.so",
+    ],
+    srcs: ["shim/mialgo_shim.cpp"],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+// Phase-2: Clean-room C++20/Rust MIVI orchestration engine (`libmialgoengine.so` SONAME)
+cc_library_shared {
+    name: "libmialgoengine_yasvara",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    vendor: true,
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,libmialgoengine.so",
+    ],
+    local_include_dirs: ["include"],
+    srcs: [
+        "src/MiaUtil.cpp",
+        "src/MiaJsonUtils.cpp",
+        "src/MiaBufferManager.cpp",
+        "src/MiaPluginModule.cpp",
+        "src/MiaPipelinePruner.cpp",
+        "src/MiaNode.cpp",
+        "src/MiaPipeline.cpp",
+        "src/MiaOfflineSession.cpp",
+    ],
+    static_libs: [
+        "libyasvara_mialgo_core",
+    ],
+    shared_libs: [
+        "libcutils",
+        "libdmabufheap",
+        "liblog",
+        "libutils",
+    ],
+}
+
+// Phase-2 Companion: Clean-room C++20/Rust QCOM customization (`libmialgoengine_custom.so` SONAME)
+cc_library_shared {
+    name: "libmialgoengine_custom_yasvara",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    vendor: true,
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,libmialgoengine_custom.so",
+    ],
+    local_include_dirs: ["include"],
+    srcs: [
+        "custom/mialgo_custom.cpp",
+    ],
+    static_libs: [
+        "libyasvara_mialgo_core",
+    ],
+    shared_libs: [
+        "libcutils",
+        "libdmabufheap",
+        "liblog",
+    ],
+}
+
+// Phase-2 Companion: Clean-room `libcamlog.so` (zero skynet/telemetry background threads)
+cc_library_shared {
+    name: "libcamlog_yasvara",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    vendor: true,
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,libcamlog.so",
+    ],
+    srcs: [
+        "camlog/camlog.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+// Phase-2 Companion: Clean-room `com.xiaomi.camdfx.so` (zero `libmisight.so` telemetry / tombstone spam)
+cc_library_shared {
+    name: "com.xiaomi.camdfx_yasvara",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    vendor: true,
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,com.xiaomi.camdfx.so",
+    ],
+    local_include_dirs: ["include"],
+    srcs: [
+        "camdfx/camdfx.cpp",
+    ],
+    shared_libs: [
+        "libcutils",
+        "liblog",
+    ],
+}
+
+// Phase-2 Companion: Clean-room `libmialgo_utils.so` (cJSON v1.3.2 ABI + BMP I/O)
+// Installed to `/odm/lib64/` (`device_specific: true`) matching stock `same_process_hal_file`
+// and `public.libraries.txt` (`sphal` namespace); static STL avoids any libc++/libc++_shared
+// namespace mismatch when loaded by app processes.
+cc_library_shared {
+    name: "libmialgo_utils_yasvara",
+    defaults: ["yasvara_mialgo_bti_cc_defaults"],
+    device_specific: true,
+    stl: "libc++_static",
+    ldflags: [
+        "-Wl,-z,now",
+        "-Wl,-soname,libmialgo_utils.so",
+    ],
+    local_include_dirs: ["include"],
+    srcs: [
+        "utils/mialgo_utils.cpp",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+}

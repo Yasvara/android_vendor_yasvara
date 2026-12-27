@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara OS 17 clean-room full-OSS Rust Bluetooth AIDL HAL for Poco F7 (`onyx`, SM8735).
+// Replaces proprietary Qualcomm `android.hardware.bluetooth@aidl-service-qti`,
+// `@aidl-impl-qti.so`, `@1.0-impl-qti.so`, `libbtnv.so`, `libsoc_helper.so`,
+// `finder-impl-qti.so`, `lmp_event-impl-qti.so`, and eliminates XPAN, mbedtls_qti,
+// FM, and libqmi/libdiag dependencies.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libyasvara_bluetooth_core",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_bluetooth",
+    srcs: ["src/lib.rs"],
+    host_supported: true,
+    vendor_available: true,
+    rustlibs: [
+        "liblibc",
+        "liblog_rust",
+        "libyasvara_hw",
+    ],
+}
+
+rust_binary {
+    name: "android.hardware.bluetooth-service.yasvara",
+    defaults: ["yasvara_hw_rust_defaults"],
+    relative_install_path: "hw",
+    vendor: true,
+    prefer_rlib: true,
+    overrides: [
+        "android.hardware.bluetooth@aidl-service-qti",
+    ],
+    srcs: ["src/main.rs"],
+    rustlibs: [
+        "android.hardware.bluetooth-V1-rust",
+        "android.hardware.bluetooth.finder-V1-rust",
+        "android.hardware.bluetooth.lmp_event-V1-rust",
+        "libandroid_logger",
+        "libbinder_rs",
+        "liblibc",
+        "liblog_rust",
+        "librustutils",
+        "libyasvara_bluetooth_core",
+        "libyasvara_hw",
+    ],
+    init_rc: ["init/android.hardware.bluetooth-service.yasvara.rc"],
+    vintf_fragment_modules: ["android.hardware.bluetooth-service.yasvara.xml"],
+}
+
+vintf_fragment {
+    name: "android.hardware.bluetooth-service.yasvara.xml",
+    src: "vintf/android.hardware.bluetooth-service.yasvara.xml",
+    vendor: true,
+}
+
+rust_test_host {
+    name: "yasvara_bluetooth_test",
+    crate_name: "yasvara_bluetooth",
+    srcs: ["src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "liblibc",
+        "liblog_rust",
+        "libyasvara_hw",
+    ],
+    test_suites: ["general-tests"],
+}

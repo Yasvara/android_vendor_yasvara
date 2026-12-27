@@ -1,0 +1,165 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara OS 17 clean-room full-OSS Rust Bluetooth Audio AIDL V6, PAL DSP Offload
+// Bridge (`btaudio_offload_if.so`), and Software BT Audio HAL (`IModule/bluetooth` V2,
+// `android.hardware.bluetooth.audio_sw.so`) for Poco F7 (`onyx`, SM8735).
+//
+// Replaces proprietary Qualcomm `btaudio_offload_if.so`,
+// `android.hardware.bluetooth.audio-impl-qti.so`, `android.hardware.bluetooth.audio_sw.so`,
+// `libbluetooth_audio_session_aidl_qti.so`, `audio.bluetooth_qti.default.so`, and
+// eliminates legacy HIDL 2.0/2.1, libmisight, libxml2, and libflatbuffers-cpp bloat.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// Host-testable pure-Rust core: PAL codec structs, NEON128 PCM DSP, HFP XML parser,
+// and lock-free session/stream state machines.
+rust_library_rlib {
+    name: "libyasvara_bt_audio_core",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_bt_audio_core",
+    srcs: ["core/src/lib.rs"],
+    host_supported: true,
+    vendor_available: true,
+    rustlibs: [
+        "liblibc",
+        "liblog_rust",
+        "libyasvara_hw",
+    ],
+}
+
+// Fat-LTO Rust staticlib for `btaudio_offload_if.so`.
+rust_ffi_static {
+    name: "libyasvara_btaudio_offload_if_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_btaudio_offload_if_rs",
+    srcs: ["offload/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "android.hardware.audio.common-V5-rust",
+        "android.hardware.bluetooth.audio-V6-rust",
+        "android.hardware.common-V2-rust",
+        "android.hardware.common.fmq-V1-rust",
+        "android.media.audio.common.types-V5-rust",
+        "libandroid_logger",
+        "libbinder_rs",
+        "libfmq_rust",
+        "liblibc",
+        "liblog_rust",
+        "librustutils",
+        "libyasvara_bt_audio_core",
+        "libyasvara_hw",
+    ],
+}
+
+// Primary BT Audio HAL + PAL DSP Offload Bridge (`/vendor/lib64/btaudio_offload_if.so`).
+// Zero C/C++ source files: pure linker wrapper around Fat-LTO Rust `libyasvara_btaudio_offload_if_rs`
+// so the installed filename matches PAL/AudioCoreHAL's `dlopen("/vendor/lib64/btaudio_offload_if.so")`.
+cc_library_shared {
+    name: "yasvara_btaudio_offload_if",
+    stem: "btaudio_offload_if",
+    vendor: true,
+    compile_multilib: "64",
+    overrides: [
+        "android.hardware.bluetooth.audio-impl",
+    ],
+    whole_static_libs: [
+        "libyasvara_btaudio_offload_if_rs",
+    ],
+    shared_libs: [
+        "android.hardware.common.fmq-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "liblog",
+        "libutils",
+    ],
+    vintf_fragment_modules: ["yasvara_bluetooth_audio_v6.xml"],
+    ldflags: [
+        "-Wl,--gc-sections",
+        "-Wl,-z,max-page-size=16384",
+    ],
+}
+
+// Fat-LTO Rust staticlib for `android.hardware.bluetooth.audio_sw.so`.
+rust_ffi_static {
+    name: "libyasvara_bluetooth_audio_sw_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_bluetooth_audio_sw_rs",
+    srcs: ["sw/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    rustlibs: [
+        "android.hardware.audio.common-V3-rust",
+        "android.hardware.audio.core-V2-rust",
+        "android.hardware.audio.core.sounddose-V2-rust",
+        "android.hardware.audio.effect-V2-rust",
+        "android.hardware.common-V2-rust",
+        "android.hardware.common.fmq-V1-rust",
+        "android.media.audio.common.types-V3-rust",
+        "libandroid_logger",
+        "libbinder_rs",
+        "libfmq_rust",
+        "liblibc",
+        "liblog_rust",
+        "librustutils",
+        "libyasvara_bt_audio_core",
+        "libyasvara_hw",
+    ],
+}
+
+// Software BT Audio Core HAL (`/vendor/lib64/hw/android.hardware.bluetooth.audio_sw.so`).
+// Zero C/C++ source files: pure linker wrapper around Fat-LTO Rust `libyasvara_bluetooth_audio_sw_rs`
+// so the installed filename matches `/vendor/etc/vendor_audio_interfaces.xml`.
+cc_library_shared {
+    name: "yasvara_bluetooth_audio_sw",
+    stem: "android.hardware.bluetooth.audio_sw",
+    relative_install_path: "hw",
+    vendor: true,
+    compile_multilib: "64",
+    whole_static_libs: [
+        "libyasvara_bluetooth_audio_sw_rs",
+    ],
+    shared_libs: [
+        "android.hardware.common.fmq-V1-ndk",
+        "libbase",
+        "libbinder_ndk",
+        "libcutils",
+        "libdl",
+        "liblog",
+        "libutils",
+    ],
+    vintf_fragment_modules: ["yasvara_btaudiocoreservices_v2.xml"],
+    ldflags: [
+        "-Wl,--gc-sections",
+        "-Wl,-z,max-page-size=16384",
+    ],
+}
+
+vintf_fragment {
+    name: "yasvara_bluetooth_audio_v6.xml",
+    src: "vintf/yasvara_bluetooth_audio_v6.xml",
+    vendor: true,
+}
+
+vintf_fragment {
+    name: "yasvara_btaudiocoreservices_v2.xml",
+    src: "vintf/yasvara_btaudiocoreservices_v2.xml",
+    vendor: true,
+}
+
+rust_test_host {
+    name: "yasvara_bt_audio_test",
+    crate_name: "yasvara_bt_audio_core",
+    srcs: ["core/src/lib.rs"],
+    edition: "2021",
+    rustlibs: [
+        "liblibc",
+        "liblog_rust",
+        "libyasvara_hw",
+    ],
+    test_suites: ["general-tests"],
+}

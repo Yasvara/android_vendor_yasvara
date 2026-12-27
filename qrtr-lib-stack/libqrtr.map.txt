@@ -1,0 +1,23 @@
+{
+    global:
+        qrtr_open;
+        qrtr_close;
+        qrtr_sendto;
+        qrtr_new_server;
+        qrtr_remove_server;
+        qrtr_publish;
+        qrtr_bye;
+        qrtr_new_lookup;
+        qrtr_remove_lookup;
+        qrtr_poll;
+        qrtr_recv;
+        qrtr_recvfrom;
+        qrtr_decode;
+        qmi_encode_message;
+        qmi_decode_header;
+        qmi_decode_message;
+        qmi_response_type_v01_ei;
+
+    local:
+        *;
+};

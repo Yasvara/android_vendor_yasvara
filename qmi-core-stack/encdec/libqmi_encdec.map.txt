@@ -1,0 +1,23 @@
+{
+    global:
+        qmi_idl_decode_find_tlv;
+        qmi_idl_decode_verify_mandatory;
+        qmi_idl_encode_resp_tlv;
+        qmi_idl_find_msg;
+        qmi_idl_get_idl_minor_version;
+        qmi_idl_get_idl_version;
+        qmi_idl_get_inherited_service_object;
+        qmi_idl_get_max_c_struct_len;
+        qmi_idl_get_max_message_len;
+        qmi_idl_get_max_service_len;
+        qmi_idl_get_message_c_struct_len;
+        qmi_idl_get_service_id;
+        qmi_idl_get_std_resp_tlv_len;
+        qmi_idl_inherit_service_object;
+        qmi_idl_message_decode;
+        qmi_idl_message_decode_v6;
+        qmi_idl_message_encode;
+
+    local:
+        *;
+};

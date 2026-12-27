@@ -1,0 +1,141 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room Spec-0 drop-in replacements for Qualcomm QMI core libraries:
+//   1. libqmi_common_so_yasvara -> vendor/lib64/libqmi_common_so.so
+//   2. libqmi_encdec_yasvara    -> vendor/lib64/libqmi_encdec.so
+//   3. libqmi_csi_yasvara       -> vendor/lib64/libqmi_csi.so
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+// ============================================================================
+// 1. libqmi_common_so (bit-exact 40B type table + 43B IDL bytecode)
+// ============================================================================
+
+cc_library_shared {
+    name: "libqmi_common_so_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqmi_common_so",
+    overrides: ["libqmi_common_so"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["common/cpp/qmi_common_so.c"],
+    version_script: "common/libqmi_common_so.map.txt",
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}
+
+// ============================================================================
+// 2. libqmi_encdec (QMI IDL TLV encoder/decoder with ARM64 NEON128 hot paths)
+// ============================================================================
+
+rust_ffi_static {
+    name: "libyasvara_qmi_encdec_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qmi_encdec",
+    srcs: ["encdec/rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qmi_encdec_test",
+    crate_name: "yasvara_qmi_encdec_test",
+    srcs: ["encdec/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqmi_encdec_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqmi_encdec",
+    overrides: ["libqmi_encdec"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["encdec/cpp/qmi_encdec_shim.c"],
+    version_script: "encdec/libqmi_encdec.map.txt",
+    static_libs: [
+        "libyasvara_qmi_encdec_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}
+
+// ============================================================================
+// 3. libqmi_csi (QMI Common Service Interface + QRTR/IPC-Router transports)
+// ============================================================================
+
+rust_ffi_static {
+    name: "libyasvara_qmi_csi_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qmi_csi",
+    srcs: ["csi/rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qmi_csi_test",
+    crate_name: "yasvara_qmi_csi_test",
+    srcs: ["csi/rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libqmi_csi_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqmi_csi",
+    overrides: ["libqmi_csi"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["csi/cpp/qmi_csi_shim.c"],
+    version_script: "csi/libqmi_csi.map.txt",
+    shared_libs: [
+        "libqmi_encdec_yasvara",
+        "liblog",
+    ],
+    static_libs: [
+        "libyasvara_qmi_csi_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

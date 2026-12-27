@@ -1,0 +1,15 @@
+[package]
+name = "yasvara-qrtrclient"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Yasvara clean-room no_std+alloc Rust + ARM64 NEON128 replacement for libqrtrclient.so"
+
+[lib]
+name = "yasvara_qrtrclient"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+standalone = []

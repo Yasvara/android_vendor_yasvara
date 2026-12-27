@@ -1,0 +1,17 @@
+{
+    global:
+        pd_notifier_alloc;
+        pd_notifier_clnt_ind_cb;
+        pd_notifier_deregister;
+        pd_notifier_enabled;
+        pd_notifier_free;
+        pd_notifier_register;
+        pd_notifier_restart_pd;
+        root_pd_crash_cleanup;
+        root_pd_crash_handler;
+        servreg_notif_get_service_object_internal_v01;
+        servreg_notif_qmi_idl_service_object_v01;
+
+    local:
+        *;
+};

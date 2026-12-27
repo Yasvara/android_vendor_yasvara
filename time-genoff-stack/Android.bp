@@ -1,0 +1,60 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Clean-room #![no_std] Rust + ARM64 NEON128 SP-HAL replacement for
+// vendor/lib64/libtime_genoff.so (links ONLY libc + liblog, stl: "none").
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_time_genoff_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_time_genoff",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_time_genoff_test",
+    crate_name: "yasvara_time_genoff_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libtime_genoff_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libtime_genoff",
+    overrides: ["libtime_genoff"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["cpp/time_genoff_shim.c"],
+    version_script: "libtime_genoff.map.txt",
+    shared_libs: [
+        "liblog",
+    ],
+    whole_static_libs: [
+        "libyasvara_time_genoff_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

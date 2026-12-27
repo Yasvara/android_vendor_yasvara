@@ -1,0 +1,57 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_diag_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_diag",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_diag_lib_test",
+    crate_name: "yasvara_diag_lib_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libdiag_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libdiag",
+    overrides: ["libdiag"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["cpp/diag_shim.c"],
+    version_script: "libdiag.map.txt",
+    shared_libs: [
+        "liblog",
+    ],
+    static_libs: [
+        "libyasvara_diag_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}

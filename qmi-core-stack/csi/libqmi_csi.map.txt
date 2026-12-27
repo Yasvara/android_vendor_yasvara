@@ -1,0 +1,34 @@
+{
+    global:
+        qcsi_ipc_router_ops;
+        qcsi_qrtr_ops;
+        qmi_csi_debug_init;
+        qmi_csi_debug_level;
+        qmi_csi_exit;
+        qmi_csi_get_txn_id;
+        qmi_csi_handle_event;
+        qmi_csi_init;
+        qmi_csi_register;
+        qmi_csi_register_with_options;
+        qmi_csi_send_broadcast_ind;
+        qmi_csi_send_broadcast_ind_internal;
+        qmi_csi_send_broadcast_ind_raw;
+        qmi_csi_send_ind;
+        qmi_csi_send_ind_internal;
+        qmi_csi_send_ind_raw;
+        qmi_csi_send_resp;
+        qmi_csi_send_resp_internal;
+        qmi_csi_send_resp_raw;
+        qmi_csi_unregister;
+        qmi_csi_xport_closed;
+        qmi_csi_xport_connect;
+        qmi_csi_xport_disconnect;
+        qmi_csi_xport_qrtr_supported;
+        qmi_csi_xport_recv;
+        qmi_csi_xport_resume_client;
+        qmi_csi_xport_start;
+        qmi_csi_xport_stop;
+
+    local:
+        *;
+};

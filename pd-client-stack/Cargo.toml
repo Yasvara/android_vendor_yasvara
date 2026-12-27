@@ -1,0 +1,22 @@
+[package]
+name = "yasvara-pd-client-stack"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Yasvara OSS #![no_std] Rust + ARM64 NEON128 replacements for libpdmapper.so and libpdnotifier.so"
+
+[lib]
+name = "yasvara_pd_client_stack"
+path = "rust/src/lib.rs"
+crate-type = ["rlib"]
+
+[features]
+default = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+overflow-checks = false

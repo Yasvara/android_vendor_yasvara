@@ -1,0 +1,7 @@
+{
+    global:
+        common_qmi_idl_type_table_object_v01;
+
+    local:
+        *;
+};
