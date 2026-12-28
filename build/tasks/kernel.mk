@@ -99,6 +99,16 @@
 #
 #   BOARD_KERNEL_MODULES_LOAD_ALLOW_MISSING = Optional, allows kernel modules specified in
 #                                               *_MODULES_LOAD to be missing.
+#
+#   TARGET_KERNEL_RUST_FORGE           = Optional, if true, rebuild external kernel modules
+#                                          in pure #![no_std] Rust via `kawal forge build-ko`
+#                                          and overlay them before depmod and image packaging.
+#   TARGET_KERNEL_RUST_FORGE_BIN       = Optional, path or binary name for `kawal`
+#                                          (defaults to `kawal`).
+#   TARGET_KERNEL_RUST_FORGE_OUT       = Optional, persistent output/cache directory for
+#                                          `kawal forge build-ko --resume`
+#                                          (defaults to $(TARGET_OUT_INTERMEDIATES)/KAWAL_RUST_KO).
+#   TARGET_KERNEL_RUST_FORGE_FLAGS     = Optional, extra flags passed to `kawal forge build-ko`.
 
 ifneq ($(TARGET_NO_KERNEL),true)
 ifneq ($(TARGET_NO_KERNEL_OVERRIDE),true)
@@ -126,6 +136,9 @@ TARGET_KERNEL_MIXED_MODE ?= true
 COLLECT_MODULE_DEPS_CMD := python3 $(BUILD_TOP)/lineage/scripts/collect-kernel-module-deps/collect-kernel-module-deps.py --non-interactive
 DTC := $(HOST_OUT_EXECUTABLES)/dtc
 KERNEL_OUT := $(TARGET_OUT_INTERMEDIATES)/KERNEL_OBJ
+TARGET_KERNEL_RUST_FORGE ?= false
+TARGET_KERNEL_RUST_FORGE_BIN ?= kawal
+TARGET_KERNEL_RUST_FORGE_OUT ?= $(TARGET_OUT_INTERMEDIATES)/KAWAL_RUST_KO
 DTBO_OUT := $(TARGET_OUT_INTERMEDIATES)/DTBO_OBJ
 DTB_OUT := $(TARGET_OUT_INTERMEDIATES)/DTB_OBJ
 ifeq ($(BOARD_USES_QCOM_MERGE_DTBS_SCRIPT),true)
@@ -303,6 +316,52 @@ endef
 # $(3): target to build (eg. modules_install)
 define make-kbuild-module-target
 $(PATH_OVERRIDE) $(KERNEL_MAKE_CMD) $(KERNEL_MAKE_FLAGS) -C $(BUILD_TOP)/$(KERNEL_SRC) M=$(2)/$(1) O=$(KERNEL_BUILD_OUT_PREFIX)$(KERNEL_OUT) ARCH=$(KERNEL_ARCH) $(KERNEL_CROSS_COMPILE) $(KERNEL_CLANG_TRIPLE) $(KERNEL_CC) $(3)
+endef
+
+# Rebuild external kernel modules in pure #![no_std] Rust via `kawal forge build-ko`
+# and overlay them into the staged module tree before alias rename, depmod, and packaging.
+# $(1): shell expression for external module root path relative to KERNEL_SRC (e.g. $$rpath)
+# $(2): shell expression for staged modules dir (e.g. $$kernel_modules_dir)
+define forge-rust-external-modules
+echo "Building and Overlaying Rust External Kernel Modules (kawal forge)"; \
+rust_forge_ext_obj=$$(python3 -c 'import os,sys;print(os.path.normpath(os.path.join(sys.argv[1],sys.argv[2])))' $(KERNEL_OUT) "$(1)"); \
+rust_forge_out="$(TARGET_KERNEL_RUST_FORGE_OUT)"; \
+rust_forge_env_path="$$HOME/.local/bin:$$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:$$PATH"; \
+rust_forge_bin=$$(PATH="$$rust_forge_env_path" command -v "$(TARGET_KERNEL_RUST_FORGE_BIN)"); \
+if [ -z "$$rust_forge_bin" ]; then \
+	echo "ERROR: TARGET_KERNEL_RUST_FORGE=true but '$(TARGET_KERNEL_RUST_FORGE_BIN)' not found in $$rust_forge_env_path" 1>&2; \
+	exit 1; \
+fi; \
+mkdir -p "$$rust_forge_out"; \
+for rko in "$$rust_forge_out"/*/*.ko; do \
+	[ -f "$$rko" ] || continue; \
+	rkobase=$$(basename "$$rko"); \
+	ref_ko=$$(find "$$rust_forge_ext_obj" -type f -name "$$rkobase" -print -quit); \
+	if [ -f "$(KERNEL_OUT)/Module.symvers" ] && [ "$(KERNEL_OUT)/Module.symvers" -nt "$$rko" ]; then \
+		rm -f "$$rko"; \
+	elif [ -n "$$ref_ko" ] && [ "$$ref_ko" -nt "$$rko" ]; then \
+		rm -f "$$rko"; \
+	fi; \
+done; \
+env -u LD_LIBRARY_PATH PATH="$$rust_forge_env_path" "$$rust_forge_bin" forge build-ko --all "$$rust_forge_ext_obj" -o "$$rust_forge_out" --resume --audit-out "$$rust_forge_out/audit.md" $(TARGET_KERNEL_RUST_FORGE_FLAGS) || exit "$$?"; \
+overlaid=0; \
+missing=0; \
+for dst_ko in $$(find "$(2)/updates" "$(2)/extra" -type f -name '*.ko' 2>/dev/null); do \
+	kobase=$$(basename "$$dst_ko"); \
+	src_ko=$$(find "$$rust_forge_out" -maxdepth 2 -type f -name "$$kobase" -print -quit); \
+	if [ -n "$$src_ko" ]; then \
+		cp -f "$$src_ko" "$$dst_ko" || exit 1; \
+		overlaid=$$((overlaid + 1)); \
+	else \
+		echo "ERROR: Rust .ko missing for external module $$kobase" 1>&2; \
+		missing=$$((missing + 1)); \
+	fi; \
+done; \
+if [ "$$missing" -ne 0 ] || [ "$$overlaid" -eq 0 ]; then \
+	echo "ERROR: Rust forge overlay incomplete (overlaid=$$overlaid, missing=$$missing)" 1>&2; \
+	exit 1; \
+fi; \
+echo "Overlaid $$overlaid Rust .ko external modules into $(2)";
 endef
 
 # Generate kernel .config from a given defconfig
@@ -541,8 +600,11 @@ $(TARGET_PREBUILT_INT_KERNEL): $(KERNEL_CONFIG) $(DEPMOD) $(DTC) $(KERNEL_MODULE
 					$(call $(if $(filter $(word 2,$(subst :, ,$(p))),kbuild),make-kbuild-module-target,make-external-module-target),$(word 1,$(subst :, ,$(p))),$$rpath,) || exit "$$?";  \
 					$(call $(if $(filter $(word 2,$(subst :, ,$(p))),kbuild),make-kbuild-module-target,make-external-module-target),$(word 1,$(subst :, ,$(p))),$$rpath,INSTALL_MOD_PATH=$(MODULES_INTERMEDIATES) INSTALL_MOD_STRIP=1 KERNEL_UAPI_HEADERS_DIR=$(KERNEL_OUT) modules_install)) || exit "$$?"; \
 			) \
-			kernel_release=$$(cat $(KERNEL_RELEASE)) \
-			kernel_modules_dir=$(MODULES_INTERMEDIATES)/lib/modules/$$kernel_release \
+			kernel_release=$$(cat $(KERNEL_RELEASE)); \
+			kernel_modules_dir=$(MODULES_INTERMEDIATES)/lib/modules/$$kernel_release; \
+			$(if $(and $(TARGET_KERNEL_EXT_MODULES),$(filter true,$(TARGET_KERNEL_RUST_FORGE))),\
+				$(call forge-rust-external-modules,$$rpath,$$kernel_modules_dir) \
+			) \
 			all_modules=$$(find $$kernel_modules_dir -type f -name '*.ko') \
 			$(foreach s, $(TARGET_MODULE_ALIASES),\
 				$(eval p := $(subst :,$(space),$(s))) \
