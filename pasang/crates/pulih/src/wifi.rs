@@ -352,6 +352,7 @@ impl WifiManager {
             let _ = Command::new("/system/bin/umount").arg("/vendor_dlkm").status();
             self.ro_vendor_mounted = false;
         }
+        crate::super_mount::teardown_all_super_ro_mounts();
         self.state = WifiState::Off;
         self.status_detail = "Wi-Fi 7 OFF".into();
     }

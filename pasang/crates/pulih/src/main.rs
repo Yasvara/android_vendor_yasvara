@@ -718,10 +718,14 @@ fn execute_action(action: RecoveryAction) -> bool {
 }
 
 fn powerctl_reboot(arg: &str) {
+    // Release any active read-only super/dm-linear mounts cleanly before reboot/shutdown.
+    pulih::super_mount::teardown_all_super_ro_mounts();
     // Primary: Android init sys.powerctl (always works in recovery even without /system/bin/reboot!)
     let _ = Command::new("/system/bin/setprop")
         .args(["sys.powerctl", arg])
         .status();
+    // Give init time to process `sys.powerctl` cleanly before invoking `/system/bin/reboot`.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
     // Fallback: /system/bin/reboot
     match arg {
         "reboot" => {
@@ -1010,7 +1014,11 @@ fn render_ui_to_display(
 }
 
 fn run_interactive_ui(args: &[String]) {
-    let rt_status = match enable_rt_priority(50) {
+    // Start listening on init's `/dev/socket/recovery` (`ANDROID_SOCKET_recovery`) immediately
+    // so `fastboot reboot recovery` from `fastbootd` succeeds in all recovery entry paths!
+    pulih::ops::spawn_android_recovery_socket_listener();
+
+    let rt_status = match enable_rt_priority(5) {
         Ok(mode) => format!("ok({mode})"),
         Err(e) => format!("fallback({e})"),
     };
@@ -1022,17 +1030,23 @@ fn run_interactive_ui(args: &[String]) {
 
     let ctx = BootContext::load_from(Path::new("/metadata/yasvara"), args);
 
-    // Honor BCB `boot-fastboot` cleanly so `adb reboot fastboot` always works!
+    // Honor BCB `boot-fastboot` / `--fastboot` cleanly so `adb reboot fastboot` always works!
     if ctx.enter_fastbootd {
         let _ = clear_bcb_command(pulih::resolve_misc_block_path());
         pulih::ops::enter_fastbootd_service(true);
-        return;
+        if !pulih::ops::take_recovery_socket_wake() {
+            return;
+        }
     }
 
-    // CRITICAL: Clear BCB `boot-recovery` in `/misc` immediately on recovery entry so
-    // rebooting normally ALWAYS returns to Android OS instead of looping back to recovery!
+    // CRITICAL: Clear full Android BCB (`command[0..32]` + `recovery[64..832]`) in `/misc`
+    // immediately on recovery entry so rebooting normally ALWAYS returns to Android OS
+    // instead of looping back to recovery or fastbootd!
     ensure_touch_firmware();
-    let cleared_bcb = clear_bcb_command(pulih::resolve_misc_block_path()).unwrap_or(false);
+    let (cleared_bcb, bcb_err) = match clear_bcb_command(pulih::resolve_misc_block_path()) {
+        Ok(v) => (v, None),
+        Err(e) => (false, Some(e.to_string())),
+    };
     let adb_keys_ok = ensure_recovery_adb_keys();
     let storage_status = ensure_data_and_sdcard_mounted();
     let otg_status = pulih::otg::scan_and_mount_otg().unwrap_or_else(|| "otg=none".into());
@@ -1059,6 +1073,9 @@ fn run_interactive_ui(args: &[String]) {
         if !real_bks.is_empty() {
             ui.backup.snapshots = real_bks;
         }
+    }
+    if let Some(ref e) = bcb_err {
+        ui.push_trace(format!("[bcb WARN] clear_bcb_command failed: {e}"));
     }
     ui.push_trace(format!("[otg] {otg_status}"));
     for line in pulih::ops::capture_last_boot_logs() {
@@ -1373,6 +1390,12 @@ fn run_interactive_ui(args: &[String]) {
             }
         }
 
+        if pulih::ops::take_recovery_socket_wake() {
+            display.set_master();
+            ui.push_trace("[fastbootd] Returned to Pulih recovery via fastboot reboot recovery.");
+            dirty = true;
+        }
+
         let (w, h) = display.info();
         let mut pending_move: Option<(i32, i32)> = None;
         for (ev, ts_ns) in events {
@@ -1582,7 +1605,9 @@ fn run_interactive_ui(args: &[String]) {
                     dirty = true;
                 }
                 DeviceAction::StartFastbootd => {
-                    ui.push_trace("[fastbootd] Switching USB to fastbootd...");
+                    ui.push_trace("[fastbootd] Releasing super dm-linear mounts & switching USB to fastbootd...");
+                    gpu_mgr.disable_safe();
+                    pulih::super_mount::teardown_all_super_ro_mounts();
                     pulih::ops::enter_fastbootd_service(false);
                     ui.push_trace("[fastbootd] Active — connect via `fastboot` on PC.");
                     dirty = true;

@@ -14,11 +14,12 @@ use std::path::Path;
 // ---------------------------------------------------------------------------
 
 const CLOCK_MONOTONIC: c_int = 1;
-const SCHED_FIFO: c_int = 1;
+const SCHED_RR: c_int = 2;
+const SCHED_RESET_ON_FORK: c_int = 0x4000_0000;
 const PRIO_PROCESS: c_int = 0;
 
 const FIFO_PRIO_MIN: i32 = 1;
-const FIFO_PRIO_MAX: i32 = 80;
+const FIFO_PRIO_MAX: i32 = 10;
 const FALLBACK_NICE: c_int = -15;
 
 const SYSFS_CPU_DIR: &str = "/sys/devices/system/cpu";
@@ -145,12 +146,14 @@ pub fn monotonic_ns() -> u64 {
 // 2. Real-Time Priority Scheduling
 // ---------------------------------------------------------------------------
 
-/// Elevates the current thread to real-time `SCHED_FIFO` scheduling priority
-/// (clamped safely to `1..=80`).
+/// Elevates the current thread to real-time `SCHED_RR | SCHED_RESET_ON_FORK` scheduling
+/// priority (clamped safely to `1..=10`) so recovery UI stays smooth without starving
+/// `fastbootd`, `minadbd`, or kernel worker threads, and without leaking RT priority to
+/// forked child processes.
 ///
-/// If `SCHED_FIFO` fails (e.g. non-root host), gracefully falls back to
+/// If `SCHED_RR` fails (e.g. non-root host), gracefully falls back to
 /// `setpriority(PRIO_PROCESS, 0, -15)` and reports which mode succeeded
-/// (`"SCHED_FIFO"` vs `"nice(-15)"`).
+/// (`"SCHED_RR"` vs `"nice(-15)"`).
 pub fn enable_rt_priority(fifo_prio: i32) -> Result<&'static str, String> {
     let clamped = fifo_prio.clamp(FIFO_PRIO_MIN, FIFO_PRIO_MAX);
     let param = SchedParam {
@@ -158,11 +161,11 @@ pub fn enable_rt_priority(fifo_prio: i32) -> Result<&'static str, String> {
     };
 
     // SAFETY: `pid = 0` targets the calling thread; `param` points to a valid `SchedParam`.
-    let rc = unsafe { sched_setscheduler(0, SCHED_FIFO, &param) };
+    let rc = unsafe { sched_setscheduler(0, SCHED_RR | SCHED_RESET_ON_FORK, &param) };
     if rc == 0 {
-        return Ok("SCHED_FIFO");
+        return Ok("SCHED_RR");
     }
-    let fifo_err = io::Error::last_os_error();
+    let rr_err = io::Error::last_os_error();
 
     // SAFETY: `PRIO_PROCESS` with `who = 0` targets the calling thread/process.
     let nice_rc = unsafe { setpriority(PRIO_PROCESS, 0, FALLBACK_NICE) };
@@ -172,8 +175,8 @@ pub fn enable_rt_priority(fifo_prio: i32) -> Result<&'static str, String> {
     let nice_err = io::Error::last_os_error();
 
     Err(format!(
-        "sched_setscheduler(SCHED_FIFO, {}) failed ({}); fallback setpriority({}) failed ({})",
-        clamped, fifo_err, FALLBACK_NICE, nice_err
+        "sched_setscheduler(SCHED_RR|RESET_ON_FORK, {}) failed ({}); fallback setpriority({}) failed ({})",
+        clamped, rr_err, FALLBACK_NICE, nice_err
     ))
 }
 

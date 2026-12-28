@@ -52,6 +52,7 @@ pub const CRITICAL_PROTECTED_PARTITIONS: &[&str] = &[
     "multiimgqti",
     "pdp",
     "pdp_cdb",
+    "misc",
     "super",
     "gpt",
     "sda",
@@ -155,7 +156,9 @@ pub fn validate_raw_flash(
             part_bytes: partition_bytes,
         });
     }
-    if ro_vendor_mounted && !active_slot_suffix.is_empty() && partition.ends_with(active_slot_suffix) {
+    let norm_part = partition.trim().to_ascii_lowercase();
+    let norm_slot = active_slot_suffix.trim().to_ascii_lowercase();
+    if ro_vendor_mounted && !norm_slot.is_empty() && norm_part.ends_with(&norm_slot) {
         return Err(SafetyError::ActiveSlotConflict(partition.to_string()));
     }
 

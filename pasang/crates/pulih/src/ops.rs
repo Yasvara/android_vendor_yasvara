@@ -58,6 +58,71 @@ pub fn set_usb_config_clean(mode: &str) {
     }
 }
 
+static RECOVERY_SOCKET_WAKE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RECOVERY_SOCKET_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns `true` (and clears the flag) if `fastbootd` requested switching back to
+/// recovery UI via `/dev/socket/recovery` (`fastboot reboot recovery`).
+pub fn take_recovery_socket_wake() -> bool {
+    RECOVERY_SOCKET_WAKE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// Spawns a background listener on Android's init-provisioned `/dev/socket/recovery`
+/// (`ANDROID_SOCKET_recovery` env var) so `fastboot reboot recovery` from `fastbootd`
+/// succeeds (`OKAY`) instead of failing with `Unable to reboot to recovery`.
+pub fn spawn_android_recovery_socket_listener() {
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        use std::os::unix::io::FromRawFd;
+        use std::os::unix::net::UnixListener;
+
+        if RECOVERY_SOCKET_STARTED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let Ok(fd_str) = std::env::var("ANDROID_SOCKET_recovery") else {
+            return;
+        };
+        let Ok(fd) = fd_str.trim().parse::<std::ffi::c_int>() else {
+            return;
+        };
+        if fd < 0 {
+            return;
+        }
+        extern "C" {
+            fn listen(sockfd: std::ffi::c_int, backlog: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        // `init` creates and binds `/dev/socket/recovery` but leaves `listen()` to recovery.
+        unsafe {
+            let _ = listen(fd, 4);
+        }
+        let listener = unsafe { UnixListener::from_raw_fd(fd) };
+        let _ = std::thread::Builder::new()
+            .name("pulih-rec-sock".into())
+            .spawn(move || {
+                for stream in listener.incoming().flatten() {
+                    let mut stream = stream;
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4];
+                    if let Ok(n) = stream.read(&mut buf) {
+                        if n > 0 && buf[0] == b'r' {
+                            // Give fastbootd 150ms to flush `OKAY Rebooting to recovery` to USB host
+                            // before tearing down ffs.fastboot and stopping fastbootd.
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            let _ = Command::new("/system/bin/setprop")
+                                .args(["ctl.stop", "fastbootd"])
+                                .status();
+                            set_usb_config_clean("mtp,adb");
+                            RECOVERY_SOCKET_WAKE.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+            });
+    }
+}
+
 /// Switches recovery cleanly into userspace `fastbootd` managed by `init` (`service fastbootd`
 /// in `u:r:fastbootd:s0`). Never double-spawns `/system/bin/fastbootd` directly alongside `init`,
 /// which would race on `/dev/usb-ffs/fastboot/ep0` and break USB enumeration.
@@ -66,6 +131,10 @@ pub fn set_usb_config_clean(mode: &str) {
 /// recovery process alive while `init.svc.fastbootd` is running so `init` does not respawn
 /// `service recovery` and clobber `sys.usb.config` back to `mtp,adb`.
 pub fn enter_fastbootd_service(wait_for_exit: bool) {
+    // CRITICAL: Release all read-only super/dm-linear mounts (vendor_dlkm, vendor, odm,
+    // system) before starting fastbootd so CreateLogicalPartition(..., force_writable=true)
+    // never fails with ENOENT/EBUSY when flashing logical partitions!
+    crate::super_mount::teardown_all_super_ro_mounts();
     set_usb_config_clean("fastboot");
     // Wait up to 3s for init's `on property:sys.usb.config=fastboot` to start `service fastbootd`.
     let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
@@ -78,8 +147,11 @@ pub fn enter_fastbootd_service(wait_for_exit: bool) {
     if !wait_for_exit {
         return;
     }
-    // Block cleanly until fastbootd exits (e.g. `fastboot reboot` / `fastboot reboot recovery`).
+    // Block cleanly until fastbootd exits or `fastboot reboot recovery` wakes us.
     loop {
+        if RECOVERY_SOCKET_WAKE.load(std::sync::atomic::Ordering::Acquire) {
+            break;
+        }
         match getprop_trim("init.svc.fastbootd").as_deref() {
             Some("running") | Some("restarting") => {
                 std::thread::sleep(std::time::Duration::from_millis(200));
@@ -666,9 +738,34 @@ pub fn execute_restore(snapshot_dir: &Path) -> Result<String, String> {
 }
 
 
+fn is_critical_boot_log_line(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("init:")
+        || low.contains("modprobe")
+        || low.contains("wait_for_prop")
+        || low.contains("panic")
+        || low.contains("kernel panic")
+        || low.contains("unable to handle")
+        || low.contains("unhandled fault")
+        || low.contains("call trace:")
+        || low.contains("bug:")
+        || low.contains("oops")
+        || low.contains("serror")
+        || low.contains("pc :")
+        || low.contains("lr :")
+        || low.contains("watchdog")
+        || low.contains("warning:")
+        || low.contains("avc:")
+        || low.contains("fatal")
+        || low.contains("crash")
+        || low.contains("killed")
+        || low.contains("deadlock")
+}
+
 /// Captures kernel/init crash & deadlock logs from `/sys/fs/pstore/`
-/// (`console-ramoops-*`, `dmesg-ramoops-*`, `pmsg-ramoops-*`) AND smart boot-watchdog
-/// dumps from `/metadata/yasvara/boot_fail/` into `/tmp/last_boot/` and
+/// (`console-ramoops-*`, `dmesg-ramoops-*`, `pmsg-ramoops-*`), `mtdoops`
+/// (`/dev/block/by-name/oops`), AND smart boot-watchdog dumps from
+/// `/metadata/yasvara/boot_fail/` into `/tmp/last_boot/` and
 /// `/sdcard/Pulih/last_boot/`, returning a concise summary for Pulih's trace log.
 pub fn capture_last_boot_logs() -> Vec<String> {
     let mut summary = Vec::new();
@@ -678,7 +775,9 @@ pub fn capture_last_boot_logs() -> Vec<String> {
     let sd_ok = Path::new("/sdcard").is_dir() && fs::create_dir_all(sd_dir).is_ok();
 
     let mut copied = Vec::new();
-    let mut critical_lines = Vec::new();
+    let mut watchdog_lines = Vec::new();
+    let mut pstore_lines = Vec::new();
+    let mut mtdoops_lines = Vec::new();
 
     // 1. Capture smart boot-watchdog dump from unencrypted `/metadata/yasvara/boot_fail/`.
     let bf_dir = Path::new("/metadata/yasvara/boot_fail");
@@ -708,17 +807,8 @@ pub fn capture_last_boot_logs() -> Vec<String> {
                 }
             } else if name == "dmesg.log" || name == "logcat.log" {
                 for line in String::from_utf8_lossy(&bytes).lines() {
-                    let low = line.to_ascii_lowercase();
-                    if low.contains("init:")
-                        || low.contains("modprobe")
-                        || low.contains("wait_for_prop")
-                        || low.contains("panic")
-                        || low.contains("fatal")
-                        || low.contains("crash")
-                        || low.contains("deadlock")
-                        || low.contains("avc:")
-                    {
-                        critical_lines.push(line.to_string());
+                    if is_critical_boot_log_line(line) {
+                        watchdog_lines.push(line.to_string());
                     }
                 }
             }
@@ -754,25 +844,13 @@ pub fn capture_last_boot_logs() -> Vec<String> {
             if sd_ok {
                 let _ = fs::write(sd_dir.join(&name), &bytes);
             }
-            copied.push(format!("{name} ({} KB)", bytes.len() / 1024));
+            copied.push(format!("{name} ({} KB)", (bytes.len() + 1023) / 1024));
 
             if name.contains("console-ramoops") || name.contains("dmesg-ramoops") {
                 let text = String::from_utf8_lossy(&bytes);
                 for line in text.lines() {
-                    let low = line.to_ascii_lowercase();
-                    if low.contains("init:")
-                        || low.contains("modprobe")
-                        || low.contains("wait_for_prop")
-                        || low.contains("panic")
-                        || low.contains("unable to handle")
-                        || low.contains("bug:")
-                        || low.contains("avc:")
-                        || low.contains("fatal")
-                        || low.contains("crash")
-                        || low.contains("killed")
-                        || low.contains("deadlock")
-                    {
-                        critical_lines.push(line.to_string());
+                    if is_critical_boot_log_line(line) {
+                        pstore_lines.push(line.to_string());
                     }
                 }
             }
@@ -787,15 +865,79 @@ pub fn capture_last_boot_logs() -> Vec<String> {
         ));
     }
 
-    let tail_start = critical_lines.len().saturating_sub(25);
-    let tail = &critical_lines[tail_start..];
-    if !tail.is_empty() {
-        let diag_text = tail.join("\n") + "\n";
+    // 3. Capture kernel `mtdoops` panic dump from `/dev/block/by-name/oops` (if non-empty/non-0xFF).
+    const OOPS_CANDIDATES: &[&str] = &[
+        "/dev/block/by-name/oops",
+        "/dev/block/bootdevice/by-name/oops",
+    ];
+    for cand in OOPS_CANDIDATES {
+        let p = Path::new(cand);
+        if !p.exists() {
+            continue;
+        }
+        if let Ok(mut f) = fs::File::open(p) {
+            use std::io::Read as _;
+            let mut raw = vec![0u8; 256 * 1024];
+            if let Ok(n) = f.read(&mut raw) {
+                raw.truncate(n);
+                let has_data = raw.iter().any(|&b| b != 0x00 && b != 0xFF);
+                if has_data {
+                    // Extract printable ASCII/newline lines from the ring buffer.
+                    let clean: String = raw
+                        .iter()
+                        .filter_map(|&b| {
+                            if b == b'\n' || b == b'\t' || (0x20..=0x7e).contains(&b) {
+                                Some(b as char)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if !clean.trim().is_empty() {
+                        let _ = fs::write(tmp_dir.join("mtdoops.log"), clean.as_bytes());
+                        if sd_ok {
+                            let _ = fs::write(sd_dir.join("mtdoops.log"), clean.as_bytes());
+                        }
+                        summary.push(format!(
+                            "[mtdoops] Saved mtdoops.log ({} KB) -> /tmp/last_boot{}",
+                            (clean.len() + 1023) / 1024,
+                            if sd_ok { " & /sdcard/Pulih/last_boot" } else { "" }
+                        ));
+                        for line in clean.lines() {
+                            if is_critical_boot_log_line(line) {
+                                mtdoops_lines.push(line.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        break;
+    }
+
+    let mut sections = Vec::new();
+    let mut trace_tail = Vec::new();
+    for (hdr, lines) in [
+        ("=== WATCHDOG ===", &watchdog_lines),
+        ("=== PSTORE ===", &pstore_lines),
+        ("=== MTDOOPS ===", &mtdoops_lines),
+    ] {
+        if !lines.is_empty() {
+            let start = lines.len().saturating_sub(25);
+            let slice = &lines[start..];
+            sections.push(format!("{hdr}\n{}", slice.join("\n")));
+            for l in slice.iter().rev().take(4).rev() {
+                trace_tail.push(l.clone());
+            }
+        }
+    }
+    if !sections.is_empty() {
+        let diag_text = sections.join("\n\n") + "\n";
         let _ = fs::write(tmp_dir.join("summary.txt"), &diag_text);
         if sd_ok {
             let _ = fs::write(sd_dir.join("summary.txt"), &diag_text);
         }
-        for l in tail.iter().rev().take(6).rev() {
+        for l in trace_tail.iter().rev().take(6).rev() {
             summary.push(format!("[last_boot] {l}"));
         }
     }

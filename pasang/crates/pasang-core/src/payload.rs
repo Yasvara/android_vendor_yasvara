@@ -686,6 +686,12 @@ pub fn parse_payload_at<R: Read + Seek>(r: &mut R, base: u64) -> Result<PayloadM
         }
     }
 
+    if block_size == 0 || !block_size.is_power_of_two() || block_size > 1024 * 1024 {
+        return Err(format!(
+            "Invalid payload manifest block_size={block_size} (must be non-zero power of two <= 1 MiB)"
+        ));
+    }
+
     Ok(PayloadManifest {
         payload_base_offset: base,
         version,

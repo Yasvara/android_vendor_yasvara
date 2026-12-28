@@ -408,6 +408,24 @@ impl DisplayEngine {
     pub fn blank(&mut self) {
         self.set_blank(true);
     }
+
+    /// Release DRM master lock so another DRM client (e.g. `fastbootd` or external tool)
+    /// can take ownership of `/dev/dri/card0` cleanly.
+    pub fn drop_master(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(dev) = self.drm_dev.as_ref() {
+            let _ = dev.drop_master();
+        }
+    }
+
+    /// Re-acquire DRM master lock and force a clean modeset on the next present.
+    pub fn set_master(&mut self) {
+        #[cfg(target_os = "android")]
+        if let Some(dev) = self.drm_dev.as_ref() {
+            let _ = dev.set_master();
+        }
+        self.modeset_done = false;
+    }
 }
 
 #[cfg(test)]

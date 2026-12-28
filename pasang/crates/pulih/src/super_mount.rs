@@ -175,6 +175,55 @@ pub fn remove_dm_device(part_name: &str) {
     let _ = part_name;
 }
 
+/// Unmount every read-only `super` dynamic partition mountpoint used by Pulih
+/// (GPU/Vulkan/Wi-Fi) and remove all mapped `dm-linear` devices under
+/// `/dev/block/mapper/` so `fastbootd` (`CreateLogicalPartition(..., force_writable=true)`)
+/// and active-slot OTA/flashing never fail with `ENOENT` or `EBUSY`.
+pub fn teardown_all_super_ro_mounts() {
+    const RO_MOUNTS: &[&str] = &[
+        "/mnt/vendor_dlkm_ro",
+        "/mnt/vendor_ro",
+        "/mnt/odm_ro",
+        "/mnt/system_ro",
+        "/vendor_dlkm",
+        "/system_dlkm",
+    ];
+    for mp in RO_MOUNTS {
+        if is_mounted(mp) {
+            let ok = Command::new("/system/bin/umount")
+                .arg(mp)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                let _ = Command::new("/system/bin/umount")
+                    .args(["-l", mp])
+                    .status();
+            }
+        }
+    }
+
+    // Remove any live dm-linear mapper nodes created from `super` (both slots & unslotted).
+    const DYNAMIC_BASES: &[&str] = &[
+        "vendor_dlkm",
+        "vendor",
+        "odm",
+        "system",
+        "system_dlkm",
+        "system_ext",
+        "product",
+        "mi_ext",
+    ];
+    for base in DYNAMIC_BASES {
+        for suf in ["_a", "_b", ""] {
+            let name = format!("{base}{suf}");
+            if Path::new(&format!("/dev/block/mapper/{name}")).exists() {
+                remove_dm_device(&name);
+            }
+        }
+    }
+}
+
 /// Parse `/proc/mounts` content and return the active (last) mounted source
 /// device for `mountpoint`, if mounted.
 pub fn parse_mounted_source(proc_mounts: &str, mountpoint: &str) -> Option<String> {

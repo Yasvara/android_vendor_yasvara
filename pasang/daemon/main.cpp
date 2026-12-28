@@ -520,6 +520,18 @@ bool isFsckRunning() {
     return found;
 }
 
+void clearStaleBootFailDir() {
+    unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+    DIR* dir = opendir("/metadata/yasvara/boot_fail");
+    if (!dir) return;
+    while (struct dirent* ent = readdir(dir)) {
+        if (ent->d_name[0] == '.') continue;
+        std::string p = std::string("/metadata/yasvara/boot_fail/") + ent->d_name;
+        unlink(p.c_str());
+    }
+    closedir(dir);
+}
+
 int runBootWatchdog() {
     // Clear any stale live alert from a previous stalled boot.
     unlink("/metadata/yasvara/boot_fail/live_alert.txt");
@@ -537,7 +549,7 @@ int runBootWatchdog() {
     while (elapsed < kTimeoutSec) {
         if (android::base::GetProperty("sys.boot_completed", "") == "1") {
             if (drmActive) yasvara::emergencyDrmClose();
-            unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+            clearStaleBootFailDir();
             return 0;
         }
         if (isFsckRunning() && fsckGraceSec < kMaxFsckGraceSec) {
@@ -581,7 +593,7 @@ int runBootWatchdog() {
     }
     if (android::base::GetProperty("sys.boot_completed", "") == "1") {
         if (drmActive) yasvara::emergencyDrmClose();
-        unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+        clearStaleBootFailDir();
         return 0;
     }
 
@@ -603,7 +615,7 @@ int runBootWatchdog() {
             elapsed += 5;
             if (android::base::GetProperty("sys.boot_completed", "") == "1") {
                 if (drmActive) yasvara::emergencyDrmClose();
-                unlink("/metadata/yasvara/boot_fail/live_alert.txt");
+                clearStaleBootFailDir();
                 return 0;
             }
             if (isUsbConfigured()) {

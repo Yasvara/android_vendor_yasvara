@@ -79,6 +79,8 @@ pub const STRICT_CORE_LINKER_LIBS: &[&str] = &[
 /// from `/system/lib64`.
 pub const SYSTEM_RO_VULKAN_RUNTIME_LIBS: &[&str] = &[
     "libvulkan.so",
+    "libgraphicsenv.so",
+    "libdl_android.so",
     "libnativewindow.so",
     "libvndksupport.so",
     "libhardware.so",
@@ -805,6 +807,7 @@ impl GpuManager {
             remove_dm_device(&format!("system{suf}"));
             self.ro_system_mounted = false;
         }
+        crate::super_mount::teardown_all_super_ro_mounts();
         self.state = GpuDriverState::Off;
     }
 

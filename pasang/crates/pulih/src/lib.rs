@@ -57,32 +57,62 @@ pub fn resolve_misc_block_path() -> &'static Path {
     Path::new("/dev/block/bootdevice/by-name/misc")
 }
 
-/// Check Android BCB (`misc` first 32 bytes) for `"boot-fastboot"`.
+/// Size of Android's `bootloader_message` BCB prefix (`command[32] + status[32] +
+/// recovery[768] + stage[32] = 864` bytes).
+const BCB_MESSAGE_LEN: usize = 864;
+
+/// Check Android BCB (`misc` `command[0..32]` and `recovery[64..832]`) for
+/// `boot-fastboot` or `--fastboot`.
 pub fn bcb_requests_fastboot(misc_path: &Path) -> bool {
     let Ok(mut f) = fs::File::open(misc_path) else {
         return false;
     };
     use std::io::Read;
-    let mut cmd = [0u8; 32];
-    if f.read_exact(&mut cmd).is_err() {
-        return false;
+    let mut bcb = [0u8; BCB_MESSAGE_LEN];
+    let mut total = 0usize;
+    while total < bcb.len() {
+        match f.read(&mut bcb[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(_) => return false,
+        }
     }
-    cmd.starts_with(b"boot-fastboot")
+    if total >= 13 && bcb[..32].starts_with(b"boot-fastboot") {
+        return true;
+    }
+    if total > 64 {
+        let rec_end = total.min(832);
+        let rec = &bcb[64..rec_end];
+        let nul_end = rec.iter().position(|&b| b == 0).unwrap_or(rec.len());
+        if let Ok(text) = std::str::from_utf8(&rec[..nul_end]) {
+            if text.lines().any(|l| l.trim() == "--fastboot") {
+                return true;
+            }
+        }
+    }
+    false
 }
 
-/// Clear Android BCB `command` field (`boot-recovery` / `bootonce-*`) in
-/// `/dev/block/by-name/misc` so the next normal reboot returns to Android OS
-/// instead of looping back into Recovery!
+/// Clear the full Android BCB `bootloader_message` (`command[0..32]`, `status[32..64]`,
+/// `recovery[64..832]`, `stage[832..864]`) in `/dev/block/by-name/misc` so stale
+/// `boot-recovery` or `recovery\n--fastboot\n` directives never loop back into Recovery
+/// or fastbootd on the next normal reboot.
 pub fn clear_bcb_command(misc_path: &Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom, Write};
     let mut f = fs::OpenOptions::new().read(true).write(true).open(misc_path)?;
-    let mut cmd = [0u8; 32];
-    f.read_exact(&mut cmd)?;
-    if cmd.iter().all(|&b| b == 0) {
+    let mut bcb = [0u8; BCB_MESSAGE_LEN];
+    let mut total = 0usize;
+    while total < bcb.len() {
+        match f.read(&mut bcb[total..])? {
+            0 => break,
+            n => total += n,
+        }
+    }
+    if total == 0 || bcb[..total].iter().all(|&b| b == 0) {
         return Ok(false);
     }
     f.seek(SeekFrom::Start(0))?;
-    f.write_all(&[0u8; 32])?;
+    f.write_all(&vec![0u8; total])?;
     f.sync_all()?;
     Ok(true)
 }
@@ -158,15 +188,18 @@ mod tests {
     fn clear_bcb_command_clears_boot_recovery_and_preserves_rest() {
         let tmp = std::env::temp_dir().join(format!("pulih_bcb_{}.bin", std::process::id()));
         let mut misc = vec![0xAAu8; 2048];
+        misc[0..BCB_MESSAGE_LEN].fill(0);
         misc[0..13].copy_from_slice(b"boot-recovery");
-        misc[13..32].fill(0);
+        let rec_arg = b"recovery\n--fastboot\n";
+        misc[64..64 + rec_arg.len()].copy_from_slice(rec_arg);
         fs::write(&tmp, &misc).unwrap();
 
-        assert!(!bcb_requests_fastboot(&tmp));
+        assert!(bcb_requests_fastboot(&tmp));
         assert!(clear_bcb_command(&tmp).unwrap());
         let after = fs::read(&tmp).unwrap();
-        assert!(after[0..32].iter().all(|&b| b == 0));
-        assert!(after[32..].iter().all(|&b| b == 0xAA));
+        assert!(after[0..BCB_MESSAGE_LEN].iter().all(|&b| b == 0));
+        assert!(after[BCB_MESSAGE_LEN..].iter().all(|&b| b == 0xAA));
+        assert!(!bcb_requests_fastboot(&tmp));
         // Second clear is a no-op
         assert!(!clear_bcb_command(&tmp).unwrap());
 

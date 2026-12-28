@@ -16,6 +16,9 @@ dependencies = [
 [[package]]
 name = "pasang-core"
 version = "0.1.0"
+dependencies = [
+ "yasvara_hw",
+]
 
 [[package]]
 name = "pulih"
@@ -67,4 +70,8 @@ version = "1.0.0"
 
 [[package]]
 name = "yasvara-m3e-core"
+version = "0.1.0"
+
+[[package]]
+name = "yasvara_hw"
 version = "0.1.0"

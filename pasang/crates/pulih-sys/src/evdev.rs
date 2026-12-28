@@ -42,6 +42,9 @@ const O_RDONLY: c_int = 0;
 const O_NONBLOCK: c_int = 0o4000;
 const O_CLOEXEC: c_int = 0o200_0000;
 const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
 
 const EINTR: i32 = 4;
 const EAGAIN: i32 = 11;
@@ -732,11 +735,25 @@ impl EvdevDevices {
         }
 
         let mut written = 0usize;
+        let mut any_closed = false;
         for (pfd, entry) in pfds.iter().zip(self.entries.iter_mut()).take(count) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                if entry.fd >= 0 {
+                    unsafe {
+                        let _ = close(entry.fd);
+                    }
+                    entry.fd = -1;
+                    any_closed = true;
+                }
+                continue;
+            }
             if (pfd.revents & POLLIN) == 0 {
                 continue;
             }
             written += drain_entry_fd(entry, out);
+        }
+        if any_closed {
+            self.entries.retain(|e| e.fd >= 0);
         }
 
         written
@@ -760,11 +777,25 @@ impl EvdevDevices {
         }
 
         let mut out = Vec::with_capacity(64);
+        let mut any_closed = false;
         for (pfd, entry) in pfds.iter().zip(self.entries.iter_mut()).take(count) {
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                if entry.fd >= 0 {
+                    unsafe {
+                        let _ = close(entry.fd);
+                    }
+                    entry.fd = -1;
+                    any_closed = true;
+                }
+                continue;
+            }
             if (pfd.revents & POLLIN) == 0 {
                 continue;
             }
             let _ = drain_entry_fd_timestamped(entry, &mut out);
+        }
+        if any_closed {
+            self.entries.retain(|e| e.fd >= 0);
         }
         out
     }
