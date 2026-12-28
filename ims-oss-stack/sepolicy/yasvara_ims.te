@@ -106,8 +106,9 @@ wakelock_use(yasvara_imsd)
 wakelock_use(yasvara_imsrtp)
 
 # Netlink route + XFRM (IPsec ESP/AH SA management for 3GPP TS 33.203 IMS AKA)
-allow yasvara_imsd self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
-allow yasvara_imsd self:netlink_xfrm_socket { create_socket_perms_no_ioctl nlmsg_read nlmsg_write };
+allow yasvara_imsd self:netlink_route_socket { create_socket_perms_no_ioctl nlmsg nlmsg_read nlmsg_write };
+allowxperm yasvara_imsd self:netlink_route_socket nlmsg priv_route_socket_nlmsgs;
+allow yasvara_imsd self:netlink_xfrm_socket { create_socket_perms_no_ioctl nlmsg nlmsg_read nlmsg_write };
 allow yasvara_imsd self:netlink_generic_socket create_socket_perms_no_ioctl;
 
 # UDP/TCP SIP + RTP/RTCP sockets and RmNet extended ioctls (if_nametoindex / QoS)
