@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -597,20 +598,34 @@ class RmtfsServer {
         return true;
     }
 
-    void run() noexcept {
+    void run(int sig_fd = -1) noexcept {
         alignas(64) std::array<uint8_t, kMaxPacketBytes> rx_buf{};
-        pollfd pfd{};
-        pfd.fd = sock_fd_;
-        pfd.events = POLLIN;
+        std::array<pollfd, 2> pfds{};
+        pfds[0].fd = sock_fd_;
+        pfds[0].events = POLLIN;
+        nfds_t nfds = 1;
+        if (sig_fd >= 0) {
+            pfds[1].fd = sig_fd;
+            pfds[1].events = POLLIN;
+            nfds = 2;
+        }
 
         while (g_running.load(std::memory_order_relaxed)) {
-            const int pret = ::poll(&pfd, 1, 1000);
+            const int pret = ::poll(pfds.data(), nfds, -1);
             if (pret < 0) {
                 if (errno == EINTR) continue;
                 ALOGE("poll() failed: %s", std::strerror(errno));
                 break;
             }
             if (pret == 0) continue;
+
+            if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLERR | POLLHUP))) {
+                signalfd_siginfo si{};
+                (void)::read(sig_fd, &si, sizeof(si));
+                break;
+            }
+
+            if (!(pfds[0].revents & POLLIN)) continue;
 
             sockaddr_qrtr peer{};
             socklen_t peer_len = sizeof(peer);
@@ -1196,20 +1211,35 @@ int main() {
         return 0;
     }
 
-    struct sigaction sa {};
-    sa.sa_handler = handle_signal;
-    sigemptyset(&sa.sa_mask);
-    ::sigaction(SIGTERM, &sa, nullptr);
-    ::sigaction(SIGINT, &sa, nullptr);
+    sigset_t sigmask{};
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, SIGTERM);
+    sigaddset(&sigmask, SIGINT);
+
+    int sig_fd = -1;
+    if (::sigprocmask(SIG_BLOCK, &sigmask, nullptr) == 0) {
+        sig_fd = ::signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
+    }
+    if (sig_fd < 0) {
+        ALOGW("signalfd() unavailable (%s); falling back to signal handler", std::strerror(errno));
+        ::sigprocmask(SIG_UNBLOCK, &sigmask, nullptr);
+        struct sigaction sa {};
+        sa.sa_handler = handle_signal;
+        sigemptyset(&sa.sa_mask);
+        ::sigaction(SIGTERM, &sa, nullptr);
+        ::sigaction(SIGINT, &sa, nullptr);
+    }
     ::signal(SIGPIPE, SIG_IGN);
 
     RmtfsServer server;
     if (!server.init()) {
         ALOGE("rmt_storage initialization failed");
+        if (sig_fd >= 0) ::close(sig_fd);
         return 1;
     }
 
-    server.run();
+    server.run(sig_fd);
+    if (sig_fd >= 0) ::close(sig_fd);
     ALOGI("rmt_storage shutting down cleanly");
     return 0;
 }
