@@ -368,15 +368,20 @@ impl Controller {
         for &id in &cfg.blocked_apps {
             out.push_str(&format!("blocked={id}\n"));
         }
+        let tmp_path = format!("{}.tmp", self.state_path);
         if let Ok(mut f) = OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .mode(0o600)
             .custom_flags(O_NOFOLLOW)
-            .open(&self.state_path)
+            .open(&tmp_path)
         {
-            let _ = f.write_all(out.as_bytes());
+            if f.write_all(out.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                let _ = fs::rename(&tmp_path, &self.state_path);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
         }
     }
 

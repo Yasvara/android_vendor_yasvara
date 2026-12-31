@@ -142,9 +142,49 @@ impl<'a> Names<'a> {
         else {
             return 0;
         };
-        let mut mask = 0;
+        let mut mask = 0u32;
         let mut at = lo as usize * 8;
         let end = (hi as usize * 8).min(self.entries.len());
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            if end.saturating_sub(at) >= 16 {
+                // Hand-written 128-bit NEON 2-wide u64x2 bucket probe (Cortex-A720/X4).
+                // SAFETY: `at + 16 <= end <= self.entries.len()` is checked before every load;
+                // AArch64 NEON (`asimd`) is mandatory and unaligned `vld1q_u64` is natively supported.
+                unsafe {
+                    use core::arch::aarch64::{
+                        vandq_u64, vceqq_u64, vcgtq_u64, vdupq_n_u64, vgetq_lane_u64, vld1q_u64,
+                    };
+                    let vmask = vdupq_n_u64(!0xFu64);
+                    let vkey = vdupq_n_u64(key);
+                    let ptr = self.entries.as_ptr();
+                    while at + 16 <= end {
+                        let raw = vld1q_u64(ptr.add(at) as *const u64);
+                        let base = vandq_u64(raw, vmask);
+                        let eq = vceqq_u64(base, vkey);
+                        if vgetq_lane_u64(eq, 0) != 0 {
+                            let e0 = vgetq_lane_u64(raw, 0);
+                            if whole || (e0 & 1) != 0 {
+                                mask |= 1 << ((e0 >> 1) & 7);
+                            }
+                        }
+                        if vgetq_lane_u64(eq, 1) != 0 {
+                            let e1 = vgetq_lane_u64(raw, 1);
+                            if whole || (e1 & 1) != 0 {
+                                mask |= 1 << ((e1 >> 1) & 7);
+                            }
+                        }
+                        let gt = vcgtq_u64(base, vkey);
+                        if vgetq_lane_u64(gt, 1) != 0 {
+                            return mask;
+                        }
+                        at += 16;
+                    }
+                }
+            }
+        }
+
         while at + 8 <= end {
             let e = u64::from_le_bytes([
                 self.entries[at],
@@ -174,6 +214,17 @@ impl<'a> Names<'a> {
     pub fn mask(&self, name: &[u8]) -> u32 {
         let mut k = [0u64; MAX_LEVELS];
         let (n, whole) = keys(name, &mut k);
+        // Issue L1 hardware prefetches (`PRFM PLDL1KEEP`) for all suffix bucket slots up front
+        // to overlap L3/DRAM latency across parent domain levels.
+        let shift = 64 - self.bits;
+        let idx_len = self.index.len();
+        let idx_ptr = self.index.as_ptr();
+        for &key in &k[..n] {
+            let off = (key >> shift) as usize * 4;
+            if off + 8 <= idx_len {
+                yasvara_hw::mem::prefetch_read_l1(unsafe { idx_ptr.add(off) });
+            }
+        }
         let mut mask = 0;
         for (i, &key) in k[..n].iter().enumerate() {
             mask |= self.probe(key, whole && i + 1 == n);

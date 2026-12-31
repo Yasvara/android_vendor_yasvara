@@ -61,7 +61,10 @@ rust_binary {
     defaults: ["yasvara_hw_rust_defaults"],
     srcs: ["src/bin/proxy.rs"],
     prefer_rlib: true,
-    rustlibs: ["libsaring"],
+    rustlibs: [
+        "libsaring",
+        "libyasvara_hw",
+    ],
     shared_libs: [
         "libssl",
         "libcrypto",

@@ -18,16 +18,16 @@
 use saring::{same_site, Names};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void, CString};
-use std::fs;
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::unix::fs::PermissionsExt;
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -43,10 +43,12 @@ const STATE_PATH: &str = "/data/system/yasvara/saring/state";
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTML_BUFFER: usize = 4 * 1024 * 1024;
 const MAX_CERT_CACHE: usize = 512;
+const MAX_SESSION_CACHE: usize = 256;
+const MAX_CONCURRENT_CONNS: usize = 256;
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Hosts that skip TLS MITM completely (zero-overhead raw TCP passthrough).
+/// Hosts that skip TLS MITM completely (zero-overhead zero-copy passthrough, native HTTP/2).
 const PASSTHROUGH_SUFFIXES: &[&str] = &[
     "google.com",
     "googleapis.com",
@@ -74,10 +76,23 @@ const PASSTHROUGH_SUFFIXES: &[&str] = &[
     "discordapp.com",
     "cloudflare.com",
     "challenges.cloudflare.com",
+    "cloudfront.net",
+    "akamaized.net",
+    "fbcdn.net",
+    "twimg.com",
+    "jsdelivr.net",
+    "unpkg.com",
+    "fastly.net",
+    "cdninstagram.com",
+    "tiktokcdn.com",
+    "pinimg.com",
+    "redd.it",
+    "redditmedia.com",
     "paypal.com",
     "stripe.com",
     "midtrans.com",
     "xendit.co",
+    "doku.com",
     "bca.co.id",
     "klikbca.com",
     "bankmandiri.co.id",
@@ -91,6 +106,17 @@ const PASSTHROUGH_SUFFIXES: &[&str] = &[
     "shopeepay.co.id",
     "tokopedia.com",
     "shopee.co.id",
+];
+
+/// Static asset/media subdomain prefixes that stay on native HTTP/2 passthrough (checked after host-block).
+const STATIC_CDN_PREFIXES: &[&str] = &[
+    "cdn.",
+    "static.",
+    "assets.",
+    "img.",
+    "images.",
+    "media.",
+    "fonts.",
 ];
 
 /// Common popunder/click-hijack script path tokens blocked inside MITM HTTP requests.
@@ -130,9 +156,9 @@ const POPUP_PATH_PATTERNS: &[&str] = &[
 const ANTI_POPUP_SCRIPT: &str = r#"(function(){if(window.__saringGuard)return;
 var baseHost=function(h){h=(h||'').toLowerCase().replace(/^www\./,'');var p=h.split('.');if(p.length<=2)return h;var s=p[p.length-2];return(p[p.length-1].length===2&&/^(co|com|net|org|ac|go|gov|edu|or|web|my)$/.test(s)&&p.length>=3)?p.slice(-3).join('.'):p.slice(-2).join('.');};
 var curSite=baseHost(location.hostname);
-var isAdRedir=function(u){try{var p=new URL(u,location.href);return/\/(popunder|popads|popcash|onclick|adclick|trk|track|out|go|away|redir|redirect)(\/|\?|$)/i.test(p.pathname);}catch(e){return false;}};
+var isAdRedir=function(u){try{var p=new URL(u,location.href);return/\/(popunder|popads|popcash|onclick|adclick)(\/|\?|$)/i.test(p.pathname);}catch(e){return false;}};
 var isSame=function(u){try{var p=new URL(u,location.href);if(p.protocol!=='http:'&&p.protocol!=='https:')return false;if(isAdRedir(u))return false;return baseHost(p.hostname)===curSite;}catch(e){return false;}};
-var isTrustedAuth=function(u){try{var h=new URL(u,location.href).hostname.toLowerCase();return/(^|\.)(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|github\.com|oauth|sso\.|auth\.)/.test(h);}catch(e){return false;}};
+var isTrustedAuth=function(u){try{var h=new URL(u,location.href).hostname.toLowerCase();return/(^|\.)(accounts\.google\.com|appleid\.apple\.com|login\.microsoftonline\.com|github\.com|facebook\.com|discord\.com|auth0\.com|okta\.com|stripe\.com|paypal\.com|midtrans\.com|xendit\.co|doku\.com|bca\.co\.id|bankmandiri\.co\.id|bri\.co\.id|bni\.co\.id)$/.test(h);}catch(e){return false;}};
 var isBadScheme=function(u){return/^(intent|market|shopee|shopeeid|lazada|tokopedia|blibli|tiktok|snssdk\d*|gojek|grab|dana|ovo):/i.test(String(u||'').trim());};
 var isAllowedPopup=function(u){var s=u==null?'':String(u).trim();if(!s||s==='about:blank'||/^javascript:/i.test(s)||isBadScheme(s))return false;return isSame(s)||isTrustedAuth(s);};
 var fakeWin=function(){return{closed:false,focus:function(){},blur:function(){},close:function(){this.closed=true;},postMessage:function(){},document:{write:function(){},writeln:function(){},open:function(){},close:function(){}},location:{href:'',replace:function(){},assign:function(){}}};};
@@ -146,12 +172,12 @@ EventTarget.prototype.dispatchEvent=function(ev){try{if(ev&&ev.type==='click'&&(
 var origFormSubmit=HTMLFormElement.prototype.submit;
 HTMLFormElement.prototype.submit=function(){try{var a=this.getAttribute('action')||'';var t=(this.getAttribute('target')||'').toLowerCase();if(isBadScheme(a)||((t==='_blank'||t==='_new')&&a&&!isAllowedPopup(a)))return;}catch(e){}return origFormSubmit.apply(this,arguments);};
 if(HTMLFormElement.prototype.requestSubmit){var origReqSubmit=HTMLFormElement.prototype.requestSubmit;HTMLFormElement.prototype.requestSubmit=function(){try{var a=this.getAttribute('action')||'';var t=(this.getAttribute('target')||'').toLowerCase();if(isBadScheme(a)||((t==='_blank'||t==='_new')&&a&&!isAllowedPopup(a)))return;}catch(e){}return origReqSubmit.apply(this,arguments);};}
-var isOverlay=function(el){try{if(!el||el===document.body||el===document.documentElement)return false;var tag=el.tagName;if(tag==='VIDEO'||tag==='AUDIO'||tag==='BUTTON'||tag==='INPUT'||tag==='SELECT'||tag==='TEXTAREA')return false;var cs=getComputedStyle(el);var pos=cs.position;if(pos!=='fixed'&&pos!=='absolute')return false;var r=el.getBoundingClientRect();var area=r.width*r.height;var vp=window.innerWidth*window.innerHeight;if(vp<=0||area<vp*0.15)return false;var z=parseInt(cs.zIndex,10)||0;var op=parseFloat(cs.opacity);var bg=cs.backgroundColor;var isTrans=(op<0.15||bg==='rgba(0, 0, 0, 0)'||bg==='transparent');var txt=(el.innerText||'').trim();var realCtrl=el.querySelector&&el.querySelector('video,button,input,select,textarea');if(realCtrl)return false;var imgs=el.querySelectorAll?el.querySelectorAll('img'):[];var hasRealImg=false;for(var i=0;i<imgs.length;i++){var ir=imgs[i].getBoundingClientRect();if(ir.width>48&&ir.height>48){hasRealImg=true;break;}}if(!hasRealImg&&((!txt&&isTrans)||(z>=9999&&isTrans)||(op<0.05)))return true;}catch(e){}return false;};
+var isOverlay=function(el){try{if(!el||el===document.body||el===document.documentElement)return false;var tag=el.tagName;if(tag==='VIDEO'||tag==='AUDIO'||tag==='BUTTON'||tag==='INPUT'||tag==='SELECT'||tag==='TEXTAREA'||tag==='DIALOG')return false;var role=(el.getAttribute('role')||'').toLowerCase();if(role==='dialog'||role==='presentation'||el.hasAttribute('aria-modal'))return false;var cs=getComputedStyle(el);var pos=cs.position;if(pos!=='fixed'&&pos!=='absolute')return false;if(cs.backgroundImage&&cs.backgroundImage!=='none')return false;var r=el.getBoundingClientRect();var area=r.width*r.height;var vp=window.innerWidth*window.innerHeight;if(vp<=0||area<vp*0.25)return false;var z=parseInt(cs.zIndex,10)||0;var op=parseFloat(cs.opacity);var bg=cs.backgroundColor;var isTrans=(op<0.08||bg==='rgba(0, 0, 0, 0)'||bg==='transparent');var txt=(el.innerText||'').trim();var realCtrl=el.querySelector&&el.querySelector('video,button,input,select,textarea,svg,canvas');if(realCtrl)return false;var imgs=el.querySelectorAll?el.querySelectorAll('img'):[];for(var i=0;i<imgs.length;i++){var ir=imgs[i].getBoundingClientRect();if(ir.width>48&&ir.height>48)return false;}if(!txt&&isTrans&&z>=9999)return true;}catch(e){}return false;};
 var killEl=function(el){try{el.style.setProperty('pointer-events','none','important');el.style.setProperty('display','none','important');el.remove();}catch(e){}};
-var checkBadAnchor=function(a){try{if(!a)return false;var h=a.getAttribute('href')||'';if(!h)return false;if(isBadScheme(h))return true;if(isAllowedPopup(h))return false;var t=(a.getAttribute('target')||'').toLowerCase();if(t!=='_blank'&&t!=='_new')return false;if(isOverlay(a))return true;if(a.__saringTs&&(Date.now()-a.__saringTs)<1200)return true;var cs=getComputedStyle(a);if(parseFloat(cs.opacity)<0.15||parseInt(cs.zIndex,10)>=9999)return true;var txt=(a.innerText||'').trim();var hasBigImg=false;var imgs=a.querySelectorAll?a.querySelectorAll('img'):[];for(var i=0;i<imgs.length;i++){var ir=imgs[i].getBoundingClientRect();if(ir.width>40&&ir.height>40){hasBigImg=true;break;}}if(!txt&&!hasBigImg)return true;return false;}catch(e){return false;}};
+var checkBadAnchor=function(a){try{if(!a)return false;var h=a.getAttribute('href')||'';if(!h)return false;if(isBadScheme(h))return true;if(isAllowedPopup(h))return false;var t=(a.getAttribute('target')||'').toLowerCase();if(t!=='_blank'&&t!=='_new')return false;if(isOverlay(a))return true;var cs=getComputedStyle(a);if(parseFloat(cs.opacity)<0.08||parseInt(cs.zIndex,10)>=9999)return true;return false;}catch(e){return false;}};
 var guardEv=function(ev){try{var el=ev.target;if(isOverlay(el)){ev.preventDefault();ev.stopImmediatePropagation();killEl(el);return;}var a=el&&el.closest?el.closest('a[href],area[href]'):null;if(checkBadAnchor(a)){ev.preventDefault();ev.stopImmediatePropagation();killEl(a);return;}}catch(e){}};
 ['click','auxclick','pointerdown','touchstart','mousedown'].forEach(function(t){window.addEventListener(t,guardEv,true);});
-try{var mo=new MutationObserver(function(muts){var now=Date.now();for(var i=0;i<muts.length;i++){var add=muts[i].addedNodes;for(var j=0;j<add.length;j++){var n=add[j];if(n&&n.nodeType===1){if(n.tagName==='A')n.__saringTs=now;if(isOverlay(n)){var z=parseInt(getComputedStyle(n).zIndex,10)||0;if(z>=9999)killEl(n);}if(n.querySelectorAll){var as=n.querySelectorAll('a[target="_blank"],a[target="_new"]');for(var k=0;k<as.length;k++)as[k].__saringTs=now;}}}}});mo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
+try{var mo=new MutationObserver(function(muts){for(var i=0;i<muts.length;i++){var add=muts[i].addedNodes;for(var j=0;j<add.length;j++){var n=add[j];if(n&&n.nodeType===1&&isOverlay(n))killEl(n);}}});mo.observe(document.documentElement,{childList:true,subtree:true});}catch(e){}
 })();"#;
 
 // ---------------------------------------------------------------------------
@@ -167,6 +193,27 @@ const MBSTRING_ASC: c_int = 0x1001;
 const TLS1_2_VERSION: u16 = 0x0303;
 const SSL_TLSEXT_ERR_OK: c_int = 0;
 const SSL_TLSEXT_ERR_NOACK: c_int = 3;
+const SSL_VERIFY_PEER: c_int = 1;
+const SSL_SESS_CACHE_BOTH: c_int = 3;
+
+const PROT_READ: c_int = 1;
+const MAP_SHARED: c_int = 1;
+const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
+const O_NONBLOCK: c_int = 0x800;
+const O_CLOEXEC: c_int = 0x80000;
+const SPLICE_F_MOVE: c_uint = 1;
+const SPLICE_F_NONBLOCK: c_uint = 2;
+const CLOCK_BOOTTIME: c_int = 7;
+
+#[repr(C)]
+struct SSL_SESSION {
+    _unused: [u8; 0],
+}
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
 
 #[repr(C)]
 struct SSL_CTX {
@@ -231,8 +278,17 @@ unsafe extern "C" {
     fn TLS_server_method() -> *const SSL_METHOD;
     fn TLS_client_method() -> *const SSL_METHOD;
     fn SSL_CTX_new(method: *const SSL_METHOD) -> *mut SSL_CTX;
+    fn SSL_CTX_free(ctx: *mut SSL_CTX);
     fn SSL_CTX_set_min_proto_version(ctx: *mut SSL_CTX, version: u16) -> c_int;
     fn SSL_CTX_set_default_verify_paths(ctx: *mut SSL_CTX) -> c_int;
+    fn SSL_CTX_load_verify_locations(
+        ctx: *mut SSL_CTX,
+        ca_file: *const c_char,
+        ca_path: *const c_char,
+    ) -> c_int;
+    fn SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, cb: *const c_void);
+    fn SSL_CTX_set_session_cache_mode(ctx: *mut SSL_CTX, mode: c_int) -> c_int;
+    fn SSL_CTX_set_cipher_list(ctx: *mut SSL_CTX, str_: *const c_char) -> c_int;
     fn SSL_CTX_set_alpn_select_cb(ctx: *mut SSL_CTX, cb: AlpnSelectCb, arg: *mut c_void);
     fn SSL_new(ctx: *mut SSL_CTX) -> *mut SSL;
     fn SSL_free(ssl: *mut SSL);
@@ -240,7 +296,11 @@ unsafe extern "C" {
     fn SSL_use_certificate(ssl: *mut SSL, x: *mut X509) -> c_int;
     fn SSL_use_PrivateKey(ssl: *mut SSL, pkey: *mut EVP_PKEY) -> c_int;
     fn SSL_set_tlsext_host_name(ssl: *mut SSL, name: *const c_char) -> c_int;
+    fn SSL_set1_host(ssl: *mut SSL, hostname: *const c_char) -> c_int;
     fn SSL_set_alpn_protos(ssl: *mut SSL, protos: *const u8, protos_len: c_uint) -> c_int;
+    fn SSL_get1_session(ssl: *mut SSL) -> *mut SSL_SESSION;
+    fn SSL_set_session(ssl: *mut SSL, session: *mut SSL_SESSION) -> c_int;
+    fn SSL_SESSION_free(session: *mut SSL_SESSION);
     fn SSL_accept(ssl: *mut SSL) -> c_int;
     fn SSL_connect(ssl: *mut SSL) -> c_int;
     fn SSL_read(ssl: *mut SSL, buf: *mut c_void, num: c_int) -> c_int;
@@ -263,6 +323,26 @@ const POLLHUP: i16 = 0x0010;
 
 unsafe extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
+    fn mmap(
+        addr: *mut c_void,
+        length: usize,
+        prot: c_int,
+        flags: c_int,
+        fd: c_int,
+        offset: i64,
+    ) -> *mut c_void;
+    fn munmap(addr: *mut c_void, length: usize) -> c_int;
+    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn splice(
+        fd_in: c_int,
+        off_in: *mut i64,
+        fd_out: c_int,
+        off_out: *mut i64,
+        len: usize,
+        flags: c_uint,
+    ) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn clock_gettime(clk_id: c_int, tp: *mut Timespec) -> c_int;
 }
 
 #[link(name = "crypto")]
@@ -324,6 +404,7 @@ unsafe extern "C" {
         cb: *const c_void,
         u: *mut c_void,
     ) -> *mut EVP_PKEY;
+    fn SHA256(data: *const u8, len: usize, out: *mut u8) -> *mut u8;
 }
 
 #[repr(C)]
@@ -346,6 +427,7 @@ struct ZStream {
 
 #[link(name = "z")]
 unsafe extern "C" {
+    fn zlibVersion() -> *const c_char;
     fn inflateInit2_(
         strm: *mut ZStream,
         window_bits: c_int,
@@ -426,11 +508,39 @@ struct CertAuthority {
     server_ctx: *mut SSL_CTX,
     client_ctx: *mut SSL_CTX,
     serial: AtomicU64,
-    cache: Mutex<HashMap<String, *mut X509>>,
+    lru_clock: AtomicU64,
+    cache: RwLock<HashMap<String, (*mut X509, u64)>>,
+    sessions: RwLock<HashMap<String, *mut SSL_SESSION>>,
 }
 
 unsafe impl Send for CertAuthority {}
 unsafe impl Sync for CertAuthority {}
+
+fn is_valid_dns_hostname(host: &str) -> bool {
+    let bytes = host.as_bytes();
+    if bytes.is_empty() || bytes.len() > 253 {
+        return false;
+    }
+    if bytes[0] == b'.' || bytes[0] == b'-' || bytes[bytes.len() - 1] == b'.' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    let mut prev_dot = false;
+    for &b in bytes {
+        let ok = b.is_ascii_alphanumeric() || b == b'-' || b == b'.';
+        if !ok {
+            return false;
+        }
+        if b == b'.' {
+            if prev_dot {
+                return false;
+            }
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+    true
+}
 
 fn gen_ec_key() -> Option<*mut EVP_PKEY> {
     unsafe {
@@ -633,16 +743,45 @@ impl CertAuthority {
         install_android_user_ca(ca_cert);
 
         let leaf_key = gen_ec_key()?;
+        // Prioritize hardware-accelerated AES-GCM ciphers on ARMv8/v9 Cortex-A720/X4.
+        const AES_GCM_CIPHERS: &[u8] = b"ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305\0";
         unsafe {
             let server_ctx = SSL_CTX_new(TLS_server_method());
             let client_ctx = SSL_CTX_new(TLS_client_method());
             if server_ctx.is_null() || client_ctx.is_null() {
+                if !server_ctx.is_null() {
+                    SSL_CTX_free(server_ctx);
+                }
+                if !client_ctx.is_null() {
+                    SSL_CTX_free(client_ctx);
+                }
+                EVP_PKEY_free(leaf_key);
+                X509_free(ca_cert);
+                EVP_PKEY_free(ca_key);
                 return None;
             }
             SSL_CTX_set_min_proto_version(server_ctx, TLS1_2_VERSION);
+            SSL_CTX_set_session_cache_mode(server_ctx, SSL_SESS_CACHE_BOTH);
+            SSL_CTX_set_cipher_list(server_ctx, AES_GCM_CIPHERS.as_ptr().cast::<c_char>());
             SSL_CTX_set_alpn_select_cb(server_ctx, alpn_select_http11, ptr::null_mut());
+
             SSL_CTX_set_min_proto_version(client_ctx, TLS1_2_VERSION);
+            SSL_CTX_set_session_cache_mode(client_ctx, SSL_SESS_CACHE_BOTH);
+            SSL_CTX_set_cipher_list(client_ctx, AES_GCM_CIPHERS.as_ptr().cast::<c_char>());
             SSL_CTX_set_default_verify_paths(client_ctx);
+            // Android stores system root CAs in Conscrypt APEX (Android 14+) and /system/etc/security/cacerts.
+            let _ = SSL_CTX_load_verify_locations(
+                client_ctx,
+                ptr::null(),
+                b"/apex/com.android.conscrypt/cacerts\0".as_ptr().cast::<c_char>(),
+            );
+            let _ = SSL_CTX_load_verify_locations(
+                client_ctx,
+                ptr::null(),
+                b"/system/etc/security/cacerts\0".as_ptr().cast::<c_char>(),
+            );
+            // CRITICAL: enforce full upstream TLS certificate chain & hostname verification.
+            SSL_CTX_set_verify(client_ctx, SSL_VERIFY_PEER, ptr::null());
 
             let seed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -655,38 +794,84 @@ impl CertAuthority {
                 server_ctx,
                 client_ctx,
                 serial: AtomicU64::new((seed << 16) | 10),
-                cache: Mutex::new(HashMap::with_capacity(64)),
+                lru_clock: AtomicU64::new(1),
+                cache: RwLock::new(HashMap::with_capacity(64)),
+                sessions: RwLock::new(HashMap::with_capacity(64)),
             })
+        }
+    }
+
+    fn get_upstream_session(&self, host: &str) -> Option<*mut SSL_SESSION> {
+        let key = host.to_ascii_lowercase();
+        let guard = self.sessions.read().ok()?;
+        guard.get(&key).copied()
+    }
+
+    fn put_upstream_session(&self, host: &str, sess: *mut SSL_SESSION) {
+        if sess.is_null() {
+            return;
+        }
+        let key = host.to_ascii_lowercase();
+        if let Ok(mut guard) = self.sessions.write() {
+            if guard.len() >= MAX_SESSION_CACHE && !guard.contains_key(&key) {
+                let drop_keys: Vec<String> =
+                    guard.keys().take(MAX_SESSION_CACHE / 4).cloned().collect();
+                for k in drop_keys {
+                    if let Some(old) = guard.remove(&k) {
+                        unsafe { SSL_SESSION_free(old) };
+                    }
+                }
+            }
+            if let Some(old) = guard.insert(key, sess) {
+                unsafe { SSL_SESSION_free(old) };
+            }
+        } else {
+            unsafe { SSL_SESSION_free(sess) };
         }
     }
 
     /// Returns a ref-counted (`X509_up_ref`) leaf certificate for `host`.
     fn leaf_for(&self, host: &str) -> Option<*mut X509> {
+        if !is_valid_dns_hostname(host) {
+            return None;
+        }
         let key = host.to_ascii_lowercase();
-        {
-            let guard = self.cache.lock().ok()?;
-            if let Some(&cert) = guard.get(&key) {
+        if let Ok(guard) = self.cache.read() {
+            if let Some(&(cert, _)) = guard.get(&key) {
                 unsafe { X509_up_ref(cert) };
                 return Some(cert);
             }
         }
         let cert = self.sign_leaf(&key)?;
-        let mut guard = self.cache.lock().ok()?;
+        let tick = self.lru_clock.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.cache.write().ok()?;
+        if let Some(&(existing, _)) = guard.get(&key) {
+            unsafe {
+                X509_free(cert);
+                X509_up_ref(existing);
+            }
+            return Some(existing);
+        }
         if guard.len() >= MAX_CERT_CACHE {
-            // Simple bounded eviction: clear half to avoid unbounded memory growth.
-            let drop_keys: Vec<String> = guard.keys().take(MAX_CERT_CACHE / 2).cloned().collect();
-            for k in drop_keys {
-                if let Some(old) = guard.remove(&k) {
+            // Bounded LRU eviction: drop oldest 25% of entries.
+            let mut by_age: Vec<(u64, String)> =
+                guard.iter().map(|(k, &(_, ts))| (ts, k.clone())).collect();
+            by_age.sort_unstable_by_key(|(ts, _)| *ts);
+            for (_, k) in by_age.into_iter().take(MAX_CERT_CACHE / 4) {
+                if let Some((old, _)) = guard.remove(&k) {
                     unsafe { X509_free(old) };
                 }
             }
         }
         unsafe { X509_up_ref(cert) };
-        guard.insert(key, cert);
+        guard.insert(key, (cert, tick));
         Some(cert)
     }
 
     fn sign_leaf(&self, host: &str) -> Option<*mut X509> {
+        if !is_valid_dns_hostname(host) {
+            return None;
+        }
         unsafe {
             let cert = X509_new();
             if cert.is_null() {
@@ -722,11 +907,68 @@ impl CertAuthority {
 // Saring Rule Table & Whitelist Hot-Reloader
 // ---------------------------------------------------------------------------
 
+struct MmapBlob {
+    ptr: *mut c_void,
+    len: usize,
+}
+
+unsafe impl Send for MmapBlob {}
+unsafe impl Sync for MmapBlob {}
+
+impl MmapBlob {
+    fn map_file(path: &str) -> Option<Self> {
+        let f = File::open(path).ok()?;
+        let len = f.metadata().ok()?.len() as usize;
+        if len == 0 {
+            return None;
+        }
+        let ptr = unsafe { mmap(ptr::null_mut(), len, PROT_READ, MAP_SHARED, f.as_raw_fd(), 0) };
+        if ptr == MAP_FAILED || ptr.is_null() {
+            return None;
+        }
+        let blob = Self { ptr, len };
+        if Names::open(blob.as_slice()).is_none() {
+            return None;
+        }
+        Some(blob)
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>(), self.len) }
+    }
+}
+
+impl Drop for MmapBlob {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.ptr != MAP_FAILED && self.len > 0 {
+            unsafe {
+                munmap(self.ptr, self.len);
+            }
+        }
+    }
+}
+
+fn boot_now_sec() -> u64 {
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { clock_gettime(CLOCK_BOOTTIME, &mut ts) } == 0 && ts.tv_sec > 0 {
+        ts.tv_sec as u64
+    } else {
+        0
+    }
+}
+
 struct FilterState {
-    blob: Vec<u8>,
-    blob_mtime: Option<SystemTime>,
+    blob: Option<MmapBlob>,
+    blob_sig: Option<(SystemTime, u64, u64)>,
     whitelist: HashSet<String>,
-    state_mtime: Option<SystemTime>,
+    browser_enabled: bool,
+    names_enabled: bool,
+    pause_until_boot_sec: u64,
+    state_sig: Option<(SystemTime, u64, u64)>,
     last_check: Instant,
 }
 
@@ -735,15 +977,19 @@ struct SharedState {
     filter: RwLock<FilterState>,
     blocked_hosts: AtomicU64,
     injected_pages: AtomicU64,
+    active_conns: AtomicUsize,
 }
 
 impl SharedState {
     fn new(ca: CertAuthority) -> Self {
         let mut st = FilterState {
-            blob: Vec::new(),
-            blob_mtime: None,
+            blob: None,
+            blob_sig: None,
             whitelist: HashSet::new(),
-            state_mtime: None,
+            browser_enabled: true,
+            names_enabled: true,
+            pause_until_boot_sec: 0,
+            state_sig: None,
             last_check: Instant::now() - Duration::from_secs(60),
         };
         reload_filter(&mut st);
@@ -752,6 +998,7 @@ impl SharedState {
             filter: RwLock::new(st),
             blocked_hosts: AtomicU64::new(0),
             injected_pages: AtomicU64::new(0),
+            active_conns: AtomicUsize::new(0),
         }
     }
 
@@ -759,53 +1006,78 @@ impl SharedState {
         let needs = self
             .filter
             .read()
-            .map(|f| f.last_check.elapsed() >= Duration::from_secs(10))
+            .map(|f| f.last_check.elapsed() >= Duration::from_secs(2))
             .unwrap_or(false);
         if needs {
             if let Ok(mut w) = self.filter.write() {
-                if w.last_check.elapsed() >= Duration::from_secs(10) {
+                if w.last_check.elapsed() >= Duration::from_secs(2) {
                     reload_filter(&mut w);
                 }
             }
         }
     }
 
+    fn is_filtering_active(&self) -> bool {
+        self.maybe_reload();
+        if let Ok(f) = self.filter.read() {
+            if !f.browser_enabled || !f.names_enabled {
+                return false;
+            }
+            if f.pause_until_boot_sec > 0 && boot_now_sec() < f.pause_until_boot_sec {
+                return false;
+            }
+            return true;
+        }
+        true
+    }
+
     fn is_host_blocked(&self, host: &str) -> bool {
         self.maybe_reload();
         if let Ok(f) = self.filter.read() {
-            if let Some(names) = Names::view(&f.blob) {
-                // Only hard-block DENY | BLOCK at CONNECT level so hosts with $popup-only rules
-                // don't break legitimate direct visits or embedded video players; $popup is
-                // enforced inside MITM on actual cross-site popup navigations + JS scriptlet.
-                return names.blocked(host.as_bytes());
+            if let Some(ref mmap_blob) = f.blob {
+                if let Some(names) = Names::view(mmap_blob.as_slice()) {
+                    // Only hard-block DENY | BLOCK at CONNECT level so hosts with $popup-only rules
+                    // don't break legitimate direct visits or embedded video players; $popup is
+                    // enforced inside MITM on actual cross-site popup navigations + JS scriptlet.
+                    return names.blocked(host.as_bytes());
+                }
             }
         }
         false
     }
 
-    fn is_request_blocked(&self, full_url: &str, page_host: &str, navigation: bool) -> bool {
-        let lower_url = full_url.to_ascii_lowercase();
+    fn is_request_blocked(&self, full_url: &str, path_only: &str, page_host: &str, navigation: bool) -> bool {
+        self.maybe_reload();
+        // Match POPUP_PATH_PATTERNS strictly against host + path (never query string or fragment)
+        // using zero-alloc stack buffer + 128-bit NEON ASCII lowercase.
+        let clean_path = path_only.split(['?', '#']).next().unwrap_or(path_only);
+        let mut stack_buf = [0u8; 512];
+        let path_bytes = clean_path.as_bytes();
+        let copy_len = path_bytes.len().min(stack_buf.len());
+        to_ascii_lower_neon(&path_bytes[..copy_len], &mut stack_buf[..copy_len]);
+        let lower_path = &stack_buf[..copy_len];
         for pat in POPUP_PATH_PATTERNS {
-            if lower_url.contains(pat) {
+            if contains_bytes_neon(lower_path, pat.as_bytes()) {
                 return true;
             }
         }
         if let Ok(f) = self.filter.read() {
-            if let Some(names) = Names::view(&f.blob) {
-                let host = saring::host_of(full_url.as_bytes()).unwrap_or(b"");
-                let is_cross_site_nav = navigation
-                    && !page_host.is_empty()
-                    && !same_site(host, page_host.as_bytes());
-                // Only apply $popup on cross-site navigations, and never apply $third-party on
-                // top-level navigations.
-                let eff_page_host = if navigation { host } else { page_host.as_bytes() };
-                return names.request_blocked(full_url.as_bytes(), eff_page_host, is_cross_site_nav);
+            if let Some(ref mmap_blob) = f.blob {
+                if let Some(names) = Names::view(mmap_blob.as_slice()) {
+                    let host = saring::host_of(full_url.as_bytes()).unwrap_or(b"");
+                    let is_cross_site_nav = navigation
+                        && !page_host.is_empty()
+                        && !same_site(host, page_host.as_bytes());
+                    let eff_page_host = if navigation { host } else { page_host.as_bytes() };
+                    return names.request_blocked(full_url.as_bytes(), eff_page_host, is_cross_site_nav);
+                }
             }
         }
         false
     }
 
     fn is_whitelisted(&self, host: &str) -> bool {
+        self.maybe_reload();
         let lower = host.to_ascii_lowercase();
         if let Ok(f) = self.filter.read() {
             for w in &f.whitelist {
@@ -818,6 +1090,10 @@ impl SharedState {
     }
 }
 
+fn file_sig(meta: &fs::Metadata) -> Option<(SystemTime, u64, u64)> {
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
+
 fn reload_filter(st: &mut FilterState) {
     st.last_check = Instant::now();
     let path = if Path::new(NAMES_PRIMARY).is_file() {
@@ -826,31 +1102,47 @@ fn reload_filter(st: &mut FilterState) {
         NAMES_FALLBACK
     };
     if let Ok(meta) = fs::metadata(path) {
-        let mtime = meta.modified().ok();
-        if mtime != st.blob_mtime {
-            if let Ok(data) = fs::read(path) {
-                if Names::open(&data).is_some() {
-                    st.blob = data;
-                    st.blob_mtime = mtime;
-                }
+        let sig = file_sig(&meta);
+        if sig != st.blob_sig {
+            if let Some(mapped) = MmapBlob::map_file(path) {
+                st.blob = Some(mapped);
+                st.blob_sig = sig;
             }
         }
     }
     if let Ok(meta) = fs::metadata(STATE_PATH) {
-        let mtime = meta.modified().ok();
-        if mtime != st.state_mtime {
+        let sig = file_sig(&meta);
+        if sig != st.state_sig {
             if let Ok(text) = fs::read_to_string(STATE_PATH) {
                 let mut set = HashSet::new();
+                let mut browser_on = false;
+                let mut names_on = false;
+                let mut saw_any_layer = false;
+                let mut pause_until = 0u64;
                 for line in text.lines() {
-                    if let Some(val) = line.strip_prefix("popups=") {
+                    let line = line.trim();
+                    if let Some(val) = line.strip_prefix("layer=") {
+                        saw_any_layer = true;
+                        if val == "browser" {
+                            browser_on = true;
+                        } else if val == "names" {
+                            names_on = true;
+                        }
+                    } else if let Some(val) = line.strip_prefix("pause_until_boot_sec=") {
+                        if let Ok(v) = val.parse::<u64>() {
+                            pause_until = v;
+                        }
+                    } else if let Some(val) = line.strip_prefix("popups=") {
                         let clean = val
                             .trim()
                             .trim_start_matches("https://")
                             .trim_start_matches("http://")
                             .trim_start_matches("[*.]")
-                            .split('/')
+                            .trim_start_matches("*.")
+                            .split(['/', '?', '#', ':'])
                             .next()
                             .unwrap_or("")
+                            .trim_end_matches('.')
                             .to_ascii_lowercase();
                         if !clean.is_empty() {
                             set.insert(clean);
@@ -858,24 +1150,30 @@ fn reload_filter(st: &mut FilterState) {
                     }
                 }
                 st.whitelist = set;
-                st.state_mtime = mtime;
+                // If state file has no layer= lines at all (e.g., freshly initialized), default to off.
+                st.browser_enabled = saw_any_layer && browser_on;
+                st.names_enabled = saw_any_layer && names_on;
+                st.pause_until_boot_sec = pause_until;
+                st.state_sig = sig;
             }
         }
     }
 }
 
-fn should_passthrough(host: &str, port: u16, shared: &SharedState) -> bool {
+fn should_passthrough(host: &str, port: u16) -> bool {
     if port != 443 {
         return true;
     }
     // IP literal (IPv4 or IPv6)
-    if host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok() {
-        return true;
-    }
-    if shared.is_whitelisted(host) {
+    if host.starts_with('[') || host.parse::<IpAddr>().is_ok() {
         return true;
     }
     let lower = host.to_ascii_lowercase();
+    for prefix in STATIC_CDN_PREFIXES {
+        if lower.starts_with(prefix) {
+            return true;
+        }
+    }
     for suffix in PASSTHROUGH_SUFFIXES {
         if lower == *suffix
             || (lower.len() > suffix.len()
@@ -896,6 +1194,10 @@ struct TlsStream {
     ssl: *mut SSL,
     sock: TcpStream,
 }
+
+// SAFETY: Each TlsStream exclusively owns its BoringSSL `SSL*` and underlying `TcpStream`.
+// BoringSSL `SSL` objects may be moved across threads as long as they are not used concurrently.
+unsafe impl Send for TlsStream {}
 
 impl TlsStream {
     fn accept(ca: &CertAuthority, sock: TcpStream, host: &str) -> Option<Self> {
@@ -935,7 +1237,14 @@ impl TlsStream {
                 return None;
             }
             SSL_set_tlsext_host_name(ssl, c_host.as_ptr());
+            if SSL_set1_host(ssl, c_host.as_ptr()) != 1 {
+                SSL_free(ssl);
+                return None;
+            }
             SSL_set_alpn_protos(ssl, ALPN_HTTP11.as_ptr(), ALPN_HTTP11.len() as c_uint);
+            if let Some(sess) = ca.get_upstream_session(host) {
+                SSL_set_session(ssl, sess);
+            }
             if SSL_set_fd(ssl, sock.as_raw_fd()) != 1 {
                 SSL_free(ssl);
                 return None;
@@ -946,6 +1255,10 @@ impl TlsStream {
                 eprintln!("saring_proxy: err ssl_connect host={host} ssl_err={err}");
                 SSL_free(ssl);
                 return None;
+            }
+            let sess = SSL_get1_session(ssl);
+            if !sess.is_null() {
+                ca.put_upstream_session(host, sess);
             }
             Some(Self { ssl, sock })
         }
@@ -1164,22 +1477,152 @@ impl BufTls {
     }
 }
 
-fn find_crlf_crlf(b: &[u8]) -> Option<usize> {
-    b.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn find_crlf(b: &[u8]) -> Option<usize> {
-    b.windows(2).position(|w| w == b"\r\n")
-}
-
 // ---------------------------------------------------------------------------
-// Gzip Decompression (libz) & HTML Scriptlet Injection
+// Hand-Written 128-Bit NEON Byte Scanners & Case Folding (SM8735 A720/X4)
 // ---------------------------------------------------------------------------
 
-fn gunzip(input: &[u8]) -> Option<Vec<u8>> {
-    if input.is_empty() {
-        return Some(Vec::new());
+/// 128-bit NEON byte finder (`vld1q_u8` + `vceqq_u8` + 4-bit/lane `vshrn_n_u16` bitmask).
+#[inline]
+fn find_byte_neon(haystack: &[u8], needle: u8) -> Option<usize> {
+    let len = haystack.len();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            // SAFETY: `i + 16 <= len` is verified before every `vld1q_u8`; AArch64 NEON is mandatory.
+            unsafe {
+                use core::arch::aarch64::{
+                    vceqq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vreinterpret_u64_u8,
+                    vreinterpretq_u16_u8, vshrn_n_u16,
+                };
+                let ptr = haystack.as_ptr();
+                let vneedle = vdupq_n_u8(needle);
+                while i + 16 <= len {
+                    let v = vld1q_u8(ptr.add(i));
+                    let eq = vceqq_u8(v, vneedle);
+                    let narrowed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+                    let mask = vget_lane_u64(vreinterpret_u64_u8(narrowed), 0);
+                    if mask != 0 {
+                        return Some(i + (mask.trailing_zeros() as usize >> 2));
+                    }
+                    i += 16;
+                }
+            }
+        }
     }
+
+    while i < len {
+        if haystack[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 128-bit NEON branchless ASCII lowercase (`'A'..='Z'` -> `'a'..='z'`, 16 bytes/iter).
+#[inline]
+fn to_ascii_lower_neon(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 {
+            // SAFETY: `i + 16 <= len <= src.len().min(dst.len())` is verified on every iteration.
+            unsafe {
+                use core::arch::aarch64::{
+                    vandq_u8, vcgeq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8, vst1q_u8,
+                };
+                let sp = src.as_ptr();
+                let dp = dst.as_mut_ptr();
+                let va = vdupq_n_u8(b'A');
+                let vz = vdupq_n_u8(b'Z');
+                let vbit = vdupq_n_u8(0x20);
+                while i + 16 <= len {
+                    let v = vld1q_u8(sp.add(i));
+                    let is_upper = vandq_u8(vcgeq_u8(v, va), vcleq_u8(v, vz));
+                    let lower = vorrq_u8(v, vandq_u8(is_upper, vbit));
+                    vst1q_u8(dp.add(i), lower);
+                    i += 16;
+                }
+            }
+        }
+    }
+
+    while i < len {
+        dst[i] = src[i].to_ascii_lowercase();
+        i += 1;
+    }
+}
+
+/// Fast NEON-accelerated substring search (jumps directly to first byte matches via `find_byte_neon`).
+#[inline]
+fn contains_bytes_neon(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let limit = haystack.len() - needle.len() + 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let Some(rel) = find_byte_neon(&haystack[pos..limit], first) else {
+            return false;
+        };
+        let idx = pos + rel;
+        if &haystack[idx..idx + needle.len()] == needle {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+#[inline]
+fn find_crlf_crlf(b: &[u8]) -> Option<usize> {
+    if b.len() < 4 {
+        return None;
+    }
+    let limit = b.len() - 3;
+    let mut pos = 0usize;
+    while pos < limit {
+        let rel = find_byte_neon(&b[pos..limit], b'\r')?;
+        let idx = pos + rel;
+        if b[idx + 1] == b'\n' && b[idx + 2] == b'\r' && b[idx + 3] == b'\n' {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+#[inline]
+fn find_crlf(b: &[u8]) -> Option<usize> {
+    if b.len() < 2 {
+        return None;
+    }
+    let limit = b.len() - 1;
+    let mut pos = 0usize;
+    while pos < limit {
+        let rel = find_byte_neon(&b[pos..limit], b'\r')?;
+        let idx = pos + rel;
+        if b[idx + 1] == b'\n' {
+            return Some(idx);
+        }
+        pos = idx + 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Gzip/Deflate/Brotli Decompression & Safe CSP-Preserving HTML Injection
+// ---------------------------------------------------------------------------
+
+fn gunzip_with_bits(input: &[u8], window_bits: c_int) -> Option<Vec<u8>> {
     let mut strm = ZStream {
         next_in: input.as_ptr(),
         avail_in: input.len() as c_uint,
@@ -1196,13 +1639,11 @@ fn gunzip(input: &[u8]) -> Option<Vec<u8>> {
         adler: 0,
         reserved: 0,
     };
-    let ver = b"1.2.11\0";
     unsafe {
-        // 47 = 32 + 15: auto-detect gzip or zlib header.
         if inflateInit2_(
             &mut strm,
-            47,
-            ver.as_ptr().cast::<c_char>(),
+            window_bits,
+            zlibVersion(),
             std::mem::size_of::<ZStream>() as c_int,
         ) != Z_OK
         {
@@ -1217,7 +1658,7 @@ fn gunzip(input: &[u8]) -> Option<Vec<u8>> {
             let rc = inflate(&mut strm, Z_NO_FLUSH);
             let produced = chunk.len() - strm.avail_out as usize;
             if produced > 0 {
-                if out.len() + produced > MAX_HTML_BUFFER * 2 {
+                if out.len() + produced > MAX_HTML_BUFFER {
                     break;
                 }
                 out.extend_from_slice(&chunk[..produced]);
@@ -1233,6 +1674,14 @@ fn gunzip(input: &[u8]) -> Option<Vec<u8>> {
         inflateEnd(&mut strm);
         ok.then_some(out)
     }
+}
+
+fn gunzip(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    // 47 = 32 + 15 (auto-detect gzip/zlib); fallback to -15 for raw RFC 1951 deflate.
+    gunzip_with_bits(input, 47).or_else(|| gunzip_with_bits(input, -15))
 }
 
 fn unbrotli(input: &[u8]) -> Option<Vec<u8>> {
@@ -1263,7 +1712,7 @@ fn unbrotli(input: &[u8]) -> Option<Vec<u8>> {
             );
             let produced = chunk.len() - avail_out;
             if produced > 0 {
-                if out.len() + produced > MAX_HTML_BUFFER * 2 {
+                if out.len() + produced > MAX_HTML_BUFFER {
                     break;
                 }
                 out.extend_from_slice(&chunk[..produced]);
@@ -1281,65 +1730,136 @@ fn unbrotli(input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn extract_csp_nonce(csp: &str) -> Option<String> {
-    let lower = csp.to_ascii_lowercase();
-    let idx = lower.find("'nonce-")?;
-    let rest = &csp[idx + 7..];
-    let end = rest.find('\'')?;
-    let nonce = &rest[..end];
-    if !nonce.is_empty() && nonce.len() <= 128 && nonce.bytes().all(|b| b.is_ascii_graphic() && b != b'"' && b != b'<') {
-        Some(nonce.to_string())
-    } else {
-        None
-    }
+/// Computes static `'sha256-<base64>'` CSP token for `ANTI_POPUP_SCRIPT` once via ARMv8 SHA2 + NEON Base64.
+fn script_csp_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let mut digest = [0u8; 32];
+        unsafe {
+            SHA256(
+                ANTI_POPUP_SCRIPT.as_ptr(),
+                ANTI_POPUP_SCRIPT.len(),
+                digest.as_mut_ptr(),
+            );
+        }
+        let mut b64 = [0u8; 64];
+        let n = yasvara_hw::neon_ops::base64_encode(&digest, &mut b64);
+        let b64_str = std::str::from_utf8(&b64[..n]).unwrap_or("");
+        format!("'sha256-{b64_str}'")
+    })
 }
 
-fn inject_scriptlet(html: &[u8], nonce: Option<&str>) -> Vec<u8> {
-    let tag = match nonce {
-        Some(n) => format!("<script data-saring=\"1\" nonce=\"{n}\">{ANTI_POPUP_SCRIPT}</script>"),
-        None => format!("<script data-saring=\"1\">{ANTI_POPUP_SCRIPT}</script>"),
-    };
-    let tag_bytes = tag.as_bytes();
-    let mut out = Vec::with_capacity(html.len() + tag_bytes.len());
-
-    // Find `<head` (case-insensitive) and inject immediately after its closing `>`.
-    if let Some(pos) = find_tag_end_ci(html, b"<head") {
-        out.extend_from_slice(&html[..pos]);
-        out.extend_from_slice(tag_bytes);
-        out.extend_from_slice(&html[pos..]);
-        return out;
+/// Safely patches a single `Content-Security-Policy` header value by allowing our script's
+/// exact SHA-256 hash ONLY inside `script-src-elem`, `script-src`, or `default-src` —
+/// preserving `frame-ancestors`, `object-src`, `base-uri`, `form-action`, `connect-src`, etc.
+fn patch_csp_header(csp: &str, hash_token: &str) -> String {
+    let mut directives: Vec<String> = csp
+        .split(';')
+        .map(|d| d.trim())
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
+    let mut patched_script = false;
+    let mut default_idx: Option<usize> = None;
+    for (idx, dir) in directives.iter_mut().enumerate() {
+        let name = dir.split_whitespace().next().unwrap_or("");
+        if name.eq_ignore_ascii_case("script-src") || name.eq_ignore_ascii_case("script-src-elem") {
+            if !dir.contains(hash_token) {
+                dir.push(' ');
+                dir.push_str(hash_token);
+            }
+            patched_script = true;
+        } else if name.eq_ignore_ascii_case("default-src") {
+            default_idx = Some(idx);
+        }
     }
-    if let Some(pos) = find_tag_end_ci(html, b"<html") {
-        out.extend_from_slice(&html[..pos]);
-        out.extend_from_slice(tag_bytes);
-        out.extend_from_slice(&html[pos..]);
-        return out;
+    if !patched_script {
+        if let Some(i) = default_idx {
+            if !directives[i].contains(hash_token) {
+                directives[i].push(' ');
+                directives[i].push_str(hash_token);
+            }
+        }
     }
-    out.extend_from_slice(tag_bytes);
-    out.extend_from_slice(html);
-    out
+    directives.join("; ")
 }
 
+/// Injects the anti-popunder scriptlet ONLY into genuine HTML documents containing `<head` or `<html`.
+/// Returns `None` if neither tag is found (preventing corruption of JSON/XML/HTML fragments
+/// mislabeled as `text/html`).
+fn inject_scriptlet(html: &[u8]) -> Option<Vec<u8>> {
+    let pos = find_tag_end_ci(html, b"<head").or_else(|| find_tag_end_ci(html, b"<html"))?;
+    let prefix = b"<script data-saring=\"1\">";
+    let suffix = b"</script>";
+    let script_bytes = ANTI_POPUP_SCRIPT.as_bytes();
+    let mut out = Vec::with_capacity(html.len() + prefix.len() + script_bytes.len() + suffix.len());
+    out.extend_from_slice(&html[..pos]);
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(script_bytes);
+    out.extend_from_slice(suffix);
+    out.extend_from_slice(&html[pos..]);
+    Some(out)
+}
+
+#[inline]
+fn starts_with_ci(slice: &[u8], lower_needle: &[u8]) -> bool {
+    if slice.len() < lower_needle.len() {
+        return false;
+    }
+    slice[..lower_needle.len()]
+        .iter()
+        .zip(lower_needle)
+        .all(|(a, b)| a.to_ascii_lowercase() == *b)
+}
+
+/// NEON-accelerated HTML tag finder (`<head` / `<html`) that skips `<!-- ... -->` comments
+/// and `<script>...</script>` blocks so it never injects into comments or inline JS strings.
 fn find_tag_end_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     let n = needle_lower.len();
     if haystack.len() < n + 1 {
         return None;
     }
     let scan_limit = haystack.len().min(64 * 1024);
-    for i in 0..=scan_limit.saturating_sub(n + 1) {
-        if haystack[i] == b'<'
-            && haystack[i..i + n]
-                .iter()
-                .zip(needle_lower)
-                .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
+    let mut pos = 0usize;
+    while pos < scan_limit {
+        let rel = find_byte_neon(&haystack[pos..scan_limit], b'<')?;
+        let i = pos + rel;
+        // Skip HTML comments `<!-- ... -->`.
+        if i + 4 <= haystack.len() && &haystack[i..i + 4] == b"<!--" {
+            if let Some(end) = haystack[i + 4..].windows(3).position(|w| w == b"-->") {
+                pos = i + 4 + end + 3;
+                continue;
+            }
+            return None;
+        }
+        // Skip `<script ...>...</script>` blocks.
+        if starts_with_ci(&haystack[i..], b"<script") {
+            let mut s = i + 7;
+            while s < haystack.len() {
+                let Some(lt) = find_byte_neon(&haystack[s..], b'<') else {
+                    return None;
+                };
+                let c = s + lt;
+                if starts_with_ci(&haystack[c..], b"</script") {
+                    if let Some(gt) = find_byte_neon(&haystack[c + 8..], b'>') {
+                        pos = c + 8 + gt + 1;
+                        break;
+                    }
+                    return None;
+                }
+                s = c + 1;
+            }
+            continue;
+        }
+        if i + n < haystack.len() && starts_with_ci(&haystack[i..], needle_lower) {
             let next = haystack[i + n];
             if next == b'>' || next.is_ascii_whitespace() {
-                if let Some(gt) = haystack[i + n..].iter().position(|&b| b == b'>') {
+                if let Some(gt) = find_byte_neon(&haystack[i + n..], b'>') {
                     return Some(i + n + gt + 1);
                 }
             }
         }
+        pos = i + 1;
     }
     None
 }
@@ -1355,9 +1875,32 @@ fn configure_sock(s: &TcpStream) {
 }
 
 fn connect_upstream(host: &str, port: u16) -> Option<TcpStream> {
-    let addrs = (host, port).to_socket_addrs().ok()?;
-    for addr in addrs {
-        if let Ok(s) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+    let all_addrs: Vec<SocketAddr> = (host, port).to_socket_addrs().ok()?.collect();
+    if all_addrs.is_empty() {
+        return None;
+    }
+    // Happy Eyeballs ordering: interleave IPv4 and IPv6 so unreachable IPv6 doesn't stall connect.
+    let mut v4: Vec<SocketAddr> = all_addrs.iter().copied().filter(|a| a.is_ipv4()).collect();
+    let mut v6: Vec<SocketAddr> = all_addrs.iter().copied().filter(|a| a.is_ipv6()).collect();
+    let mut ordered = Vec::with_capacity(all_addrs.len());
+    while !v4.is_empty() || !v6.is_empty() {
+        if let Some(a) = v4.first().copied() {
+            ordered.push(a);
+            v4.remove(0);
+        }
+        if let Some(a) = v6.first().copied() {
+            ordered.push(a);
+            v6.remove(0);
+        }
+    }
+    let fast_timeout = if ordered.len() > 1 {
+        Duration::from_millis(2000)
+    } else {
+        CONNECT_TIMEOUT
+    };
+    for (idx, addr) in ordered.iter().enumerate() {
+        let to = if idx == 0 { fast_timeout } else { CONNECT_TIMEOUT };
+        if let Ok(s) = TcpStream::connect_timeout(addr, to) {
             configure_sock(&s);
             return Some(s);
         }
@@ -1365,37 +1908,138 @@ fn connect_upstream(host: &str, port: u16) -> Option<TcpStream> {
     None
 }
 
+/// Zero-copy single-threaded `poll()` + Linux `splice(2)` bidirectional TCP tunnel.
+/// Eliminates the second OS thread (8 MB stack) and avoids copying encrypted payloads into userspace.
 fn tunnel_raw(mut client: TcpStream, mut upstream: TcpStream) {
-    // Clear finite timeouts on raw TCP passthrough tunnels so long-lived HTTP/2, WebSocket,
-    // and streaming connections stay alive indefinitely until either peer closes.
-    let _ = client.set_read_timeout(None);
-    let _ = client.set_write_timeout(None);
-    let _ = upstream.set_read_timeout(None);
-    let _ = upstream.set_write_timeout(None);
+    let _ = client.set_nonblocking(true);
+    let _ = upstream.set_nonblocking(true);
+    let c_fd = client.as_raw_fd();
+    let u_fd = upstream.as_raw_fd();
 
-    let Ok(mut c2) = client.try_clone() else {
-        return;
-    };
-    let Ok(mut u2) = upstream.try_clone() else {
-        return;
-    };
-    let t = thread::spawn(move || {
-        let mut buf = [0u8; 32 * 1024];
-        while let Ok(n) = c2.read(&mut buf) {
-            if n == 0 || u2.write_all(&buf[..n]).is_err() {
-                break;
-            }
-        }
-        let _ = u2.shutdown(Shutdown::Write);
-    });
+    let mut pipe_fds: [c_int; 2] = [-1, -1];
+    let has_pipe = unsafe { pipe2(pipe_fds.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC) } == 0;
     let mut buf = [0u8; 32 * 1024];
-    while let Ok(n) = upstream.read(&mut buf) {
-        if n == 0 || client.write_all(&buf[..n]).is_err() {
+
+    let mut relay_one = |src_fd: c_int, dst_fd: c_int, src: &mut TcpStream, dst: &mut TcpStream| -> bool {
+        if has_pipe {
+            let n = unsafe {
+                splice(
+                    src_fd,
+                    ptr::null_mut(),
+                    pipe_fds[1],
+                    ptr::null_mut(),
+                    64 * 1024,
+                    SPLICE_F_MOVE | SPLICE_F_NONBLOCK,
+                )
+            };
+            if n == 0 {
+                return false;
+            }
+            if n > 0 {
+                let mut rem = n as usize;
+                while rem > 0 {
+                    let w = unsafe {
+                        splice(
+                            pipe_fds[0],
+                            ptr::null_mut(),
+                            dst_fd,
+                            ptr::null_mut(),
+                            rem,
+                            SPLICE_F_MOVE | SPLICE_F_NONBLOCK,
+                        )
+                    };
+                    if w > 0 {
+                        rem -= w as usize;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            let mut pfd = PollFd {
+                                fd: dst_fd,
+                                events: 0x0004, // POLLOUT
+                                revents: 0,
+                            };
+                            if unsafe { poll(&mut pfd, 1, 10_000) } <= 0 {
+                                return false;
+                            }
+                            continue;
+                        }
+                        return false;
+                    }
+                }
+                return true;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return true;
+            }
+            // Fall through to userspace copy only if splice is unsupported on this fd.
+        }
+        match src.read(&mut buf) {
+            Ok(0) => false,
+            Ok(n) => {
+                let mut off = 0usize;
+                while off < n {
+                    match dst.write(&buf[off..n]) {
+                        Ok(0) => return false,
+                        Ok(w) => off += w,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            let mut pfd = PollFd {
+                                fd: dst_fd,
+                                events: 0x0004, // POLLOUT
+                                revents: 0,
+                            };
+                            if unsafe { poll(&mut pfd, 1, 10_000) } <= 0 {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+                true
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => true,
+            Err(_) => false,
+        }
+    };
+
+    loop {
+        let mut fds = [
+            PollFd {
+                fd: c_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: u_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        // 5-minute idle timeout prevents leaked FDs/threads on half-open dead mobile peers.
+        let rc = unsafe { poll(fds.as_mut_ptr(), 2, 300_000) };
+        if rc <= 0 {
+            break;
+        }
+        if fds[0].revents & (POLLIN | POLLHUP | POLLERR) != 0
+            && !relay_one(c_fd, u_fd, &mut client, &mut upstream)
+        {
+            break;
+        }
+        if fds[1].revents & (POLLIN | POLLHUP | POLLERR) != 0
+            && !relay_one(u_fd, c_fd, &mut upstream, &mut client)
+        {
             break;
         }
     }
-    let _ = client.shutdown(Shutdown::Write);
-    let _ = t.join();
+
+    if has_pipe {
+        unsafe {
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
+        }
+    }
+    let _ = client.shutdown(Shutdown::Both);
+    let _ = upstream.shutdown(Shutdown::Both);
 }
 
 /// Bidirectional single-threaded `poll()` relay for upgraded TLS connections (e.g. 101 WebSocket).
@@ -1480,21 +2124,37 @@ fn tunnel_tls_raw(mut client: BufTls, mut upstream: BufTls) {
 
 fn parse_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
     let authority = authority.trim();
+    if authority.is_empty() {
+        return None;
+    }
     if authority.starts_with('[') {
         let end = authority.find(']')?;
-        let host = &authority[..=end];
-        let port = authority[end + 1..]
-            .strip_prefix(':')
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(default_port);
+        // Strip surrounding `[` and `]` so `ToSocketAddrs` & `IpAddr::parse` work for IPv6.
+        let host = &authority[1..end];
+        if host.is_empty() {
+            return None;
+        }
+        let rest = &authority[end + 1..];
+        let port = if rest.is_empty() {
+            default_port
+        } else {
+            rest.strip_prefix(':')?.parse::<u16>().ok()?
+        };
         return Some((host.to_string(), port));
     }
     if let Some((h, p)) = authority.rsplit_once(':') {
-        if let Ok(port) = p.parse::<u16>() {
-            return Some((h.to_string(), port));
+        if h.is_empty() {
+            return None;
         }
+        let port = p.parse::<u16>().ok()?;
+        return Some((h.to_string(), port));
     }
     Some((authority.to_string(), default_port))
+}
+
+fn is_html_content_type(val: &str) -> bool {
+    let media = val.split(';').next().unwrap_or("").trim();
+    media.eq_ignore_ascii_case("text/html")
 }
 
 fn handle_mitm(
@@ -1503,14 +2163,17 @@ fn handle_mitm(
     port: u16,
     shared: &SharedState,
 ) {
-    let Some(client_tls) = TlsStream::accept(&shared.ca, client_sock, host) else {
-        return;
-    };
-    let Some(up_sock) = connect_upstream(host, port) else {
-        eprintln!("saring_proxy: err connect_upstream host={host}:{port}");
-        return;
-    };
-    let Some(up_tls) = TlsStream::connect(&shared.ca, up_sock, host) else {
+    // Run client TLS accept and upstream DNS + TCP + TLS connect in PARALLEL to save 1-2 RTTs!
+    let (client_tls, up_tls) = thread::scope(|s| {
+        let up_handle = s.spawn(|| {
+            let up_sock = connect_upstream(host, port)?;
+            TlsStream::connect(&shared.ca, up_sock, host)
+        });
+        let c_tls = TlsStream::accept(&shared.ca, client_sock, host);
+        let u_tls = up_handle.join().ok().flatten();
+        (c_tls, u_tls)
+    });
+    let (Some(client_tls), Some(up_tls)) = (client_tls, up_tls) else {
         return;
     };
 
@@ -1536,7 +2199,9 @@ fn handle_mitm(
         let mut req_chunked = false;
         let mut req_close = false;
         let mut is_html_accept = false;
+        let mut saw_sec_fetch_dest = false;
         let mut is_doc_dest = false;
+        let mut is_xhr = false;
         let mut referer_host = String::new();
         let mut is_upgrade = false;
         let mut raw_headers: Vec<(&str, &str)> = Vec::new();
@@ -1562,9 +2227,15 @@ fn handle_mitm(
                     }
                 } else if k.eq_ignore_ascii_case("accept") && v.to_ascii_lowercase().contains("text/html") {
                     is_html_accept = true;
+                } else if k.eq_ignore_ascii_case("x-requested-with") && v.eq_ignore_ascii_case("xmlhttprequest") {
+                    is_xhr = true;
                 } else if k.eq_ignore_ascii_case("sec-fetch-dest") {
-                    let vl = v.to_ascii_lowercase();
-                    if vl == "document" || vl == "iframe" {
+                    saw_sec_fetch_dest = true;
+                    if v.eq_ignore_ascii_case("document")
+                        || v.eq_ignore_ascii_case("iframe")
+                        || v.eq_ignore_ascii_case("frame")
+                        || v.eq_ignore_ascii_case("fencedframe")
+                    {
                         is_doc_dest = true;
                     }
                 } else if k.eq_ignore_ascii_case("referer") {
@@ -1575,11 +2246,14 @@ fn handle_mitm(
                 raw_headers.push((k, v));
             }
         }
+        // Only allow fallback doc-dest when Sec-Fetch-Dest header is absent (legacy WebViews),
+        // never when Chrome explicitly sent `Sec-Fetch-Dest: empty` (XHR/fetch).
+        let is_doc_request = is_doc_dest || (!saw_sec_fetch_dest && is_html_accept && !is_xhr);
 
         // Subresource & navigation URL block check.
         let full_url = format!("https://{host}{path}");
         let is_nav = is_doc_dest || (method.eq_ignore_ascii_case("GET") && is_html_accept && referer_host.is_empty());
-        if shared.is_request_blocked(&full_url, &referer_host, is_nav) {
+        if shared.is_request_blocked(&full_url, path, &referer_host, is_nav) {
             shared.blocked_hosts.fetch_add(1, Ordering::Relaxed);
             // Drain any request body before replying cleanly.
             if let Some(cl) = req_content_len {
@@ -1710,7 +2384,6 @@ fn handle_mitm(
         let mut is_gzip = false;
         let mut is_brotli = false;
         let mut other_encoding = false;
-        let mut csp_nonce: Option<String> = None;
         let mut resp_headers: Vec<(&str, &str)> = Vec::new();
 
         for line in rlines {
@@ -1726,19 +2399,20 @@ fn handle_mitm(
                     resp_chunked = true;
                 } else if k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("close") {
                     resp_close = true;
-                } else if k.eq_ignore_ascii_case("content-type") && v.to_ascii_lowercase().contains("text/html") {
+                } else if k.eq_ignore_ascii_case("content-type") && is_html_content_type(v) {
                     is_html_resp = true;
                 } else if k.eq_ignore_ascii_case("content-encoding") {
-                    let vl = v.to_ascii_lowercase();
-                    if vl == "gzip" || vl == "x-gzip" || vl == "deflate" {
+                    let vl = v.trim().to_ascii_lowercase();
+                    if vl.contains(',') {
+                        // Stacked encodings (e.g. "gzip, br"): skip injection safely.
+                        other_encoding = true;
+                    } else if vl == "gzip" || vl == "x-gzip" || vl == "deflate" {
                         is_gzip = true;
                     } else if vl == "br" {
                         is_brotli = true;
                     } else if vl != "identity" && !vl.is_empty() {
                         other_encoding = true;
                     }
-                } else if k.eq_ignore_ascii_case("content-security-policy") && csp_nonce.is_none() {
-                    csp_nonce = extract_csp_nonce(v);
                 }
                 resp_headers.push((k, v));
             }
@@ -1751,10 +2425,12 @@ fn handle_mitm(
 
         let should_inject = !no_body
             && !is_upgrade
+            && (200..300).contains(&status_code)
+            && is_doc_request
             && is_html_resp
             && !other_encoding
             && resp_content_len.map_or(true, |cl| cl <= MAX_HTML_BUFFER);
-        if is_html_resp && other_encoding {
+        if is_html_resp && other_encoding && is_doc_request {
             eprintln!("saring_proxy: skip_inject other_encoding host={host}{path}");
         }
 
@@ -1829,10 +2505,16 @@ fn handle_mitm(
                 body
             };
 
-            let injected = inject_scriptlet(&decoded, csp_nonce.as_deref());
-            shared.injected_pages.fetch_add(1, Ordering::Relaxed);
+            let (out_body, did_inject) = match inject_scriptlet(&decoded) {
+                Some(b) => {
+                    shared.injected_pages.fetch_add(1, Ordering::Relaxed);
+                    (b, true)
+                }
+                None => (decoded, false),
+            };
 
-            let mut out_resp = Vec::with_capacity(resp_hdr_bytes.len() + 64);
+            let csp_hash = if did_inject { script_csp_hash() } else { "" };
+            let mut out_resp = Vec::with_capacity(resp_hdr_bytes.len() + 128);
             out_resp.extend_from_slice(status_line.as_bytes());
             out_resp.extend_from_slice(b"\r\n");
             for (k, v) in &resp_headers {
@@ -1842,8 +2524,19 @@ fn handle_mitm(
                 {
                     continue;
                 }
-                // If site has CSP without a nonce, drop only CSP so our inline shield runs.
-                if csp_nonce.is_none() && k.eq_ignore_ascii_case("content-security-policy") {
+                if did_inject
+                    && (k.eq_ignore_ascii_case("etag")
+                        || k.eq_ignore_ascii_case("content-md5")
+                        || k.eq_ignore_ascii_case("digest"))
+                {
+                    continue;
+                }
+                if did_inject && k.eq_ignore_ascii_case("content-security-policy") {
+                    let patched = patch_csp_header(v, csp_hash);
+                    out_resp.extend_from_slice(k.as_bytes());
+                    out_resp.extend_from_slice(b": ");
+                    out_resp.extend_from_slice(patched.as_bytes());
+                    out_resp.extend_from_slice(b"\r\n");
                     continue;
                 }
                 out_resp.extend_from_slice(k.as_bytes());
@@ -1851,10 +2544,10 @@ fn handle_mitm(
                 out_resp.extend_from_slice(v.as_bytes());
                 out_resp.extend_from_slice(b"\r\n");
             }
-            out_resp.extend_from_slice(format!("Content-Length: {}\r\n\r\n", injected.len()).as_bytes());
+            out_resp.extend_from_slice(format!("Content-Length: {}\r\n\r\n", out_body.len()).as_bytes());
 
             if client.tls.write_all_tls(&out_resp).is_err()
-                || client.tls.write_all_tls(&injected).is_err()
+                || client.tls.write_all_tls(&out_body).is_err()
             {
                 break;
             }
@@ -1922,14 +2615,20 @@ fn handle_client(mut client: TcpStream, shared: Arc<SharedState>) {
             let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
             return;
         };
-        if shared.is_host_blocked(&host) {
+        if host.parse::<std::net::IpAddr>().is_err() && !is_valid_dns_hostname(&host) {
+            let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+            return;
+        }
+        let active = shared.is_filtering_active();
+        let whitelisted = active && shared.is_whitelisted(&host);
+        if active && !whitelisted && shared.is_host_blocked(&host) {
             shared.blocked_hosts.fetch_add(1, Ordering::Relaxed);
             let _ = client.write_all(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
             );
             return;
         }
-        if should_passthrough(&host, port, &shared) {
+        if !active || whitelisted || should_passthrough(&host, port) {
             let Some(upstream) = connect_upstream(&host, port) else {
                 let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
                 return;
@@ -1951,7 +2650,7 @@ fn handle_client(mut client: TcpStream, shared: Arc<SharedState>) {
         }
         handle_mitm(client, &host, port, &shared);
     } else if let Some(rest) = target.strip_prefix("http://") {
-        // Plain HTTP proxy request: block or forward directly.
+        // Plain HTTP proxy request: block or forward directly (strip Proxy-* hop-by-hop headers).
         let (authority, path) = match rest.find('/') {
             Some(i) => (&rest[..i], &rest[i..]),
             None => (rest, "/"),
@@ -1959,7 +2658,12 @@ fn handle_client(mut client: TcpStream, shared: Arc<SharedState>) {
         let Some((host, port)) = parse_host_port(authority, 80) else {
             return;
         };
-        if shared.is_host_blocked(&host) || shared.is_request_blocked(target, "", true) {
+        let active = shared.is_filtering_active();
+        let whitelisted = active && shared.is_whitelisted(&host);
+        if active
+            && !whitelisted
+            && (shared.is_host_blocked(&host) || shared.is_request_blocked(target, path, "", true))
+        {
             shared.blocked_hosts.fetch_add(1, Ordering::Relaxed);
             let _ = client.write_all(
                 b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -1971,13 +2675,24 @@ fn handle_client(mut client: TcpStream, shared: Arc<SharedState>) {
             return;
         };
         let ver = parts.next().unwrap_or("HTTP/1.1");
-        let rewritten_first = format!("{method} {path} {ver}\r\n");
-        let rest_hdrs = req_str
-            .split_once("\r\n")
-            .map(|(_, r)| r)
-            .unwrap_or("\r\n");
-        if upstream.write_all(rewritten_first.as_bytes()).is_err()
-            || upstream.write_all(rest_hdrs.as_bytes()).is_err()
+        let mut rebuilt = format!("{method} {path} {ver}\r\n");
+        for line in req_str.split("\r\n").skip(1) {
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, _)) = line.split_once(':') {
+                let kt = k.trim();
+                if kt.eq_ignore_ascii_case("proxy-connection")
+                    || kt.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    continue;
+                }
+            }
+            rebuilt.push_str(line);
+            rebuilt.push_str("\r\n");
+        }
+        rebuilt.push_str("\r\n");
+        if upstream.write_all(rebuilt.as_bytes()).is_err()
             || upstream.write_all(&head[hdr_end..]).is_err()
         {
             return;
@@ -1985,6 +2700,16 @@ fn handle_client(mut client: TcpStream, shared: Arc<SharedState>) {
         tunnel_raw(client, upstream);
     } else {
         let _ = client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+    }
+}
+
+struct ConnGuard {
+    shared: Arc<SharedState>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.shared.active_conns.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -1999,6 +2724,7 @@ fn main() {
         eprintln!("saring_proxy: fatal: failed to initialize local CA");
         std::process::exit(1);
     };
+    let _ = script_csp_hash();
     let shared = Arc::new(SharedState::new(ca));
     let listener = match TcpListener::bind(LISTEN_ADDR) {
         Ok(l) => l,
@@ -2014,10 +2740,22 @@ fn main() {
         let Ok(stream) = incoming else {
             continue;
         };
+        let prev = shared.active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_CONCURRENT_CONNS {
+            shared.active_conns.fetch_sub(1, Ordering::AcqRel);
+            drop(stream);
+            continue;
+        }
         let st = Arc::clone(&shared);
+        let guard = ConnGuard {
+            shared: Arc::clone(&shared),
+        };
         let _ = thread::Builder::new()
             .name("saring-conn".into())
             .stack_size(512 * 1024)
-            .spawn(move || handle_client(stream, st));
+            .spawn(move || {
+                let _guard = guard;
+                handle_client(stream, st);
+            });
     }
 }
