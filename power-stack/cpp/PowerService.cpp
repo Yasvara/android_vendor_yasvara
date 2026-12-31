@@ -22,6 +22,7 @@ constexpr int32_t kDefaultInteractionMs = 80;
 constexpr int32_t kMaxInteractionMs = 5000;
 constexpr int32_t kLaunchDurationMs = 2000;
 constexpr int32_t kCameraLaunchDurationMs = 1000;
+constexpr int32_t kMaxCameraLaunchDurationMs = 5000;
 
 int32_t modeToHintId(Mode type) {
     switch (type) {
@@ -560,8 +561,9 @@ ndk::ScopedAStatus PowerService::setBoost(Boost type, int32_t durationMs) {
     if (type == Boost::INTERACTION) {
         if (effDur == 0) effDur = kDefaultInteractionMs;
         if (effDur > kMaxInteractionMs) effDur = kMaxInteractionMs;
-    } else if (type == Boost::CAMERA_LAUNCH && effDur == 0) {
-        effDur = kCameraLaunchDurationMs;
+    } else if (type == Boost::CAMERA_LAUNCH) {
+        if (effDur == 0) effDur = kCameraLaunchDurationMs;
+        if (effDur > kMaxCameraLaunchDurationMs) effDur = kMaxCameraLaunchDurationMs;
     }
 
     YasNodeWriteOp ops[YAS_POWER_NODE_COUNT];

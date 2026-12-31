@@ -482,4 +482,64 @@ mod tests {
         modes.set_hint(HintId::Launch, true, 2000, 20);
         assert!(!modes.is_active(HintId::Launch));
     }
+
+    #[test]
+    fn test_camera_launch_duration_clamped_and_idle_modes_relax_walt() {
+        use crate::config::{CPU_DMA_LATENCY_DEFAULT_US, CPU_DMA_LATENCY_LOCK_US};
+
+        let mut modes = ModeEngine::new();
+        let ceiling = CeilingState::uncapped();
+        let mut ops = [NodeWriteOp::empty(); NODE_COUNT];
+        let _ = modes.reconcile(0, &ceiling, &mut ops);
+
+        // Unbounded duration (999_999 ms) must clamp to <= 5000 ms.
+        modes.set_hint(HintId::CameraLaunch, true, 999_999, 100);
+        let n1 = modes.reconcile(100, &ceiling, &mut ops);
+        let lock_op = ops[..n1]
+            .iter()
+            .find(|op| op.node_id == NodeId::CpuDmaLatency as u8)
+            .expect("CpuDmaLatency locked");
+        assert_eq!(
+            i32::from_ne_bytes(lock_op.payload[..4].try_into().unwrap()),
+            CPU_DMA_LATENCY_LOCK_US
+        );
+        // Must expire at 100 + 5000 = 5100 ms, not remain locked forever.
+        let n2 = modes.reconcile(5100, &ceiling, &mut ops);
+        let rel_op = ops[..n2]
+            .iter()
+            .find(|op| op.node_id == NodeId::CpuDmaLatency as u8)
+            .expect("CpuDmaLatency released after clamped 5000ms");
+        assert_eq!(
+            i32::from_ne_bytes(rel_op.payload[..4].try_into().unwrap()),
+            CPU_DMA_LATENCY_DEFAULT_US
+        );
+
+        // duration == 0 on CAMERA_LAUNCH must default to 1000 ms (never indefinite).
+        modes.set_hint(HintId::CameraLaunch, true, 0, 6000);
+        let _ = modes.reconcile(6000, &ceiling, &mut ops);
+        assert!(modes.is_active(HintId::CameraLaunch));
+        let _ = modes.reconcile(7000, &ceiling, &mut ops);
+        assert!(!modes.is_active(HintId::CameraLaunch));
+
+        // DISPLAY_INACTIVE suppresses INTERACTION boost and relaxes hispeed/rtg_boost_freq to 0.
+        modes.set_hint(HintId::Interaction, true, 1000, 8000);
+        modes.set_hint(HintId::DisplayInactive, true, 0, 8000);
+        let n3 = modes.reconcile(8000, &ceiling, &mut ops);
+        let find_str = |ops: &[NodeWriteOp], id: NodeId| -> Option<String> {
+            ops.iter()
+                .find(|op| op.node_id == id as u8)
+                .map(|op| core::str::from_utf8(&op.payload[..op.len as usize]).unwrap().to_string())
+        };
+        assert_eq!(find_str(&ops[..n3], NodeId::Cpu2WaltHispeedFreq).as_deref(), Some("0"));
+        assert_eq!(find_str(&ops[..n3], NodeId::Cpu0WaltRtgBoostFreq).as_deref(), Some("0"));
+        assert_eq!(find_str(&ops[..n3], NodeId::Cpu2WaltRtgBoostFreq).as_deref(), Some("0"));
+        assert_eq!(find_str(&ops[..n3], NodeId::WaltSchedBoost), None); // still default "0"
+
+        // Clearing DISPLAY_INACTIVE restores defaults; LOW_POWER relaxes to 787200 / 0.
+        modes.set_hint(HintId::DisplayInactive, false, 0, 9500);
+        modes.set_hint(HintId::LowPower, true, 0, 9500);
+        let n4 = modes.reconcile(9500, &ceiling, &mut ops);
+        assert_eq!(find_str(&ops[..n4], NodeId::Cpu2WaltHispeedFreq).as_deref(), Some("787200"));
+        assert_eq!(find_str(&ops[..n4], NodeId::Cpu0WaltRtgBoostFreq), None); // remains "0"
+    }
 }

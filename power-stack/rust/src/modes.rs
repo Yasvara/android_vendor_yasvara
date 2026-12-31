@@ -37,6 +37,11 @@ pub enum HintId {
 
 pub const HINT_COUNT: usize = 17;
 
+/// Hard bounds for `CAMERA_LAUNCH` (`/dev/cpu_dma_latency = 1 us` hold) so no
+/// caller can lock out deep CPU C-states indefinitely.
+const DEFAULT_CAMERA_LAUNCH_MS: i32 = 1000;
+const MAX_CAMERA_LAUNCH_MS: i32 = 5000;
+
 /// Compile-time CRC32C hash table for O(1) string-to-`HintId` lookup (e.g. `IPowerExt` or debug).
 const HINT_HASH_TABLE: [(u32, &[u8], HintId); HINT_COUNT] = [
     (crc32c_const(b"INTERACTION"), b"INTERACTION", HintId::Interaction),
@@ -151,9 +156,21 @@ impl ModeEngine {
         {
             return;
         }
+        // Always bound CAMERA_LAUNCH so /dev/cpu_dma_latency = 1 us can never be held indefinitely.
+        let eff_duration_ms = if id == HintId::CameraLaunch {
+            if duration_ms == 0 {
+                DEFAULT_CAMERA_LAUNCH_MS
+            } else if duration_ms > MAX_CAMERA_LAUNCH_MS {
+                MAX_CAMERA_LAUNCH_MS
+            } else {
+                duration_ms
+            }
+        } else {
+            duration_ms
+        };
         self.active_mask |= bit;
-        if duration_ms > 0 {
-            let new_deadline = now_ms.saturating_add(duration_ms as i64);
+        if eff_duration_ms > 0 {
+            let new_deadline = now_ms.saturating_add(eff_duration_ms as i64);
             if new_deadline > self.deadlines_ms[id as usize] {
                 self.deadlines_ms[id as usize] = new_deadline;
             }
@@ -194,18 +211,41 @@ impl ModeEngine {
     ) -> usize {
         self.expire_hints(now_ms);
 
-        let interaction = self.is_active(HintId::Interaction);
-        let launch = self.is_active(HintId::Launch);
+        let display_inactive = self.is_active(HintId::DisplayInactive);
+        let device_idle = self.is_active(HintId::DeviceIdle);
+        let low_power = self.is_active(HintId::LowPower);
+        let screen_off_idle = display_inactive || device_idle;
+
+        let interaction = !screen_off_idle && self.is_active(HintId::Interaction);
+        let launch = !screen_off_idle && self.is_active(HintId::Launch);
         let cam_low = self.is_active(HintId::CameraStreamingLow);
         let cam_mid = self.is_active(HintId::CameraStreamingMid);
         let cam_high = self.is_active(HintId::CameraStreamingHigh);
-        let cam_launch = self.is_active(HintId::CameraLaunch);
+        let cam_launch = !device_idle && self.is_active(HintId::CameraLaunch);
         let cam_any = cam_low || cam_mid || cam_high;
-        let game = self.is_active(HintId::Game) || self.is_active(HintId::GameLoading);
-        let expensive = self.is_active(HintId::ExpensiveRendering);
+        let game = !screen_off_idle
+            && (self.is_active(HintId::Game) || self.is_active(HintId::GameLoading));
+        let expensive = !screen_off_idle && self.is_active(HintId::ExpensiveRendering);
 
-        // Start with defaults for all 38 nodes.
+        // Start with defaults for all 40 nodes.
         let mut desired: [&[u8]; NODE_COUNT] = NODE_DEFAULTS;
+
+        // 0. Screen-off idle (`DISPLAY_INACTIVE` / `DEVICE_IDLE`) and `LOW_POWER`:
+        // suppress spurious UI boosts and relax WALT hispeed_freq & rtg_boost_freq
+        // so background wakeups stay on efficient frequencies and return to C-states quickly.
+        if screen_off_idle && !cam_any && !cam_launch {
+            desired[NodeId::Cpu2WaltHispeedFreq as usize] = b"0";
+            desired[NodeId::Cpu0WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu2WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu7WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu0WaltHispeedLoad as usize] = b"99";
+        } else if low_power && !cam_any && !launch && !interaction && !game {
+            desired[NodeId::Cpu2WaltHispeedFreq as usize] = b"787200";
+            desired[NodeId::Cpu0WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu2WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu7WaltRtgBoostFreq as usize] = b"0";
+            desired[NodeId::Cpu0WaltHispeedLoad as usize] = b"95";
+        }
 
         // 1. Camera streaming modes (LOW < MID < HIGH).
         if cam_any {
@@ -239,13 +279,13 @@ impl ModeEngine {
         if interaction {
             desired[NodeId::Policy0AdaptiveHigh as usize] = b"1785600";
             desired[NodeId::Policy0AdaptiveLow as usize] = b"1516800";
-            desired[NodeId::Policy0AdaptiveLevel1 as usize] = b"748800";
-            desired[NodeId::Policy2AdaptiveHigh as usize] = b"1632000";
-            desired[NodeId::Policy2AdaptiveLow as usize] = b"1286400";
-            desired[NodeId::Policy2AdaptiveLevel1 as usize] = b"1056000";
-            desired[NodeId::Policy5AdaptiveHigh as usize] = b"1728000";
-            desired[NodeId::Policy5AdaptiveLow as usize] = b"1516800";
-            desired[NodeId::Policy5AdaptiveLevel1 as usize] = b"1190400";
+            desired[NodeId::Policy0AdaptiveLevel1 as usize] = b"1190400";
+            desired[NodeId::Policy2AdaptiveHigh as usize] = b"2208000";
+            desired[NodeId::Policy2AdaptiveLow as usize] = b"1824000";
+            desired[NodeId::Policy2AdaptiveLevel1 as usize] = b"1516800";
+            desired[NodeId::Policy5AdaptiveHigh as usize] = b"2208000";
+            desired[NodeId::Policy5AdaptiveLow as usize] = b"1824000";
+            desired[NodeId::Policy5AdaptiveLevel1 as usize] = b"1516800";
             desired[NodeId::WaltSchedBoost as usize] = b"2";
             desired[NodeId::Cpu0CoreCtlMinCpus as usize] = b"2";
             desired[NodeId::WaltBusyHystEnableCpus as usize] = b"252";
@@ -271,10 +311,14 @@ impl ModeEngine {
         }
 
         // 4. GAME / EXPENSIVE_RENDERING: keep WALT responsive without touching cpufreq ceilings!
+        // Spread load across all 7 A720 cores (policy0/2/5) before pushing X4 (policy7)
+        // while keeping daily/idle defaults at 95/85 + policy5 parked for battery efficiency.
         if (game || expensive) && !launch && !interaction {
             desired[NodeId::WaltBusyHystEnableCpus as usize] = b"252";
             desired[NodeId::WaltBusyHystNs as usize] = b"39000000";
             desired[NodeId::Cpu5CoreCtlEnable as usize] = b"0";
+            desired[NodeId::WaltSchedUpmigrate as usize] = b"80 85 95";
+            desired[NodeId::WaltSchedDownmigrate as usize] = b"70 75 85";
         }
 
         // 5. CAMERA_LAUNCH (highest priority transient latency lock).
@@ -285,13 +329,18 @@ impl ModeEngine {
 
         // 5b. Event-driven Hardware MPAM NoC BW dynamic boost (/config/platform_mpam/noc_bw).
         // Idle = gear=1 (low power); UI/scroll/blur/cam = gear=3 (high); launch/game = gear=4 (veryhigh).
-        let fixed_perf = self.is_active(HintId::FixedPerformance);
+        let fixed_perf = !screen_off_idle && self.is_active(HintId::FixedPerformance);
         if launch || cam_launch || game || fixed_perf {
             desired[NodeId::NocBwCpu as usize] = b"gear=4";
             desired[NodeId::NocBwGpu as usize] = b"gear=4";
         } else if interaction || expensive || cam_mid || cam_high {
-            desired[NodeId::NocBwCpu as usize] = b"gear=3";
-            desired[NodeId::NocBwGpu as usize] = b"gear=3";
+            let gear = if low_power && !cam_mid && !cam_high {
+                b"gear=2"
+            } else {
+                b"gear=3"
+            };
+            desired[NodeId::NocBwCpu as usize] = gear;
+            desired[NodeId::NocBwGpu as usize] = gear;
         } else if cam_low {
             desired[NodeId::NocBwCpu as usize] = b"gear=2";
             desired[NodeId::NocBwGpu as usize] = b"gear=2";
