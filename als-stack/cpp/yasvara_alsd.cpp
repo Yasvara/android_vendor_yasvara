@@ -16,6 +16,7 @@
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <log/log.h>
 #include <poll.h>
@@ -48,6 +49,8 @@ using ::aidl::android::hardware::sensors::SensorType;
 constexpr int32_t kSensorTypeAlsRaw = 33171111;   // 0x1fa26a7: xiaomi.sensor.ambientlight.raw
 constexpr int32_t kSensorTypeBackLux = 33171055;  // 0x1fa266f: xiaomi.sensor.back_lux
 constexpr const char *kBacklightPath = "/sys/class/backlight/panel0-backlight/brightness";
+constexpr const char *kActualBacklightPath =
+    "/sys/class/backlight/panel0-backlight/actual_brightness";
 constexpr const char *kCaliJsonPath = "/mnt/vendor/persist/sensors/lightSensorCali.json";
 constexpr const char *kAlsRawSuidType = "ambient_light_raw";
 
@@ -207,19 +210,38 @@ class PersistentQshClient {
 // ============================================================================
 class BacklightReader {
  public:
-  BacklightReader() : fd_(open(kBacklightPath, O_RDONLY | O_CLOEXEC)) {
-    if (fd_ < 0) {
+  BacklightReader()
+      : fd_(open(kBacklightPath, O_RDONLY | O_CLOEXEC)),
+        actual_fd_(open(kActualBacklightPath, O_RDONLY | O_CLOEXEC)) {
+    if (fd_ < 0 || actual_fd_ < 0) {
       last_open_ms_ = MonotonicMs();
     }
   }
   ~BacklightReader() {
     if (fd_ >= 0) close(fd_);
+    if (actual_fd_ >= 0) close(actual_fd_);
   }
 
-  int Fd() {
+  // Arms Linux kernfs `sysfs_notify` on `actual_brightness` (notified by
+  // `backlight_device_set_brightness()` -> `backlight_generate_event()` on both
+  // DRM brightness commits and sysfs writes) by seeking to 0 and reading once so
+  // `of->event` matches `on->event` before entering `poll(..., POLLPRI, -1)`.
+  int ArmNotify() {
     std::lock_guard<std::mutex> lk(mu_);
     TryOpenLocked();
-    return fd_;
+    if (actual_fd_ < 0) return -1;
+    char buf[32];
+    (void)lseek(actual_fd_, 0, SEEK_SET);
+    (void)read(actual_fd_, buf, sizeof(buf));
+    return actual_fd_;
+  }
+
+  void InvalidateNotifyFd() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (actual_fd_ >= 0) {
+      close(actual_fd_);
+      actual_fd_ = -1;
+    }
   }
 
   // Returns brightness DBV (>= 0.0f), or -1.0f if the backlight sysfs node is unavailable.
@@ -236,17 +258,23 @@ class BacklightReader {
 
  private:
   void TryOpenLocked() {
-    if (fd_ >= 0) return;
+    if (fd_ >= 0 && actual_fd_ >= 0) return;
     const uint64_t now = MonotonicMs();
     if (last_open_ms_ != 0 && now >= last_open_ms_ && (now - last_open_ms_) < 2000) {
       return;
     }
     last_open_ms_ = now;
-    fd_ = open(kBacklightPath, O_RDONLY | O_CLOEXEC);
+    if (fd_ < 0) {
+      fd_ = open(kBacklightPath, O_RDONLY | O_CLOEXEC);
+    }
+    if (actual_fd_ < 0) {
+      actual_fd_ = open(kActualBacklightPath, O_RDONLY | O_CLOEXEC);
+    }
   }
 
   std::mutex mu_;
   int fd_ = -1;
+  int actual_fd_ = -1;
   uint64_t last_open_ms_ = 0;
 };
 
@@ -518,44 +546,49 @@ int main() {
       continue;
     }
 
+    // Arm kernfs sysfs_notify on actual_brightness BEFORE reading brightness DBV
+    // so a display-ON transition cannot race between the check and poll(-1).
+    const int notify_fd = bl.ArmNotify();
     const float dbv_now = bl.ReadDbv();
     if (dbv_now < 0.0f || dbv_now > 0.0f) {
       if (cb->ResumeIfPaused()) {
         continue;
       }
-    }
-
-    const uint64_t t0 = MonotonicMs();
-    struct pollfd pfds[2] = {};
-    nfds_t nfds = 0;
-    if (g_wake_pipe[0] >= 0) {
-      pfds[nfds++] = {g_wake_pipe[0], POLLIN, 0};
-    }
-    const int bl_fd = bl.Fd();
-    if (bl_fd >= 0) {
-      pfds[nfds++] = {bl_fd, POLLPRI, 0};
-    }
-    if (nfds > 0) {
-      (void)poll(pfds, nfds, 500);
-      if (g_wake_pipe[0] >= 0 && (pfds[0].revents & POLLIN)) {
+      // Transient Binder failure resuming sensor while screen is ON; back off briefly.
+      if (g_wake_pipe[0] >= 0) {
+        struct pollfd pfd = {g_wake_pipe[0], POLLIN, 0};
+        (void)poll(&pfd, 1, 200);
         DrainWakePipe();
+      } else {
+        usleep(200 * 1000);
       }
-    } else {
-      usleep(500 * 1000);
-    }
-
-    if (!g_running.load(std::memory_order_acquire)) break;
-
-    const float dbv_after = bl.ReadDbv();
-    if (dbv_after < 0.0f || dbv_after > 0.0f) {
-      cb->ResumeIfPaused();
       continue;
     }
 
-    // Guard against sysfs drivers where POLLPRI/POLLERR returns immediately without blocking
-    const uint64_t elapsed = MonotonicMs() - t0;
-    if (elapsed < 100) {
-      usleep(static_cast<useconds_t>((500 - elapsed) * 1000));
+    struct pollfd pfds[2] = {};
+    nfds_t nfds = 0;
+    int wake_idx = -1;
+    int notify_idx = -1;
+    if (g_wake_pipe[0] >= 0) {
+      wake_idx = static_cast<int>(nfds);
+      pfds[nfds++] = {g_wake_pipe[0], POLLIN, 0};
+    }
+    if (notify_fd >= 0) {
+      notify_idx = static_cast<int>(nfds);
+      pfds[nfds++] = {notify_fd, POLLPRI, 0};
+    }
+    if (nfds > 0) {
+      // Event-driven infinite wait (0 Hz idle polling while display is OFF).
+      const int rc = poll(pfds, nfds, -1);
+      if (rc < 0 && errno == EINTR) continue;
+      if (wake_idx >= 0 && (pfds[wake_idx].revents & POLLIN)) {
+        DrainWakePipe();
+      }
+      if (notify_idx >= 0 && (pfds[notify_idx].revents & POLLNVAL)) {
+        bl.InvalidateNotifyFd();
+      }
+    } else {
+      pause();
     }
   }
 
