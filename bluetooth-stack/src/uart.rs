@@ -134,14 +134,20 @@ impl UartPort {
         if self.clock_voted_on {
             return Ok(());
         }
-        // SAFETY: `TIOCPMGET` takes 0 arg.
-        let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), MSM_GENI_SERIAL_TIOCPMGET, 0usize) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            // Some kernels return ENOTTY on non-GENI PTYs; only fail on real errors.
-            if err.raw_os_error() != Some(libc::ENOTTY) {
-                return Err(err);
+        loop {
+            // SAFETY: `TIOCPMGET` takes 0 arg.
+            let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), MSM_GENI_SERIAL_TIOCPMGET, 0usize) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                // Some kernels return ENOTTY on non-GENI PTYs; only fail on real errors.
+                if err.raw_os_error() != Some(libc::ENOTTY) {
+                    return Err(err);
+                }
             }
+            break;
         }
         self.clock_voted_on = true;
         Ok(())
@@ -149,17 +155,54 @@ impl UartPort {
 
     /// Votes Qualcomm GENI serial clock OFF (`MSM_GENI_SERIAL_TIOCPMPUT = 0x54EE`).
     /// Idempotent to prevent underflowing kernel `pm_runtime` refcounts.
+    ///
+    /// Keeps `clock_voted_on = true` on transient errors (`EAGAIN`/`EINTR`) so
+    /// callers, shutdown cleanup, and `Drop` retry instead of leaking kernel
+    /// `ioctl_count` / `runtime_usage`.
     pub fn vote_clock_off(&mut self) -> io::Result<()> {
         if !self.clock_voted_on {
             return Ok(());
         }
         // SAFETY: `TIOCPMPUT` takes 0 arg.
         let rc = unsafe { libc::ioctl(self.fd.as_raw_fd(), MSM_GENI_SERIAL_TIOCPMPUT, 0usize) };
-        self.clock_voted_on = false;
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::ENOTTY) {
-                return Err(err);
+        if rc == 0 {
+            self.clock_voted_on = false;
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENOTTY) => {
+                self.clock_voted_on = false;
+                Ok(())
+            }
+            // Kernel returns -EPERM when RPM is already suspended/disabled or ioctl_count == 0.
+            Some(libc::EPERM) => {
+                self.clock_voted_on = false;
+                Err(err)
+            }
+            _ => Err(err),
+        }
+    }
+
+    /// Retries `vote_clock_off()` briefly on transient `EAGAIN`/`EINTR` (e.g., while
+    /// GENI UART waits for an in-flight transfer to drain during teardown).
+    pub fn vote_clock_off_with_retry(
+        &mut self,
+        max_attempts: usize,
+        delay: Duration,
+    ) -> io::Result<()> {
+        let attempts = max_attempts.max(1);
+        for attempt in 0..attempts {
+            match self.vote_clock_off() {
+                Ok(()) => return Ok(()),
+                Err(e)
+                    if (e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::Interrupted)
+                        && attempt + 1 < attempts =>
+                {
+                    std::thread::sleep(delay);
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
@@ -428,6 +471,8 @@ impl UartPort {
 
 impl Drop for UartPort {
     fn drop(&mut self) {
-        let _ = self.vote_clock_off();
+        if self.clock_voted_on {
+            let _ = self.vote_clock_off_with_retry(5, Duration::from_millis(10));
+        }
     }
 }

@@ -11,7 +11,7 @@
 //!   - WACK retransmit: `10 ms`, max `776` (`0x308`) retries (`SocRxDWakeup` every 10th retry if enabled)
 //!   - UART clock vote-off debounce: `100 ms`
 //!   - Spurious RX wake watchdog: `3000 ms`
-//!   - Wakelock delayed release: `150 ms` (`persist.vendor.bluetooth.rx_delay` default)
+//!   - Wakelock delayed release: `500 ms` (`persist.vendor.bluetooth.rx_delay` default)
 //!   - Clean teardown RX `SLEEP_IND` wait: `1000 ms`
 
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, Ordering};
@@ -24,7 +24,7 @@ pub const MAX_WACK_RETRIES: u16 = 0x0308; // 776 retries (~7.76 s)
 pub const RXD_WAKEUP_RETRY_STRIDE: u16 = 10;
 pub const VOTE_OFF_DELAY_MS: u64 = 100;
 pub const SPURIOUS_WAKE_TIMEOUT_MS: u64 = 3000;
-pub const DEFAULT_WAKELOCK_RELEASE_DELAY_MS: u64 = 150;
+pub const DEFAULT_WAKELOCK_RELEASE_DELAY_MS: u64 = 500;
 pub const CLOSE_SLEEP_IND_WAIT_MS: u64 = 1000;
 
 /// Host TX power state.
@@ -79,7 +79,7 @@ pub struct IbsActions {
     pub disarm_vote_off_timer: bool,
     /// Acquire kernel sysfs wakelock `"hal_bluetooth_lock"`.
     pub acquire_wakelock: bool,
-    /// Arm delayed wakelock release timer (150 ms default).
+    /// Arm delayed wakelock release timer (500 ms default).
     pub arm_wakelock_release_timer: bool,
     /// Disarm delayed wakelock release timer.
     pub disarm_wakelock_release_timer: bool,

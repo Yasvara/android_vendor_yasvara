@@ -70,6 +70,7 @@ const FMD_CMD_TIMEOUT: Duration = Duration::from_millis(2000);
 const TX_RING_FULL_TIMEOUT: Duration = Duration::from_millis(200);
 const UART_RX_CHUNK_BYTES: usize = 2048;
 const CLOSE_SLEEP_WAIT_CAP_MS: u64 = 200;
+const VOTE_OFF_RETRY_MS: u64 = 50;
 
 // Epoll event tokens (low integers, zero heap pointers).
 const TOK_UART: u64 = 1;
@@ -388,29 +389,37 @@ impl BluetoothTransport {
             let target_bps = info.baud_bps;
             let wakelock_delay_ms = cfg.wakelock_delay_ms;
 
-            thread::Builder::new()
-                .name("bt_uart_epoll".into())
-                .spawn(move || {
-                    run_uart_epoll_loop(UartLoopCtx {
-                        uart,
-                        tx_ring,
-                        rx_ring,
-                        tx_evt_fd: tx_evt_io,
-                        stop_evt_fd: stop_evt_io,
-                        rx_evt_fd: rx_evt_io,
-                        ibs,
-                        ssr_triggered,
-                        internal_cmd_waiter,
-                        internal_cmd_opcode,
-                        sleep_waiter,
-                        force_sleep_flag,
-                        wakelock,
-                        receiver,
-                        stats,
-                        target_bps,
-                        wakelock_delay_ms,
-                    });
-                })?
+            thread::Builder::new().name("bt_uart_epoll".into()).spawn(move || {
+                run_uart_epoll_loop(UartLoopCtx {
+                    uart,
+                    tx_ring,
+                    rx_ring,
+                    tx_evt_fd: tx_evt_io,
+                    stop_evt_fd: stop_evt_io,
+                    rx_evt_fd: rx_evt_io,
+                    ibs,
+                    ssr_triggered,
+                    internal_cmd_waiter,
+                    internal_cmd_opcode,
+                    sleep_waiter,
+                    force_sleep_flag,
+                    wakelock,
+                    receiver,
+                    stats,
+                    target_bps,
+                    wakelock_delay_ms,
+                });
+            })
+        };
+        let io_thread = match io_thread {
+            Ok(handle) => handle,
+            Err(e) => {
+                signal_eventfd(rx_stop_eventfd.as_raw_fd());
+                let _ = rx_thread.join();
+                let _ = btpower.set_power(false, false);
+                wakelock.release();
+                return Err(e);
+            }
         };
 
         Ok(Self {
@@ -1268,11 +1277,43 @@ struct EpollTimers {
     wakelock: OwnedFd,
 }
 
+/// Zero-allocation bounded FIFO queue for IBS bytes deferred while mid-H4 TX frame.
+#[derive(Default)]
+struct PendingIbsQueue {
+    buf: [u8; 8],
+    head: usize,
+    len: usize,
+}
+
+impl PendingIbsQueue {
+    #[inline]
+    fn push(&mut self, byte: u8) {
+        if self.len < self.buf.len() {
+            let idx = (self.head + self.len) % self.buf.len();
+            self.buf[idx] = byte;
+            self.len += 1;
+        } else {
+            warn!("Pending IBS TX queue full; dropping deferred byte 0x{byte:02x}");
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let byte = self.buf[self.head];
+        self.head = (self.head + 1) % self.buf.len();
+        self.len -= 1;
+        Some(byte)
+    }
+}
+
 /// Sink passed into `H4Parser::feed` during UART RX bursts (strictly zero-alloc).
 struct EpollRxSink<'a> {
     ctx: &'a mut UartLoopCtx,
     timers: &'a EpollTimers,
-    pending_ibs_tx: &'a mut Option<u8>,
+    pending_ibs_tx: &'a mut PendingIbsQueue,
     tx_mid_frame: bool,
     need_tx_drain: bool,
     fatal_ssr: bool,
@@ -1383,7 +1424,7 @@ fn execute_ibs_actions(
     actions: IbsActions,
     ctx: &mut UartLoopCtx,
     timers: &EpollTimers,
-    pending_ibs_tx: &mut Option<u8>,
+    pending_ibs_tx: &mut PendingIbsQueue,
     tx_mid_frame: bool,
 ) -> IbsExecOutcome {
     let mut outcome = IbsExecOutcome { tx_ready: actions.tx_ready_to_drain, ssr: false };
@@ -1409,7 +1450,10 @@ fn execute_ibs_actions(
     }
     if actions.vote_clock_on {
         if let Err(e) = ctx.uart.vote_clock_on() {
-            error!("UART TIOCPMGET failed: {e}");
+            error!("UART TIOCPMGET failed: {e}; aborting IBS UART I/O and triggering SSR");
+            outcome.tx_ready = false;
+            outcome.ssr = true;
+            return outcome;
         }
     }
     if actions.trigger_rxd_wakeup {
@@ -1430,8 +1474,8 @@ fn execute_ibs_actions(
             _ => {}
         }
         if tx_mid_frame {
-            // Never inject an IBS byte mid-H4 frame; flush it immediately at frame boundary!
-            *pending_ibs_tx = Some(byte);
+            // Never inject an IBS byte mid-H4 frame; flush it cleanly at frame boundary!
+            pending_ibs_tx.push(byte);
         } else if let Err(e) = ctx.uart.write_all_timeout(&[byte], Duration::from_millis(50)) {
             error!("Failed writing IBS byte 0x{byte:02x}: {e}");
             outcome.ssr = true;
@@ -1560,7 +1604,7 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
     let mut rx_buf = [0u8; UART_RX_CHUNK_BYTES];
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
     let mut tx_offset: usize = 0;
-    let mut pending_ibs_tx: Option<u8> = None;
+    let mut pending_ibs_tx = PendingIbsQueue::default();
 
     'event_loop: loop {
         // SAFETY: `events` is a valid writable array of 16 `epoll_event`s.
@@ -1705,7 +1749,14 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
                     drain_u64_fd(timers.vote_off.as_raw_fd());
                     if ctx.ibs.clock_votes() == 0 {
                         if let Err(e) = ctx.uart.vote_clock_off() {
-                            warn!("UART TIOCPMPUT failed: {e}");
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::Interrupted
+                            {
+                                debug!("UART TIOCPMPUT deferred ({e}); re-arming vote_off timer");
+                                arm_timerfd_oneshot(timers.vote_off.as_raw_fd(), VOTE_OFF_RETRY_MS);
+                            } else {
+                                warn!("UART TIOCPMPUT failed: {e}");
+                            }
                         }
                     }
                 }
@@ -1783,8 +1834,8 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
                             unsafe { ctx.tx_ring.advance_head() };
                             ctx.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
 
-                            // Flush any deferred IBS control byte cleanly at frame boundary.
-                            if let Some(ibs_b) = pending_ibs_tx.take() {
+                            // Flush any deferred IBS control bytes cleanly at frame boundary.
+                            while let Some(ibs_b) = pending_ibs_tx.pop() {
                                 if let Err(e) =
                                     ctx.uart.write_all_timeout(&[ibs_b], Duration::from_millis(50))
                                 {
@@ -1792,6 +1843,9 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
                                     ssr_hit = true;
                                     break;
                                 }
+                            }
+                            if ssr_hit {
+                                break;
                             }
                         } else {
                             need_epoll_out = true;
@@ -1846,8 +1900,14 @@ fn trigger_ssr(ctx: &UartLoopCtx, hw_error_code: u8) {
 }
 
 fn cleanup_uart_on_exit(ctx: &mut UartLoopCtx) {
-    ctx.uart.reset_to_boot_baud();
-    let _ = ctx.uart.vote_clock_off();
+    if let Err(e) = ctx.uart.vote_clock_on() {
+        warn!("cleanup_uart_on_exit: UART TIOCPMGET failed: {e}");
+    } else {
+        ctx.uart.reset_to_boot_baud();
+    }
+    if let Err(e) = ctx.uart.vote_clock_off_with_retry(5, Duration::from_millis(20)) {
+        warn!("cleanup_uart_on_exit: UART TIOCPMPUT failed: {e}");
+    }
     ctx.wakelock.release();
 }
 
