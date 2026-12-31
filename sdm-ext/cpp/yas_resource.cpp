@@ -157,19 +157,14 @@ inline bool IsUbwcFormat(sdm::LayerBufferFormat fmt) {
 }
 
 inline bool IsHighBitDepthFormat(sdm::LayerBufferFormat fmt) {
+  // Formats requiring a high-bit-depth / floating-point / 10-bit YUV SSPP color pipeline.
+  // Pure SDR 10-bit UNORM RGB (RGBA1010102/RGBX1010102, linear or UBWC) is natively fetched
+  // into SM8735's 10-bit LayerMixer without 3D-LUT when primaries/transfer match blend_cs
+  // (HDR, wide-gamut mismatch, extended range, dimming, and color_transform are checked
+  // separately by classify_color_pipeline).
   switch (fmt) {
     case sdm::kFormatRGBA16161616F:
     case sdm::kFormatRGBA16161616FUbwc:
-    case sdm::kFormatRGBA1010102:
-    case sdm::kFormatARGB2101010:
-    case sdm::kFormatRGBX1010102:
-    case sdm::kFormatXRGB2101010:
-    case sdm::kFormatBGRA1010102:
-    case sdm::kFormatABGR2101010:
-    case sdm::kFormatBGRX1010102:
-    case sdm::kFormatXBGR2101010:
-    case sdm::kFormatRGBA1010102Ubwc:
-    case sdm::kFormatRGBX1010102Ubwc:
     case sdm::kFormatYCbCr420TP10Ubwc:
     case sdm::kFormatYCbCr420P010:
     case sdm::kFormatYCbCr420P010Ubwc:
