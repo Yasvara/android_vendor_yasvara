@@ -253,6 +253,7 @@ public final class AppVisibilityPolicyTest {
         testShopeeSeaBankRealWorldScenario();
         testDuckDetectorRealWorldScenario();
         testShopeeRiskCacheResetFilesystem();
+        testZimperiumRiskCacheResetFilesystem();
 
         // 5. Performance benchmarks (must stay sub-50ns even with 300 global + 32 per-app rules).
         AppVisibilityPolicy.install(empty);
@@ -664,6 +665,57 @@ public final class AppVisibilityPolicyTest {
             check("riskReset(stealth): zero 'yasvara' filenames inside app data dir", !hasYasvaraFilename);
         } catch (IOException e) {
             check("riskReset: unexpected IOException: " + e, false);
+        } finally {
+            if (tmp != null) {
+                deleteTree(tmp.toFile());
+            }
+        }
+    }
+
+    /**
+     * Verifies Zimperium / zDefend local threat-model & SDK cache purge (e.g. OCTO Mobile
+     * {@code *zthm.dat}, {@code zimperium*}, {@code zdefend*}) works for any app while keeping
+     * banking login/session files and databases intact.
+     */
+    private static void testZimperiumRiskCacheResetFilesystem() {
+        Path tmp = null;
+        try {
+            tmp = Files.createTempDirectory("tabir-zimperium-dfp-test-");
+            File ce = tmp.resolve("data_user_0/id.co.cimbniaga.mobile.android").toFile();
+            File zthm = new File(ce, "files/KNOV3PNJNNGKVDX3D3FSECLCRSAY4HNQzthm.dat");
+            File zdefendFile = new File(ce, "files/zdefend_state.bin");
+            File zimperiumPrefs = new File(ce, "shared_prefs/com.zimperium.zdefend.xml");
+            File zimperiumDb = new File(ce, "databases/zimperium_events.db");
+            File zimperiumMmkv = new File(ce, "files/mmkv/zdefend_cache");
+            File loginPrefs = new File(ce, "shared_prefs/octo_user_session.xml");
+            File appTokenFile = new File(ce, "files/7T6Y2JTTSXCNTOGSYUYGDX73MOMF437M");
+            File appDb = new File(ce, "databases/octo_accounts.db");
+
+            writeText(zthm, "stale_zimperium_threat_model");
+            writeText(zdefendFile, "stale_zdefend_state");
+            writeText(zimperiumPrefs, "<map/>");
+            writeText(zimperiumDb, "sqlite");
+            writeText(zimperiumMmkv, "mmkv");
+            writeText(loginPrefs, "<map><string name=\"session\">KEEP_OCTO_LOGIN</string></map>");
+            writeText(appTokenFile, "opaque_file_untouched");
+            writeText(appDb, "KEEP_ACCOUNTS");
+
+            String raw = YasvaraRiskCacheReset.mergePackageEpoch(
+                    null, "id.co.cimbniaga.mobile.android", 1_760_000_001_000L);
+            boolean ran = YasvaraRiskCacheReset.applyIfNeeded(
+                    ce, null, "id.co.cimbniaga.mobile.android", raw, 5151);
+
+            check("riskReset(zimperium): executed for OCTO Mobile", ran);
+            check("riskReset(zimperium): purged *zthm.dat, zdefend, zimperium files/prefs/db/mmkv",
+                    !zthm.exists() && !zdefendFile.exists()
+                    && !zimperiumPrefs.exists() && !zimperiumDb.exists()
+                    && !zimperiumMmkv.exists());
+            check("riskReset(zimperium): preserved OCTO login prefs, DB, and opaque files",
+                    readText(loginPrefs).contains("KEEP_OCTO_LOGIN")
+                    && "opaque_file_untouched".equals(readText(appTokenFile))
+                    && "KEEP_ACCOUNTS".equals(readText(appDb)));
+        } catch (IOException e) {
+            check("riskReset(zimperium): unexpected IOException: " + e, false);
         } finally {
             if (tmp != null) {
                 deleteTree(tmp.toFile());

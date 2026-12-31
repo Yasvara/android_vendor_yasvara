@@ -91,8 +91,34 @@ pub const PKG_RKPD: &str = "com.android.rkpdapp";
 /// Always-covered attestation target packages (fast-path in RAM inside `keystore2`).
 pub const BASE_ATTEST_TARGETS: &[&str] = &[PKG_GMS, PKG_GSF, PKG_VENDING, PKG_LARAS];
 
-/// Default seed target list shown in Laras and used when `yasvara_trickystore_targets` is empty.
-pub const DEFAULT_TRICKY_TARGETS: &[&str] = &[PKG_GMS, PKG_VENDING, PKG_WALLET];
+/// Default seed target list (SSOT for clean install, uninstall->reinstall, keystore2, and Laras).
+pub const DEFAULT_TRICKY_TARGETS: &[&str] = &[
+    PKG_GMS,
+    PKG_VENDING,
+    PKG_WALLET,
+    // Indonesian & regional banking, wallet, and e-commerce apps that verify Key Attestation
+    "id.bmri.livin",
+    "id.co.bri.brimo",
+    "id.co.cimbniaga.mobile.android",
+    "id.co.bankbkemobile.digitalbank",
+    "com.bca",
+    "id.co.bca.blu",
+    "src.com.bni",
+    "com.jago.digitalBanking",
+    "com.btpn.dc",
+    "com.shopee.id",
+    "com.tokopedia.tkpd",
+    "id.dana",
+    "ovo.id",
+    "com.telkom.mwallet",
+    "com.gojek.app",
+    "com.grabtaxi.passenger",
+    // International payment & banking apps
+    "com.google.android.apps.nbu.paisa.user",
+    "com.paypal.android.p2pmobile",
+    "com.revolut.revolut",
+    "com.transferwise.android",
+];
 
 /// PIF collector packages (receive full PIF profile in Java + Bionic + Keystore2).
 pub const PIF_COLLECTOR_PACKAGES: &[&str] = &[PKG_GMS, PKG_GSF, PKG_VENDING];
