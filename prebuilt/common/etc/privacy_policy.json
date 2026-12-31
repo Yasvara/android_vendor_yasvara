@@ -195,7 +195,9 @@
     "quake-pa.googleapis.com",
     "spot-pa.googleapis.com",
     "footprints-pa.googleapis.com",
-    "ogads-pa.googleapis.com"
+    "ogads-pa.googleapis.com",
+    ".zimperium.com",
+    ".zgateway.net"
   ],
   "phenotype_overrides": {
     "allowlist_core": [

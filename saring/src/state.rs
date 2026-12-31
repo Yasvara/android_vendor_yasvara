@@ -195,12 +195,71 @@ impl RingLog {
     }
 }
 
+#[derive(Default)]
+struct PrivacyHosts {
+    exact: Vec<u64>,
+    suffixes: Vec<u64>,
+}
+
+impl PrivacyHosts {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.exact.is_empty() && self.suffixes.is_empty()
+    }
+
+    #[inline]
+    fn insert_raw(&mut self, raw: &[u8]) {
+        let mut s = raw;
+        let is_suffix = s.starts_with(b".");
+        while s.starts_with(b".") {
+            s = &s[1..];
+        }
+        while s.ends_with(b".") {
+            s = &s[..s.len() - 1];
+        }
+        if let Some(k) = crate::key(s) {
+            if is_suffix {
+                self.suffixes.push(k);
+            } else {
+                self.exact.push(k);
+            }
+        }
+    }
+
+    fn finalize(&mut self) {
+        self.exact.sort_unstable();
+        self.exact.dedup();
+        self.suffixes.sort_unstable();
+        self.suffixes.dedup();
+    }
+
+    #[inline]
+    fn matches(&self, name: &[u8]) -> bool {
+        let mut k = [0u64; crate::MAX_LEVELS];
+        let (n, whole) = crate::keys(name, &mut k);
+        if n == 0 {
+            return false;
+        }
+        if whole && !self.exact.is_empty() && self.exact.binary_search(&k[n - 1]).is_ok() {
+            return true;
+        }
+        if !self.suffixes.is_empty() {
+            for &hash in &k[..n] {
+                if self.suffixes.binary_search(&hash).is_ok() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
 struct Config {
     table: Option<Arc<MmapTable>>,
     enabled: bool,
     exempt: Vec<u32>,
     blocked_apps: Vec<u32>,
-    privacy_hosts: Vec<Vec<u8>>,
+    privacy_hosts: PrivacyHosts,
 }
 
 struct Upload {
@@ -255,7 +314,7 @@ impl Controller {
                 enabled: false,
                 exempt: Vec::new(),
                 blocked_apps: Vec::new(),
-                privacy_hosts: Vec::new(),
+                privacy_hosts: PrivacyHosts::default(),
             }),
             log: Mutex::new(RingLog::default()),
             upload: Mutex::new(Upload { file: None, written: 0 }),
@@ -278,8 +337,8 @@ impl Controller {
         self.has_privacy_hosts.store(!cfg.privacy_hosts.is_empty(), Ordering::Release);
     }
 
-    fn load_privacy_hosts() -> Vec<Vec<u8>> {
-        let mut out: Vec<Vec<u8>> = Vec::new();
+    fn load_privacy_hosts() -> PrivacyHosts {
+        let mut out = PrivacyHosts::default();
         if let Ok(text) = fs::read_to_string(PRIVACY_POLICY_PATH) {
             // Respect top-level `"enabled": false` if present.
             let disabled = text
@@ -298,17 +357,7 @@ impl Controller {
                                 let Some(q2) = bytes.iter().position(|&b| b == b'"') else {
                                     break;
                                 };
-                                let host = &bytes[..q2];
-                                if !host.is_empty() && host.len() <= 253 {
-                                    let mut norm: Vec<u8> =
-                                        host.iter().map(|b| b.to_ascii_lowercase()).collect();
-                                    while norm.last() == Some(&b'.') {
-                                        norm.pop();
-                                    }
-                                    if !norm.is_empty() {
-                                        out.push(norm);
-                                    }
-                                }
+                                out.insert_raw(&bytes[..q2]);
                                 bytes = &bytes[q2 + 1..];
                             }
                         }
@@ -322,35 +371,16 @@ impl Controller {
                 if s.is_empty() || s.starts_with('#') || s.len() > 253 {
                     continue;
                 }
-                let mut norm: Vec<u8> = s.bytes().map(|b| b.to_ascii_lowercase()).collect();
-                while norm.last() == Some(&b'.') {
-                    norm.pop();
-                }
-                if !norm.is_empty() {
-                    out.push(norm);
-                }
+                out.insert_raw(s.as_bytes());
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        out.finalize();
         out
     }
 
     #[inline]
-    fn is_privacy_host(hosts: &[Vec<u8>], name: &[u8]) -> bool {
-        let mut trimmed = name;
-        while trimmed.last() == Some(&b'.') {
-            trimmed = &trimmed[..trimmed.len() - 1];
-        }
-        if trimmed.is_empty() || trimmed.len() > 253 {
-            return false;
-        }
-        let mut buf = [0u8; 255];
-        for (dst, &src) in buf.iter_mut().zip(trimmed.iter()) {
-            *dst = src.to_ascii_lowercase();
-        }
-        let key = &buf[..trimmed.len()];
-        hosts.binary_search_by(|h| h.as_slice().cmp(key)).is_ok()
+    fn is_privacy_host(hosts: &PrivacyHosts, name: &[u8]) -> bool {
+        hosts.matches(name)
     }
 
     fn save_state(&self, cfg: &Config) {
