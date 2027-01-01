@@ -197,7 +197,12 @@
     "footprints-pa.googleapis.com",
     "ogads-pa.googleapis.com",
     ".zimperium.com",
-    ".zgateway.net"
+    ".zgateway.net",
+    "verifier.android.google.com"
+  ],
+  "silent_install_block_packages": [
+    "com.google.android.verifier",
+    "com.google.android.safetycore"
   ],
   "phenotype_overrides": {
     "allowlist_core": [
