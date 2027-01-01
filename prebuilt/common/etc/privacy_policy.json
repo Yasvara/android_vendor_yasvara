@@ -198,7 +198,18 @@
     "ogads-pa.googleapis.com",
     ".zimperium.com",
     ".zgateway.net",
-    "verifier.android.google.com"
+    "verifier.android.google.com",
+    "playlog.googleapis.com",
+    "clientservices.googleapis.com",
+    "optimizationguide-pa.googleapis.com",
+    "crash2.googleapis.com",
+    "csi.gstatic.com",
+    "fundingchoicesmessages.google.com",
+    "www.googleadservices.com",
+    "www.googletagmanager.com",
+    "grow-pa.googleapis.com",
+    "westworld-pa.googleapis.com",
+    "eastworld-pa.googleapis.com"
   ],
   "silent_install_block_packages": [
     "com.google.android.verifier",
