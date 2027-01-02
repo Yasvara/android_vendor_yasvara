@@ -1,0 +1,66 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 lazy AIDL replacement for `vendor.qti.media.c2@1.0-service`.
+//
+// Converts Qualcomm's always-on 42.6 MB RSS video Codec2 HAL daemon into an on-demand
+// lazy AIDL service (`android.hardware.media.c2.IComponentStore/default`) backed by a
+// `#![no_std]` AArch64 NEON-128 + HW CRC32C + LSE atomic Rust core (0 SVE/SVE2).
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_c2video_lazy_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    crate_name: "yasvara_c2video_lazy",
+    srcs: ["rust/src/lib.rs"],
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+    ],
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_c2video_lazy_test",
+    crate_name: "yasvara_c2video_lazy",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_binary {
+    name: "vendor.qti.media.c2-service_yasvara",
+    stem: "vendor.qti.media.c2@1.0-service",
+    overrides: ["vendor.qti.media.c2@1.0-service"],
+    vendor: true,
+    relative_install_path: "hw",
+    compile_multilib: "64",
+    cpp_std: "c++20",
+    defaults: [
+        "libcodec2-aidl-defaults",
+        "yasvara_hw_cc_defaults",
+    ],
+    cflags: [
+        "-Wno-unused-parameter",
+    ],
+    init_rc: [
+        "vendor.qti.media.c2-service.rc",
+    ],
+    srcs: [
+        "c2video_lazy_service.cpp",
+    ],
+    static_libs: [
+        "libyasvara_c2video_lazy_rs",
+    ],
+    shared_libs: [
+        "libavservices_minijail",
+        "libbinder_ndk",
+    ],
+}

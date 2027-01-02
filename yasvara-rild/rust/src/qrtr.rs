@@ -7,6 +7,14 @@
 
 use alloc::vec::Vec;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicI32, Ordering};
+
+/// Linux `EFD_NONBLOCK` (`O_NONBLOCK` = `0o4000` on x86_64 and aarch64).
+const EFD_NONBLOCK: i32 = 0o000_4000;
+/// Linux `EFD_CLOEXEC` (`O_CLOEXEC` = `0o2000000` on x86_64 and aarch64).
+const EFD_CLOEXEC: i32 = 0o200_0000;
+
+static POLL_WAKE_EFD: AtomicI32 = AtomicI32::new(-1);
 
 /// Linux address family for Qualcomm IPC Router (`AF_QIPCRTR`).
 pub const AF_QIPCRTR: i32 = 42;
@@ -282,6 +290,52 @@ extern "C" {
     ) -> isize;
     fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     fn close(fd: i32) -> i32;
+    fn eventfd(initval: u32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut core::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+}
+
+/// Lazily initializes and returns the process-wide `eventfd` used to wake
+/// [`yasvara_rild_poll_once`] immediately on indication enqueue, FD changes, or shutdown.
+pub fn poll_wake_fd() -> i32 {
+    let cur = POLL_WAKE_EFD.load(Ordering::Acquire);
+    if cur >= 0 {
+        return cur;
+    }
+    let fd = unsafe { eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC) };
+    if fd < 0 {
+        return -1;
+    }
+    match POLL_WAKE_EFD.compare_exchange(-1, fd, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => fd,
+        Err(existing) => {
+            unsafe {
+                close(fd);
+            }
+            existing
+        }
+    }
+}
+
+/// Non-blocking wakeup signal for [`poll_wake_fd`]. Safe to call from any thread
+/// (including while holding `RUNTIME.lock()`).
+#[inline]
+pub fn signal_poll_wake() {
+    let fd = POLL_WAKE_EFD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let val = 1u64.to_ne_bytes();
+        let _ = unsafe { write(fd, val.as_ptr().cast::<core::ffi::c_void>(), val.len()) };
+    }
+}
+
+/// Drains the accumulated counter from [`poll_wake_fd`] after `poll(2)` reports it readable.
+#[inline]
+pub fn drain_poll_wake() {
+    let fd = POLL_WAKE_EFD.load(Ordering::Acquire);
+    if fd >= 0 {
+        let mut buf = [0u8; 8];
+        let _ = unsafe { read(fd, buf.as_mut_ptr().cast::<core::ffi::c_void>(), buf.len()) };
+    }
 }
 
 #[cfg(target_os = "android")]

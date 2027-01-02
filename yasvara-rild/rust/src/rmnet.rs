@@ -1535,9 +1535,16 @@ impl NetlinkRmnet {
     /// - Default bulk pipe: `{16384B, 32 pkt, 400 us}` (cuts UL tail jitter vs 1 ms default
     ///   while preserving full 32-pkt/16KB aggregation on sustained 5G uploads).
     /// - Hardware LL pipe (`state_id = 1`, `epid=5`): `{0, 1 pkt, 100 us}` (immediate flush).
-    fn apply_default_ul_agg_params(&mut self, ifindex: u32, parent_ifindex: u32) {
+    fn apply_default_ul_agg_params(
+        &mut self,
+        ifindex: u32,
+        parent_ifindex: u32,
+        ll_enabled: bool,
+    ) {
         let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 16384, 32, 0, 400_000, None);
-        let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 0, 1, 0, 100_000, Some(1));
+        if ll_enabled {
+            let _ = self.set_ul_agg_params(ifindex, parent_ifindex, 0, 1, 0, 100_000, Some(1));
+        }
     }
 
     /// Installs idempotent `clsact` egress `u32` + `skbedit priority 0x9B6D0306` rules on
@@ -1548,6 +1555,7 @@ impl NetlinkRmnet {
     /// - DNS (UDP/TCP 53) & DNS-over-TLS (TCP 853)
     /// - VoIP / Gaming / Real-Time Interactive DSCP (`CS5`/`VA`/`EF` and `CS4`)
     /// - Small TCP control / pure ACK packets (`< 64 B`, preventing ACK starvation under load)
+    /// - Small UDP interactive / gaming / VoIP / QUIC-ACK packets (`< 256 B`, e.g. MLBB Speed Mode)
     ///
     /// Returns the number of filters successfully installed (best-effort, non-fatal).
     pub fn install_ll_egress_steering(&mut self, ifindex: u32) -> usize {
@@ -1600,6 +1608,11 @@ impl NetlinkRmnet {
                 TcU32Key { mask_be: 0xFF00_FFC0, val_be: 0x4500_0000, off: 0 },
                 TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0006_0000, off: 8 },
             ],
+            // Small UDP interactive / gaming / VoIP / QUIC ACK (IHL == 5, tot_len < 256, proto == 17)
+            &[
+                TcU32Key { mask_be: 0xFF00_FF00, val_be: 0x4500_0000, off: 0 },
+                TcU32Key { mask_be: 0x00FF_0000, val_be: 0x0011_0000, off: 8 },
+            ],
         ];
         const V6_RULES: &[&[TcU32Key]] = &[
             // ICMPv6 (next_hdr == 58)
@@ -1620,6 +1633,8 @@ impl NetlinkRmnet {
             &[TcU32Key { mask_be: 0x0FC0_0000, val_be: 0x0800_0000, off: 0 }],
             // Small TCP control / pure ACK (payload_len < 64 && next_hdr == 6)
             &[TcU32Key { mask_be: 0xFFC0_FF00, val_be: 0x0000_0600, off: 4 }],
+            // Small UDP interactive / gaming / VoIP / QUIC ACK (payload_len < 256 && next_hdr == 17)
+            &[TcU32Key { mask_be: 0xFF00_FF00, val_be: 0x0000_1100, off: 4 }],
         ];
 
         let mut installed = 0usize;
@@ -1762,7 +1777,7 @@ impl NetlinkRmnet {
             }
 
             if let Some(idx) = iface_index(ifname) {
-                self.apply_default_ul_agg_params(idx, parent_ifindex);
+                self.apply_default_ul_agg_params(idx, parent_ifindex, false);
                 indices[slot] = idx;
             }
         }
@@ -1782,6 +1797,7 @@ impl NetlinkRmnet {
         parent_ifindex: u32,
         mux_id: u8,
         mtu: u32,
+        ll_enabled: bool,
     ) -> Result<u32, i32> {
         let parent_up_seq = self.next_seq();
         let parent_up_msg = build_rtm_setlink(parent_ifindex, true, 0, parent_up_seq);
@@ -1817,8 +1833,10 @@ impl NetlinkRmnet {
             }
         };
 
-        self.apply_default_ul_agg_params(ifindex, parent_ifindex);
-        let _ = self.install_ll_egress_steering(ifindex);
+        self.apply_default_ul_agg_params(ifindex, parent_ifindex, ll_enabled);
+        if ll_enabled {
+            let _ = self.install_ll_egress_steering(ifindex);
+        }
         configure_rmnet_rps(ifname);
         Ok(ifindex)
     }

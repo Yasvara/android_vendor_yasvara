@@ -3453,13 +3453,316 @@ pub extern "C" fn resik_run_cli(argc: c_int, argv: *const *const c_char) -> c_in
                 resik_free_string(ptr);
                 0
             }
+            "ota-prune" => {
+                let dry_run = args.iter().any(|a| a == "--dry-run");
+                let force = args.iter().any(|a| a == "--force");
+                let rep = run_ota_state_prune(
+                    Path::new("/data/system/packages.list"),
+                    Path::new("/data/system/users"),
+                    &state_dir().join("ota_prune.stamp"),
+                    dry_run,
+                    force,
+                );
+                println!(
+                    "{{\"dry_run\":{},\"skipped_unchanged\":{},\"users_scanned\":{},\"removed_packages\":{},\"kept_packages\":{},\"bytes_saved\":{},\"errors\":{}}}",
+                    rep.dry_run,
+                    rep.skipped_unchanged,
+                    rep.users_scanned,
+                    rep.removed_packages,
+                    rep.kept_packages,
+                    rep.bytes_saved,
+                    rep.errors
+                );
+                if rep.errors == 0 { 0 } else { 1 }
+            }
             _ => {
-                eprintln!("Usage: resik <status|policy|scan [root]|breakdown [root]|clean [--dry-run|--safe] [root]|bin>");
+                eprintln!("Usage: resik <status|policy|scan [root]|breakdown [root]|clean [--dry-run|--safe] [root]|bin|ota-prune [--dry-run] [--force]>");
                 2
             }
         }
     }));
     res.unwrap_or(1)
+}
+
+// ============================================================================
+// 9b. Pre-Boot OTA State Pruner (ARM64 NEON128 + HW SHA-256 Gated)
+// ============================================================================
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct OtaPruneReport {
+    pub dry_run: bool,
+    pub skipped_unchanged: bool,
+    pub users_scanned: usize,
+    pub removed_packages: usize,
+    pub kept_packages: usize,
+    pub bytes_saved: u64,
+    pub errors: usize,
+}
+
+/// Zero-copy ARM64 NEON128 parser for `/data/system/packages.list` returning
+/// active package name byte slices borrowing directly from `bytes`.
+fn parse_packages_list_slices(bytes: &[u8]) -> HashSet<&[u8]> {
+    let mut out = HashSet::with_capacity(320);
+    let mut pos = 0usize;
+    let len = bytes.len();
+    while pos < len {
+        let line_end = match simd_find_byte(&bytes[pos..], b'\n') {
+            Some(rel) => pos + rel,
+            None => len,
+        };
+        let mut line = &bytes[pos..line_end];
+        pos = if line_end < len { line_end + 1 } else { len };
+        while let Some(&b) = line.first() {
+            if b.is_ascii_whitespace() {
+                line = &line[1..];
+            } else {
+                break;
+            }
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let col_end = simd_find_packages_list_delim(line).unwrap_or(line.len());
+        let pkg = &line[..col_end];
+        if !pkg.is_empty() {
+            out.insert(pkg);
+        }
+    }
+    out
+}
+
+/// Extracts the `name="..."` attribute byte slice from a `<package ...>` opening tag
+/// using NEON128 `simd_find_byte`.
+#[inline]
+fn extract_xml_name_attr(tag: &[u8]) -> Option<&[u8]> {
+    let mut i = 0usize;
+    while i + 6 < tag.len() {
+        let rel = simd_find_byte(&tag[i..], b'=')?;
+        let eq = i + rel;
+        if eq >= 4 && &tag[eq - 4..eq] == b"name" {
+            let before_ok = eq == 4 || tag[eq - 5].is_ascii_whitespace();
+            if before_ok && eq + 1 < tag.len() && tag[eq + 1] == b'"' {
+                let val_start = eq + 2;
+                let q_rel = simd_find_byte(&tag[val_start..], b'"')?;
+                return Some(&tag[val_start..val_start + q_rel]);
+            }
+        }
+        i = eq + 1;
+    }
+    None
+}
+
+/// Single-pass NEON128 streaming filter for `app_idle_stats.xml`.
+/// Returns `None` if the input is not plain-text XML (e.g. binary ABX), leaving it untouched.
+/// Otherwise returns `Some((filtered_bytes, removed_count, kept_count))`.
+pub fn prune_app_idle_xml_bytes(
+    data: &[u8],
+    active_pkgs: &HashSet<&[u8]>,
+) -> Option<(Vec<u8>, usize, usize)> {
+    // Safety check: must be plain-text XML, never binary ABX (`ABX\0`).
+    let trimmed_start = data
+        .iter()
+        .position(|&b| !b.is_ascii_whitespace())
+        .unwrap_or(data.len());
+    if !data[trimmed_start..].starts_with(b"<?xml")
+        && !data[trimmed_start..].starts_with(b"<packages")
+    {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    let mut copy_from = 0usize;
+    let mut cursor = 0usize;
+    let mut removed = 0usize;
+    let mut kept = 0usize;
+
+    while cursor < data.len() {
+        let Some(rel_lt) = simd_find_byte(&data[cursor..], b'<') else {
+            break;
+        };
+        let lt = cursor + rel_lt;
+        if !data[lt..].starts_with(b"<package ") {
+            cursor = lt + 1;
+            continue;
+        }
+        let Some(rel_gt) = simd_find_byte(&data[lt..], b'>') else {
+            return None; // Malformed XML: abort safely without modifying file.
+        };
+        let gt = lt + rel_gt;
+        let tag_slice = &data[lt..=gt];
+        let self_closing = gt > lt && data[gt - 1] == b'/';
+
+        // Find end of the `<package>` element (either `/>` or matching `</package>`).
+        let elem_end = if self_closing {
+            gt + 1
+        } else {
+            let mut search = gt + 1;
+            let mut found_close = None;
+            while search < data.len() {
+                let Some(c_rel) = simd_find_byte(&data[search..], b'<') else {
+                    break;
+                };
+                let c_pos = search + c_rel;
+                if data[c_pos..].starts_with(b"</package>") {
+                    found_close = Some(c_pos + 10);
+                    break;
+                }
+                search = c_pos + 1;
+            }
+            found_close?
+        };
+
+        let is_active = match extract_xml_name_attr(tag_slice) {
+            Some(pkg) => active_pkgs.contains(pkg),
+            None => true, // Unknown/unparsed tag: preserve defensively.
+        };
+
+        if is_active {
+            kept += 1;
+            cursor = elem_end;
+        } else {
+            removed += 1;
+            // Rewind over leading spaces/tabs on the same line so no blank line remains.
+            let mut line_start = lt;
+            while line_start > copy_from && matches!(data[line_start - 1], b' ' | b'\t') {
+                line_start -= 1;
+            }
+            out.extend_from_slice(&data[copy_from..line_start]);
+
+            // Consume trailing CR/LF after the removed element.
+            let mut next_pos = elem_end;
+            if next_pos < data.len() && data[next_pos] == b'\r' {
+                next_pos += 1;
+            }
+            if next_pos < data.len() && data[next_pos] == b'\n' {
+                next_pos += 1;
+            }
+            copy_from = next_pos;
+            cursor = next_pos;
+        }
+    }
+
+    if removed > 0 {
+        out.extend_from_slice(&data[copy_from..]);
+    }
+    Some((out, removed, kept))
+}
+
+/// Pre-boot OTA state pruner: validates `/data/system/packages.list` via ARMv8 HW SHA-256
+/// stamp gate and atomically removes stale uninstalled `<package>` entries from every user's
+/// `app_idle_stats.xml` using NEON128 zero-copy scanning.
+pub fn run_ota_state_prune(
+    packages_list_path: &Path,
+    users_dir: &Path,
+    stamp_path: &Path,
+    dry_run: bool,
+    force: bool,
+) -> OtaPruneReport {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut report = OtaPruneReport {
+        dry_run,
+        ..Default::default()
+    };
+
+    let Ok(pkg_bytes) = fs::read(packages_list_path) else {
+        return report;
+    };
+    if pkg_bytes.len() < 32 {
+        return report;
+    }
+
+    let digest = Sha256::digest_hex(&pkg_bytes);
+    if !force && !dry_run {
+        if let Ok(prev) = fs::read_to_string(stamp_path) {
+            if prev.trim() == digest {
+                report.skipped_unchanged = true;
+                return report;
+            }
+        }
+    }
+
+    let active_pkgs = parse_packages_list_slices(&pkg_bytes);
+    // Safety floor: refuse to prune if packages.list looks truncated or empty.
+    if active_pkgs.len() < 16 {
+        return report;
+    }
+
+    let Ok(entries) = fs::read_dir(users_dir) else {
+        return report;
+    };
+
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_bytes = name.as_os_str().as_bytes();
+        if name_bytes.is_empty() || !name_bytes.iter().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let xml_path = entry.path().join("app_idle_stats.xml");
+        let Ok(meta) = fs::symlink_metadata(&xml_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        report.users_scanned += 1;
+
+        let Ok(raw) = fs::read(&xml_path) else {
+            report.errors += 1;
+            continue;
+        };
+        let Some((filtered, removed, kept)) = prune_app_idle_xml_bytes(&raw, &active_pkgs) else {
+            continue;
+        };
+        report.removed_packages += removed;
+        report.kept_packages += kept;
+
+        if removed == 0 {
+            continue;
+        }
+        report.bytes_saved += raw.len().saturating_sub(filtered.len()) as u64;
+
+        if dry_run {
+            continue;
+        }
+
+        let tmp_path = entry.path().join("app_idle_stats.xml.resik.tmp");
+        let write_ok = (|| -> std::io::Result<()> {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(&filtered)?;
+            f.sync_all()?;
+            let mode = meta.mode() & 0o777;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(if mode != 0 { mode } else { 0o600 }))?;
+            if let Ok(c_tmp) = CString::new(tmp_path.as_os_str().as_bytes()) {
+                unsafe {
+                    let _ = chown(c_tmp.as_ptr(), meta.uid(), meta.gid());
+                }
+            }
+            fs::rename(&tmp_path, &xml_path)?;
+            Ok(())
+        })();
+
+        if write_ok.is_err() {
+            let _ = fs::remove_file(&tmp_path);
+            report.errors += 1;
+        }
+    }
+
+    if !dry_run && report.errors == 0 {
+        if let Some(parent) = stamp_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp_stamp = stamp_path.with_extension("stamp.tmp");
+        if fs::write(&tmp_stamp, format!("{digest}\n")).is_ok() {
+            let _ = fs::rename(&tmp_stamp, stamp_path);
+        }
+    }
+
+    report
 }
 
 // ============================================================================
@@ -3914,6 +4217,85 @@ mod tests {
         assert_eq!(breakdown.app_rollups.len(), 2);
         assert_eq!(breakdown.app_rollups[0].0, "com.social.app");
         assert_eq!(breakdown.app_rollups[0].1, 9000);
+
+        let _ = fs::remove_dir_all(&sandbox);
+    }
+
+    #[test]
+    fn test_ota_prune_neon_xml_and_stamp_gate() {
+        let sandbox = make_temp_sandbox("ota_prune");
+        let pkg_list = sandbox.join("packages.list");
+        let users_dir = sandbox.join("users");
+        let u0 = users_dir.join("0");
+        let stamp = sandbox.join("ota_prune.stamp");
+        fs::create_dir_all(&u0).unwrap();
+
+        let mut list_content = String::new();
+        for i in 0..16 {
+            list_content.push_str(&format!(
+                "com.yasvara.pkg{i} 100{i} 0 /data/user/0/com.yasvara.pkg{i} default 0 0 1 1 @system\n"
+            ));
+        }
+        list_content.push_str("com.google.android.youtube 10196 0 /data/user/0/com.google.android.youtube default 0 0 1 1 @vending\n");
+        list_content.push_str("com.google.android.trichromelibrary_699813532 10197 0 /data/user/0/t default 0 0 1 1 @vending\n");
+        fs::write(&pkg_list, &list_content).unwrap();
+
+        let xml_path = u0.join("app_idle_stats.xml");
+        let sample_xml = concat!(
+            "<?xml version='1.0' encoding='utf-8' standalone='yes' ?>\n",
+            "<packages version=\"1\">\n",
+            "    <package name=\"com.yasvara.pkg0\" elapsedIdleTime=\"100\" />\n",
+            "    <package name=\"org.lineageos.camelot\" elapsedIdleTime=\"200\" />\n",
+            "    <package name=\"com.google.android.youtube\" elapsedIdleTime=\"300\">\n",
+            "        <expiryTimes>\n",
+            "            <item bucket=\"10\" expiry=\"999\" />\n",
+            "        </expiryTimes>\n",
+            "    </package>\n",
+            "    <package name=\"com.qti.phone\" elapsedIdleTime=\"400\">\n",
+            "        <expiryTimes>\n",
+            "            <item bucket=\"40\" expiry=\"888\" />\n",
+            "        </expiryTimes>\n",
+            "    </package>\n",
+            "    <package name=\"com.google.android.trichromelibrary_699813532\" elapsedIdleTime=\"500\" />\n",
+            "</packages>\n",
+        );
+        fs::write(&xml_path, sample_xml).unwrap();
+
+        // 1. Dry-run reports 2 stale packages without mutating file or writing stamp.
+        let dry = run_ota_state_prune(&pkg_list, &users_dir, &stamp, true, false);
+        assert!(!dry.skipped_unchanged);
+        assert_eq!(dry.removed_packages, 2);
+        assert_eq!(dry.kept_packages, 3);
+        assert!(!stamp.exists());
+
+        // 2. Real run prunes both self-closing & multi-line stale blocks and writes stamp.
+        let live = run_ota_state_prune(&pkg_list, &users_dir, &stamp, false, false);
+        assert!(!live.skipped_unchanged);
+        assert_eq!(live.removed_packages, 2);
+        assert_eq!(live.kept_packages, 3);
+        assert_eq!(live.errors, 0);
+        assert!(live.bytes_saved > 0);
+        let cleaned = fs::read_to_string(&xml_path).unwrap();
+        assert!(cleaned.contains("com.yasvara.pkg0"));
+        assert!(cleaned.contains("com.google.android.youtube"));
+        assert!(cleaned.contains("com.google.android.trichromelibrary_699813532"));
+        assert!(!cleaned.contains("org.lineageos.camelot"));
+        assert!(!cleaned.contains("com.qti.phone"));
+
+        // 3. Second run with unchanged packages.list hits SHA-256 stamp gate (0 work).
+        let skip = run_ota_state_prune(&pkg_list, &users_dir, &stamp, false, false);
+        assert!(skip.skipped_unchanged);
+        assert_eq!(skip.users_scanned, 0);
+
+        // 4. Binary ABX / non-XML file is safely skipped without modification.
+        let u10 = users_dir.join("10");
+        fs::create_dir_all(&u10).unwrap();
+        let abx_path = u10.join("app_idle_stats.xml");
+        let abx_bytes = b"ABX\0\x01\x02\x03not_xml";
+        fs::write(&abx_path, abx_bytes).unwrap();
+        let forced = run_ota_state_prune(&pkg_list, &users_dir, &stamp, false, true);
+        assert_eq!(forced.errors, 0);
+        assert_eq!(fs::read(&abx_path).unwrap(), abx_bytes);
 
         let _ = fs::remove_dir_all(&sandbox);
     }

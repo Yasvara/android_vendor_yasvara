@@ -18,6 +18,7 @@ use std::fs;
 use std::io::Write;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 
 use neon::{
     crc32c_const_lower, crc32c_lower_hw, neon_ascii_lower_copy, neon_contains_ascii_ci,
@@ -71,6 +72,7 @@ extern "C" {
     fn __android_log_write(prio: c_int, tag: *const c_char, text: *const c_char) -> c_int;
 }
 
+#[cfg(target_os = "android")]
 const LOG_TAG: &[u8] = b"yasvara_pm_svc\0";
 
 #[inline]
@@ -696,9 +698,40 @@ pub unsafe extern "C" fn yasvara_pm_register(
     let cname = CStr::from_ptr(client_name).to_bytes();
 
     let mut st = STATE.lock().unwrap();
-    let Some(pidx) = st.find_peripheral(dev) else {
-        log_warn("yasvara_pm_register: unknown peripheral");
-        return -1;
+    let pidx = match st.find_peripheral(dev) {
+        Some(idx) => idx,
+        None => {
+            // Remoteproc kernel modules (e.g. qcom_q6v5_pas.ko) often finish probing
+            // after pm-service starts in early_hal/late-fs. Rescan /sys/class/remoteproc
+            // on cache miss, and briefly retry for known canonical subsystems if the
+            // kernel driver is still mid-probe.
+            discover_peripherals(&mut st);
+            if let Some(idx) = st.find_peripheral(dev) {
+                idx
+            } else if classify_canonical(dev).is_some() {
+                let mut found = None;
+                for _ in 0..40 {
+                    drop(st);
+                    thread::sleep(Duration::from_millis(50));
+                    st = STATE.lock().unwrap();
+                    discover_peripherals(&mut st);
+                    if let Some(idx) = st.find_peripheral(dev) {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                match found {
+                    Some(idx) => idx,
+                    None => {
+                        log_warn("yasvara_pm_register: unknown peripheral");
+                        return -1;
+                    }
+                }
+            } else {
+                log_warn("yasvara_pm_register: unknown peripheral");
+                return -1;
+            }
+        }
     };
 
     let mut free_idx = None;

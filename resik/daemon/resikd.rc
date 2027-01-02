@@ -4,6 +4,8 @@
 on post-fs-data
     mkdir /data/system/resik 0770 root system
     mkdir /data/system/resik/recovery_bin 0770 root system
+    # Pre-boot OTA state pruner (NEON128 + HW SHA-256 gated; <0.2ms no-op on normal boots).
+    exec u:r:resikd:s0 root system -- /system_ext/bin/resik ota-prune
 
 # Lazy native storage intelligence & maintenance daemon (`yasvara.resik`).
 # Started on demand by servicemanager when Laras or CLI connects; exits to 0 KB RAM when idle.

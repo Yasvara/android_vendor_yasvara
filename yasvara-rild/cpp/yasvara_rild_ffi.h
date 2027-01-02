@@ -235,6 +235,12 @@ int32_t yasvara_rild_get_cell_rf_info(int32_t slot,
                                       int32_t* out_pci,
                                       int32_t* out_channel);
 
+int32_t yasvara_rild_get_nr_rf_info(int32_t slot,
+                                    int32_t* out_nr_arfcn,
+                                    int32_t* out_nr_bw_khz);
+
+int32_t yasvara_rild_get_active_internet_cid(int32_t slot);
+
 int32_t yasvara_rild_get_cell_bandwidth_and_ca(int32_t slot,
                                                int32_t* out_bandwidth_khz,
                                                int32_t* out_lte_ca_active,
@@ -289,6 +295,23 @@ int32_t yasvara_rild_get_data_call_net_info(int32_t cid, YasvaraRildDataCallNetI
 int32_t yasvara_rild_set_data_allowed(int32_t slot, bool allowed);
 int32_t yasvara_rild_set_user_data_enabled(int32_t slot, bool enabled);
 int32_t yasvara_rild_set_user_data_roaming_enabled(int32_t slot, bool enabled);
+int32_t yasvara_rild_allocate_pdu_session_id(int32_t slot, int32_t* out_id);
+int32_t yasvara_rild_release_pdu_session_id(int32_t slot, int32_t id);
+int32_t yasvara_rild_get_slicing_config(int32_t slot);
+int32_t yasvara_rild_set_data_throttling(int32_t slot, int32_t action, int64_t duration_ms);
+int32_t yasvara_rild_start_keepalive(int32_t slot,
+                                     int32_t cid,
+                                     int32_t ka_type,
+                                     const uint8_t* src_addr,
+                                     int32_t src_addr_len,
+                                     int32_t src_port,
+                                     const uint8_t* dst_addr,
+                                     int32_t dst_addr_len,
+                                     int32_t dst_port,
+                                     int32_t interval_ms,
+                                     int32_t* out_handle,
+                                     int32_t* out_code);
+int32_t yasvara_rild_stop_keepalive(int32_t slot, int32_t handle);
 int32_t yasvara_rild_set_indication_filter(int32_t slot, int32_t filter);
 int32_t yasvara_rild_is_roaming(int32_t slot);
 

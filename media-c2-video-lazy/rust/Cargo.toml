@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Host builds and offline `cargo test` only; Android platform builds use Soong (Android.bp).
+
+[package]
+name = "yasvara_c2video_lazy"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "yasvara_c2video_lazy"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[features]
+default = []
+standalone = []
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

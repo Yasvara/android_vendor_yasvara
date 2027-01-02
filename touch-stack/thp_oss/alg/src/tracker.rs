@@ -26,8 +26,12 @@ const MAX_FLY_MAX: f32 = 48_000.0; // 480 px * 100
 const EXTRAP_DISP_TH: f32 = 5_000.0; // 50 px * 100
 
 // Down-debounce fast-path thresholds (`skip_first_frame` / `remedy`).
+// Mature core landings (`area >= 8 && peak_val > 420` or compact high-pressure core
+// `area >= 7 && peak_val >= 520`) emit zero-delay ACTION_DOWN; grazing/angled rims
+// wait 1 frame (4.17 ms @ 240 Hz) so ACTION_DOWN anchors on the true finger core.
 const CENTER_FAST_PEAK: i32 = 420;
-const CENTER_FAST_AREA: i32 = 6;
+const CENTER_FAST_AREA: i32 = 7;
+const CENTER_SHARP_CORE_PEAK: i32 = 520;
 const CENTER_FAST_CHANNEL: u8 = 10;
 const EDGE_FAST_PEAK: i32 = 360;
 
@@ -38,6 +42,23 @@ const UNIFIED_MEDIUM_AREA_THD: i32 = 12; // medium / broad fingertip core node c
 const UNIFIED_THUMB_AREA_THD: i32 = 18; // full flat thumb core node count
 const UNIFIED_TILT_KAPPA_MILLI: u16 = 2_500; // tilted / side-of-finger eccentricity threshold
 const UNIFIED_STILL_MS: f32 = 80.0; // genuine stillness duration (~19 frames @ 240 Hz)
+const UNIFIED_STILL_MAX_RADIUS_SR: i64 = 600; // cap stillness anchor radius at 6.0 px
+
+// Deformation-gated directional-coherence early breakout thresholds.
+const COH_MIN_COS: f32 = 0.80; // <= 36.9 deg cone alignment
+const COH_MIN_STRAIGHTNESS: f32 = 0.88; // net / path_len straightness floor
+const COH_MIN_DECEL_RATIO: f32 = 0.65; // reject decelerating landing/thumb roll
+const COH_TIP_STEPS: u8 = 3; // ~12.5 ms @ 240 Hz
+const COH_MED_STEPS: u8 = 4; // ~16.7 ms @ 240 Hz
+const COH_THUMB_STEPS: u8 = 6; // ~25.0 ms @ 240 Hz
+const COH_TIP_SPEED_PX_S: f32 = 240.0;
+const COH_MED_SPEED_PX_S: f32 = 280.0;
+const COH_THUMB_SPEED_PX_S: f32 = 380.0;
+
+// Multi-frame 240 Hz peel-off freeze guard constants.
+const PEEL_FLICK_SPEED_PX_S: f32 = 700.0; // preserve active high-speed flick momentum
+const PEEL_TENTATIVE_LOCK_PX: i32 = 12; // 1-frame pre-peel guard on >= 12% drop
+const PEEL_UNLATCH_STEADY_FRAMES: u8 = 3; // release latch if finger holds steady at lighter force
 
 #[inline(always)]
 fn round_i32(v: f32) -> i32 {
@@ -492,6 +513,8 @@ pub struct JitterState {
     pub is_first_locked: bool,
     pub last_x: i32,
     pub last_y: i32,
+    pub prev_in_x: i32,
+    pub prev_in_y: i32,
     pub offset_x: i32,
     pub offset_y: i32,
     pub initialized: bool,
@@ -503,16 +526,21 @@ impl JitterState {
         self.is_first_locked = true;
         self.last_x = x;
         self.last_y = y;
+        self.prev_in_x = x;
+        self.prev_in_y = y;
         self.offset_x = 0;
         self.offset_y = 0;
         self.initialized = true;
     }
 
-    /// Compute area- & tilt-aware stationary deadzone radius in super-res units (`px * 100`),
-    /// strictly keyed to `area` (`dom.node_cnt`, core nodes >= `domain_noise`):
-    /// - Full flat thumb (`area >= 18`): `big_thumb_lock_dis` (`8 px`)
-    /// - Medium / tilted / side-of-finger (`12..17` or aspect `>= 1.6` or `cov_kappa >= 2500`): `6 px`
-    /// - Sharp fingertip (`area < 12` & non-tilted): `first_jitter_lock_dis` (`4 px`)
+    /// Compute area-, tilt-, hold-phase-, and mode-aware stationary deadzone radius
+    /// in super-res units (`px * 100`), strictly keyed to `area` (`dom.node_cnt`):
+    /// - Daily UI (`!cfg.game_mode`):
+    ///   - Initial landing (`hold_frames < 14`, ~58 ms): `18 px` (tip) / `22 px` (med/tilted) / `34 px` (flat thumb)
+    ///   - Post-stable (`hold_frames >= 14`): `8 px` (tip) / `10 px` (med/tilted) / `12 px` (flat thumb)
+    /// - Game Mode (`cfg.game_mode == true`):
+    ///   - Initial landing (`hold_frames < 8`, ~33 ms): `12 px` (tip) / `15 px` (med/tilted) / `22 px` (flat thumb)
+    ///   - Post-stable (`hold_frames >= 8`): `5 px` (tip) / `6 px` (med/tilted) / `8 px` (flat thumb)
     #[inline]
     pub fn stationary_lock_dis(
         &self,
@@ -520,37 +548,101 @@ impl JitterState {
         major: i32,
         minor: i32,
         cov_kappa_milli: u16,
+        hold_frames: u32,
         cfg: &AlgConfig,
     ) -> i32 {
         let s = cfg.super_res.max(1);
-        let tip_px = cfg.first_jitter_lock_dis.clamp(1, 8);
-        let thumb_px = cfg.big_thumb_lock_dis.clamp(4, 8).max(tip_px);
-        if area >= UNIFIED_THUMB_AREA_THD {
-            return thumb_px * s;
-        }
         let tilted = cov_kappa_milli >= UNIFIED_TILT_KAPPA_MILLI
             || (minor > 0 && major * 10 >= minor * 16);
-        if area >= UNIFIED_MEDIUM_AREA_THD || tilted {
-            let mid_px = ((tip_px + thumb_px + 1) / 2).clamp(tip_px, thumb_px);
-            return mid_px * s;
+
+        let (tip_px, med_px, thumb_px) = if cfg.game_mode {
+            let stable_frames = cfg.first_jitter_stable_frame_game.max(1);
+            if hold_frames < stable_frames {
+                let tip = cfg.first_jitter_lock_dis_game.clamp(4, 30);
+                let thumb = ((cfg.big_thumb_lock_dis.clamp(8, 60) * 2) / 3).max(tip);
+                let med = (tip + ((thumb - tip) * 3 + 5) / 10).clamp(tip, thumb);
+                (tip, med, thumb)
+            } else {
+                let tip = cfg.stable_jitter_lock_dis_game.clamp(2, 16);
+                let thumb = ((tip * 8 + 2) / 5).max(tip + 2).min(12);
+                let med = ((tip + thumb) / 2).clamp(tip, thumb);
+                (tip, med, thumb)
+            }
+        } else {
+            let stable_frames = cfg.first_jitter_stable_frame.max(1);
+            if hold_frames < stable_frames {
+                let tip = cfg.first_jitter_lock_dis.clamp(4, 40);
+                let thumb = cfg.big_thumb_lock_dis.clamp(8, 60).max(tip);
+                let med = (tip + ((thumb - tip) + 2) / 4).clamp(tip, thumb);
+                (tip, med, thumb)
+            } else {
+                let tip = cfg.stable_jitter_lock_dis.clamp(2, 20);
+                let thumb = ((tip * 3) / 2).max(tip + 2).min(16);
+                let med = ((tip + thumb) / 2).clamp(tip, thumb);
+                (tip, med, thumb)
+            }
+        };
+
+        if area >= UNIFIED_THUMB_AREA_THD {
+            thumb_px * s
+        } else if area >= UNIFIED_MEDIUM_AREA_THD || tilted {
+            med_px * s
+        } else {
+            tip_px * s
         }
-        tip_px * s
     }
 
-    /// Compute unified stationary deadzone radius `lock_dis` (in super-res units).
-    /// Identical across daily UI and games:
-    /// - `slow_up` (peel-off): `up_jitter_lock_dis` (`30 px`) to prevent lift-off fling/drift
-    /// - Stationary locked (`is_first_locked`): `4 / 6 / 8 px` (fingertip / medium-tilted / flat thumb)
-    /// - Moving (`!is_first_locked`): `0 px` (pure 1:1 hardware tracking)
+    /// Tighter early-breakout lock radius unlocked ONLY when contact is non-deforming
+    /// (`!deforming_land && !peeling_up`) and exhibits high directional coherence
+    /// (straight, non-decelerating intentional swipe/scroll/micro-drag).
     #[inline]
+    pub fn early_breakout_lock_dis(
+        area: i32,
+        major: i32,
+        minor: i32,
+        cov_kappa_milli: u16,
+        base_lock_sr: i32,
+        cfg: &AlgConfig,
+    ) -> i32 {
+        let s = cfg.super_res.max(1);
+        let tilted = cov_kappa_milli >= UNIFIED_TILT_KAPPA_MILLI
+            || (minor > 0 && major * 10 >= minor * 16);
+        let early_px = if cfg.game_mode {
+            if area >= UNIFIED_THUMB_AREA_THD {
+                15
+            } else if area >= UNIFIED_MEDIUM_AREA_THD || tilted {
+                9
+            } else {
+                7
+            }
+        } else if area >= UNIFIED_THUMB_AREA_THD {
+            22
+        } else if area >= UNIFIED_MEDIUM_AREA_THD || tilted {
+            13
+        } else {
+            10
+        };
+        (early_px * s).min(base_lock_sr)
+    }
+
+    /// Compute active deadzone radius `lock_dis` (in super-res units):
+    /// - `slow_up` (confirmed peel-off / up-pending): `up_jitter_lock_dis` (`30 px`)
+    /// - `tentative_peel` (1-frame >= 12% pre-peel drop): `12 px` (or full lock if still tap-locked)
+    /// - Stationary locked (`is_first_locked`): kinetic initial/post-stable lock, tightened on
+    ///   non-deforming coherent swipe (`early_breakout`)
+    /// - Moving (`!is_first_locked`): `0 px` (strict 1:1 pure hardware tracking)
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn get_lock_dis(
         &self,
         area: i32,
         major: i32,
         minor: i32,
         cov_kappa_milli: u16,
-        _hold_frames: u32,
+        hold_frames: u32,
         slow_up: bool,
+        tentative_peel: bool,
+        early_breakout: bool,
         cfg: &AlgConfig,
     ) -> i32 {
         let s = cfg.super_res.max(1);
@@ -558,14 +650,31 @@ impl JitterState {
             return cfg.up_jitter_lock_dis.max(30) * s;
         }
         if self.is_first_locked {
-            self.stationary_lock_dis(area, major, minor, cov_kappa_milli, cfg)
+            let base = self.stationary_lock_dis(
+                area,
+                major,
+                minor,
+                cov_kappa_milli,
+                hold_frames,
+                cfg,
+            );
+            if tentative_peel {
+                base.max(PEEL_TENTATIVE_LOCK_PX * s)
+            } else if early_breakout {
+                Self::early_breakout_lock_dis(area, major, minor, cov_kappa_milli, base, cfg)
+            } else {
+                base
+            }
+        } else if tentative_peel {
+            PEEL_TENTATIVE_LOCK_PX * s
         } else {
             0
         }
     }
 
-    /// Apply unified area-/tilt-aware circular stationary deadzone (`4 / 6 / 8 px` -> `0 px` moving)
-    /// with smooth fast-decay breakout offset compensation (zero teleport jump, zero overshoot).
+    /// Apply deformation-gated circular tap lock (`0 px` once moving) with smooth
+    /// radial spatial + rate-limited breakout catch-up and convex-hull clamping
+    /// (zero teleport jump, zero diagonal hook, mathematically `0.0000 px` overshoot).
     #[allow(clippy::too_many_arguments)]
     pub fn filter(
         &mut self,
@@ -577,6 +686,8 @@ impl JitterState {
         cov_kappa_milli: u16,
         hold_frames: u32,
         slow_up: bool,
+        tentative_peel: bool,
+        early_breakout: bool,
         cfg: &AlgConfig,
     ) -> (i32, i32) {
         if !self.initialized {
@@ -584,13 +695,66 @@ impl JitterState {
             return (in_x, in_y);
         }
 
-        let lock_dis = self.get_lock_dis(area, major, minor, cov_kappa_milli, hold_frames, slow_up, cfg);
+        let step_dx = (in_x - self.prev_in_x) as f32;
+        let step_dy = (in_y - self.prev_in_y) as f32;
+        let step_sr = sqrt_f32(step_dx * step_dx + step_dy * step_dy);
+        self.prev_in_x = in_x;
+        self.prev_in_y = in_y;
+
+        let lock_dis = self.get_lock_dis(
+            area,
+            major,
+            minor,
+            cov_kappa_milli,
+            hold_frames,
+            slow_up,
+            tentative_peel,
+            early_breakout,
+            cfg,
+        );
         if lock_dis == 0 {
-            // Moving 1:1 mode: decay any residual breakout pull-out offset smoothly (~5 frames).
-            self.offset_x /= 2;
-            self.offset_y /= 2;
-            self.last_x = (in_x - self.offset_x).clamp(0, MAX_X);
-            self.last_y = (in_y - self.offset_y).clamp(0, MAX_Y);
+            if self.offset_x != 0 || self.offset_y != 0 {
+                let ox = self.offset_x as f32;
+                let oy = self.offset_y as f32;
+                let off_mag = sqrt_f32(ox * ox + oy * oy);
+                if off_mag > 1.0 {
+                    // Spatial + rate-limited radial catch-up: eliminates the 9-17 px single-frame
+                    // jump of naive `offset /= 2` on 18-34 px locks while converging cleanly to
+                    // exact 1:1 in ~4-12 frames depending on swipe speed.
+                    let decay = if step_sr >= 20.0 {
+                        (0.45 * step_sr)
+                            .max((off_mag * 0.18).min(220.0))
+                            .min(off_mag)
+                    } else {
+                        (off_mag * 0.06).min(40.0).min(off_mag)
+                    };
+                    let scale = ((off_mag - decay) / off_mag).max(0.0);
+                    let mut new_ox = round_i32(ox * scale);
+                    let mut new_oy = round_i32(oy * scale);
+                    if new_ox.abs() <= 2 && new_oy.abs() <= 2 {
+                        new_ox = 0;
+                        new_oy = 0;
+                    }
+                    // Convex-hull zero-overshoot clamp: `out` stays inside `[min(last, in), max(last, in)]`.
+                    let raw_out_x = in_x - new_ox;
+                    let raw_out_y = in_y - new_oy;
+                    let lo_x = self.last_x.min(in_x);
+                    let hi_x = self.last_x.max(in_x);
+                    let lo_y = self.last_y.min(in_y);
+                    let hi_y = self.last_y.max(in_y);
+                    let clamped_x = raw_out_x.clamp(lo_x, hi_x).clamp(0, MAX_X);
+                    let clamped_y = raw_out_y.clamp(lo_y, hi_y).clamp(0, MAX_Y);
+                    self.offset_x = in_x - clamped_x;
+                    self.offset_y = in_y - clamped_y;
+                    self.last_x = clamped_x;
+                    self.last_y = clamped_y;
+                    return (self.last_x, self.last_y);
+                }
+                self.offset_x = 0;
+                self.offset_y = 0;
+            }
+            self.last_x = in_x.clamp(0, MAX_X);
+            self.last_y = in_y.clamp(0, MAX_Y);
             return (self.last_x, self.last_y);
         }
 
@@ -604,18 +768,27 @@ impl JitterState {
             return (self.last_x, self.last_y);
         }
 
-        let r = ((100.0 * lock_dis as f32) / dist) as i32;
-        let out_x = adj_x - (r * dx) / 100;
-        let out_y = adj_y - (r * dy) / 100;
-
-        if self.is_first_locked {
+        let (out_x, out_y) = if self.is_first_locked {
+            // Cap initial breakout advance to actual single-frame travel `step_sr` so
+            // tightening `lock_dis` (initial -> post-stable or early-breakout) never
+            // produces a step-jump spike; any residual folds into `offset` for smooth catch-up.
+            let raw_excess = (dist - lock_dis as f32).max(0.0);
+            let advance = raw_excess.min(step_sr.max(50.0));
+            let frac = (advance / dist).clamp(0.0, 1.0);
+            let ox = self.last_x + round_i32(frac * dx as f32);
+            let oy = self.last_y + round_i32(frac * dy as f32);
             self.is_first_locked = false;
-            self.offset_x = in_x - out_x;
-            self.offset_y = in_y - out_y;
+            self.offset_x = in_x - ox;
+            self.offset_y = in_y - oy;
+            (ox, oy)
         } else {
-            self.offset_x /= 2;
-            self.offset_y /= 2;
-        }
+            let r = (lock_dis as f32) / dist;
+            let ox = adj_x - round_i32(r * dx as f32);
+            let oy = adj_y - round_i32(r * dy as f32);
+            self.offset_x = (self.offset_x * 3) / 4;
+            self.offset_y = (self.offset_y * 3) / 4;
+            (ox, oy)
+        };
 
         self.last_x = out_x.clamp(0, MAX_X);
         self.last_y = out_y.clamp(0, MAX_Y);
@@ -647,6 +820,11 @@ pub struct TrackSlot {
     pub max_tx: u8,
     pub peak_val: i32,
     pub prev_peak_val: i32,
+    pub peak_max: i32,
+    pub peak_drop_streak: u8,
+    pub peel_latched: bool,
+    pub peel_steady_frames: u8,
+    pub pre_peel_speed: f32,
     pub area: i32,
     pub prev_area: i32,
     pub border_node_count: u16,
@@ -661,6 +839,15 @@ pub struct TrackSlot {
     pub still_frames: u16,
     pub still_anchor_x: i32,
     pub still_anchor_y: i32,
+    pub lock_anchor_x: i32,
+    pub lock_anchor_y: i32,
+    pub coh_start_x: i32,
+    pub coh_start_y: i32,
+    pub coh_path_sr: f32,
+    pub prev_step_dx: f32,
+    pub prev_step_dy: f32,
+    pub prev_step_len: f32,
+    pub coherent_steps: u8,
     pub down_ts_us: u64,
     pub jitter: JitterState,
 }
@@ -694,6 +881,11 @@ impl TrackSlot {
             max_tx: 0,
             peak_val: 0,
             prev_peak_val: 0,
+            peak_max: 0,
+            peak_drop_streak: 0,
+            peel_latched: false,
+            peel_steady_frames: 0,
+            pre_peel_speed: 0.0,
             area: 0,
             prev_area: 0,
             border_node_count: 0,
@@ -708,11 +900,22 @@ impl TrackSlot {
             still_frames: 0,
             still_anchor_x: 0,
             still_anchor_y: 0,
+            lock_anchor_x: 0,
+            lock_anchor_y: 0,
+            coh_start_x: 0,
+            coh_start_y: 0,
+            coh_path_sr: 0.0,
+            prev_step_dx: 0.0,
+            prev_step_dy: 0.0,
+            prev_step_len: 0.0,
+            coherent_steps: 0,
             down_ts_us: 0,
             jitter: JitterState {
                 is_first_locked: true,
                 last_x: 0,
                 last_y: 0,
+                prev_in_x: 0,
+                prev_in_y: 0,
                 offset_x: 0,
                 offset_y: 0,
                 initialized: false,
@@ -743,6 +946,11 @@ impl TrackSlot {
         self.max_tx = cand.max_tx;
         self.peak_val = cand.peak_val;
         self.prev_peak_val = cand.peak_val;
+        self.peak_max = cand.peak_val;
+        self.peak_drop_streak = 0;
+        self.peel_latched = false;
+        self.peel_steady_frames = 0;
+        self.pre_peel_speed = 0.0;
         self.area = cand.area;
         self.prev_area = cand.area;
         self.border_node_count = cand.border_node_count;
@@ -757,6 +965,15 @@ impl TrackSlot {
         self.still_frames = 0;
         self.still_anchor_x = cand.x;
         self.still_anchor_y = cand.y;
+        self.lock_anchor_x = cand.x;
+        self.lock_anchor_y = cand.y;
+        self.coh_start_x = cand.x;
+        self.coh_start_y = cand.y;
+        self.coh_path_sr = 0.0;
+        self.prev_step_dx = 0.0;
+        self.prev_step_dy = 0.0;
+        self.prev_step_len = 0.0;
+        self.coherent_steps = 0;
         self.down_ts_us = now_us;
         self.jitter.reset(cand.x, cand.y);
     }
@@ -851,9 +1068,11 @@ pub fn hungarian_match(
 /// Touch-down debounce filter (`get_down_confirm_count` + `down_delay_filter_process`).
 ///
 /// Base delay is `cfg.skip_first_frame_num` frames (`1` by default = `4.17 ms` @ 240 Hz),
-/// bypassed to `0` frames on strong interior touches (`peak_val > 400 && area > 4 && dr >= 2 && dc >= 2`),
-/// approaching fingers (`area >= 4 && prev_peak_diff > peak_val/3`), or single-finger
-/// edge gestures (`is_edge && peak_val >= 360`).
+/// bypassed to `0` frames on mature interior core landings (`area >= 8 && peak_val > 420`,
+/// or compact high-pressure core `area >= 7 && peak_val >= 520`), mature approaching cores
+/// (`area >= 8 && peak_val > 420 && prev_peak_diff > peak_val/3`), or single-finger edge
+/// gestures (`is_edge && peak_val >= 360`). Thin/angled grazing landings hold 1 frame
+/// (`4.17 ms`) so `ACTION_DOWN` anchors on the settled finger core.
 #[inline]
 pub fn down_delay_filter_process(
     slot: &mut TrackSlot,
@@ -868,17 +1087,16 @@ pub fn down_delay_filter_process(
     let dr = cand.max_rx.saturating_sub(cand.min_rx) + 1;
     let dc = cand.max_tx.saturating_sub(cand.min_tx) + 1;
 
-    let strong_interior = cand.peak_val > CENTER_FAST_PEAK
-        && cand.area > CENTER_FAST_AREA
+    let mature_core = cand.area > CENTER_FAST_AREA && cand.peak_val > CENTER_FAST_PEAK;
+    let sharp_core = cand.area >= CENTER_FAST_AREA && cand.peak_val >= CENTER_SHARP_CORE_PEAK;
+    let strong_interior = (mature_core || sharp_core)
         && dc < CENTER_FAST_CHANNEL
         && dr >= 2
         && dc >= 2;
     let edge_gesture = single_finger && cand.is_edge && cand.peak_val >= EDGE_FAST_PEAK;
-    // Require `cand.area >= 5` so a 1-4 node grazing rim waits 1 frame (4.17 ms @ 240 Hz)
-    // for the finger core to land before anchoring ACTION_DOWN (prevents 15-25 px landing drift).
     let approaching = single_finger
-        && cand.area >= 5
-        && cand.peak_val > cfg.touch_down_threshold
+        && cand.area > CENTER_FAST_AREA
+        && cand.peak_val > CENTER_FAST_PEAK
         && cand.prev_peak_diff > cand.peak_val / 3;
 
     let confirm_needed: u8 = if approaching {
@@ -1220,9 +1438,25 @@ impl TrackerState {
 
             if st == STATUS_DOWN {
                 self.filter_soa.reset_slot(si, rx_px, ry_px);
-                self.slots[si]
-                    .jitter
-                    .reset(self.slots[si].raw_x, self.slots[si].raw_y);
+                let slot = &mut self.slots[si];
+                slot.jitter.reset(slot.raw_x, slot.raw_y);
+                slot.peak_max = slot.peak_val;
+                slot.peak_drop_streak = 0;
+                slot.peel_latched = false;
+                slot.peel_steady_frames = 0;
+                slot.pre_peel_speed = 0.0;
+                slot.still_anchor_x = slot.raw_x;
+                slot.still_anchor_y = slot.raw_y;
+                slot.still_frames = 0;
+                slot.lock_anchor_x = slot.raw_x;
+                slot.lock_anchor_y = slot.raw_y;
+                slot.coh_start_x = slot.raw_x;
+                slot.coh_start_y = slot.raw_y;
+                slot.coh_path_sr = 0.0;
+                slot.prev_step_dx = 0.0;
+                slot.prev_step_dy = 0.0;
+                slot.prev_step_len = 0.0;
+                slot.coherent_steps = 0;
             } else if st == STATUS_MOVE {
                 move_mask[si] = u32::MAX;
                 any_move = true;
@@ -1271,9 +1505,10 @@ impl TrackerState {
                 self.slots[si].filt_y = ry;
                 (rx, ry)
             } else if st == STATUS_UP {
-                // Freeze ACTION_UP at the last filtered position when still tap-locked or
-                // within `up_jitter_lock_dis` (30 px) so finger peel-off never teleports
-                // ACTION_UP across touchSlop or injects phantom fling velocity.
+                // Freeze ACTION_UP at the last filtered position when still tap-locked,
+                // peeling off from stationary/slow motion, or within `up_jitter_lock_dis`
+                // (30 px) so finger peel-off never teleports ACTION_UP across touchSlop
+                // or injects phantom fling velocity.
                 let rx = self.slots[si].raw_x;
                 let ry = self.slots[si].raw_y;
                 let lx = self.slots[si].filt_x;
@@ -1281,7 +1516,12 @@ impl TrackerState {
                 let udx = (rx - lx) as i64;
                 let udy = (ry - ly) as i64;
                 let up_lock = (cfg.up_jitter_lock_dis.max(30) as i64) * 100;
-                if self.slots[si].jitter.is_first_locked || (udx * udx + udy * udy) <= up_lock * up_lock {
+                let peel_freeze_up = self.slots[si].peel_latched
+                    && self.slots[si].pre_peel_speed < PEEL_FLICK_SPEED_PX_S;
+                if self.slots[si].jitter.is_first_locked
+                    || peel_freeze_up
+                    || (udx * udx + udy * udy) <= up_lock * up_lock
+                {
                     (lx, ly)
                 } else {
                     self.slots[si].filt_x = rx;
@@ -1291,30 +1531,183 @@ impl TrackerState {
             } else if st == STATUS_MOVE {
                 let px = round_i32(pred_x_px[si] * 100.0).clamp(0, MAX_X);
                 let py = round_i32(pred_y_px[si] * 100.0).clamp(0, MAX_Y);
-                let peeling_up = self.slots[si].hold_frames >= 2
-                    && self.slots[si].prev_peak_val > 0
-                    && self.slots[si].peak_val * 4 < self.slots[si].prev_peak_val * 3
-                    && self.slots[si].area < self.slots[si].prev_area;
-                let slow_up = self.slots[si].up_pending_frames > 0 || peeling_up;
+                let oe_speed = self.filter_soa.oe_speed_filt[si];
+
+                // Multi-frame 240 Hz peel-off detector with sliding peak envelope.
+                let mut tentative_peel = false;
+                if self.slots[si].hold_frames >= 2 && self.slots[si].prev_peak_val > 0 {
+                    let s = &mut self.slots[si];
+                    let single_frame_drop_25 =
+                        s.peak_val * 4 < s.prev_peak_val * 3 && s.area <= s.prev_area;
+                    let dropping_4pct =
+                        s.peak_val * 100 <= s.prev_peak_val * 96 && s.area <= s.prev_area;
+                    let dropping_12pct =
+                        s.peak_val * 100 <= s.prev_peak_val * 88 && s.area <= s.prev_area;
+                    let pressing_back_down =
+                        s.peak_val * 100 > s.prev_peak_val * 104 || s.area > s.prev_area;
+
+                    if dropping_4pct {
+                        if s.peak_drop_streak == 0 {
+                            s.pre_peel_speed = oe_speed;
+                        }
+                        s.peak_drop_streak = s.peak_drop_streak.saturating_add(1);
+                        s.peel_steady_frames = 0;
+                    } else if pressing_back_down {
+                        s.peak_drop_streak = 0;
+                        s.peel_latched = false;
+                        s.peel_steady_frames = 0;
+                        if s.peak_val > s.peak_max {
+                            s.peak_max = s.peak_val;
+                        }
+                    } else if s.peel_latched {
+                        s.peel_steady_frames = s.peel_steady_frames.saturating_add(1);
+                        if s.peel_steady_frames >= PEEL_UNLATCH_STEADY_FRAMES {
+                            s.peel_latched = false;
+                            s.peak_drop_streak = 0;
+                            s.peel_steady_frames = 0;
+                            s.peak_max = s.peak_val;
+                        }
+                    } else {
+                        s.peak_drop_streak = 0;
+                        if s.peak_val >= s.peak_max {
+                            s.peak_max = s.peak_val;
+                        } else {
+                            // Gently relax peak_max during steady lighter pressure so long
+                            // drags never arm a false peel-off.
+                            let diff = s.peak_max - s.peak_val;
+                            s.peak_max -= (diff / 12).max(1);
+                        }
+                    }
+
+                    let multi_frame_peel = s.peak_drop_streak >= 2
+                        && s.peak_max > 0
+                        && s.peak_val * 100 <= s.peak_max * 82
+                        && s.area <= s.prev_area;
+
+                    if single_frame_drop_25 || multi_frame_peel {
+                        if !s.peel_latched && s.peak_drop_streak <= 1 {
+                            s.pre_peel_speed = oe_speed;
+                        }
+                        s.peel_latched = true;
+                        s.peel_steady_frames = 0;
+                    } else if s.peak_drop_streak == 1
+                        && dropping_12pct
+                        && s.pre_peel_speed < PEEL_FLICK_SPEED_PX_S
+                    {
+                        tentative_peel = true;
+                    }
+                }
+
+                let is_locked = self.slots[si].jitter.is_first_locked;
+                let peel_freeze = self.slots[si].peel_latched
+                    && (is_locked || self.slots[si].pre_peel_speed < PEEL_FLICK_SPEED_PX_S);
+                let slow_up = self.slots[si].up_pending_frames > 0 || peel_freeze;
+
                 let area = self.slots[si].area;
                 let major = self.slots[si].major;
                 let minor = self.slots[si].minor;
                 let cov_kappa = self.slots[si].cov_kappa_milli;
                 let hold_frames = self.slots[si].hold_frames;
 
-                // Windowed-anchor stillness detector (~80 ms strictly inside 0.75 * lock_dis):
-                // bounds true net drift velocity to <= 37.5 / 56.2 / 75.0 px/s while remaining
-                // 100% immune to zero-mean 240 Hz alternating noise spikes. Never fires mid-drag
-                // during slow micro-drags, and reliably re-arms the deadzone < 0.1 s after stopping.
-                if !slow_up && !self.slots[si].jitter.is_first_locked {
+                // Deformation-gated directional-coherence tracker while tap-locked:
+                // distinguishes Z-axis pad flattening/roll (deforming or decelerating) from
+                // intentional straight swipe/scroll/micro-drag (steady contact + aligned steps).
+                let mut early_breakout = false;
+                if is_locked {
+                    let s = &mut self.slots[si];
+                    let tilted = cov_kappa >= UNIFIED_TILT_KAPPA_MILLI
+                        || (minor > 0 && major * 10 >= minor * 16);
+                    // Electrostatic flux conservation distinguishes Z-axis pad flattening
+                    // from steady lateral glide across discrete 18x39 electrodes:
+                    // sliding onto an inter-electrode saddle can tick `area` +1..+2 on
+                    // symmetric leading nodes while `peak_val` dips, whereas true landing
+                    // compression increases `area` with non-decreasing/surging `peak_val`.
+                    let deforming_land = (s.prev_peak_val > 0
+                        && s.peak_val * 100 > s.prev_peak_val * 108)
+                        || (s.area >= s.prev_area + 2 && s.peak_val >= s.prev_peak_val)
+                        || (s.area > s.prev_area && s.peak_val > s.prev_peak_val + 20);
+                    let (coh_req, speed_req) = if area >= UNIFIED_THUMB_AREA_THD {
+                        (COH_THUMB_STEPS, COH_THUMB_SPEED_PX_S)
+                    } else if area >= UNIFIED_MEDIUM_AREA_THD || tilted {
+                        (COH_MED_STEPS, COH_MED_SPEED_PX_S)
+                    } else {
+                        (COH_TIP_STEPS, COH_TIP_SPEED_PX_S)
+                    };
+
+                    let step_dx = (s.raw_x - s.prev_x) as f32;
+                    let step_dy = (s.raw_y - s.prev_y) as f32;
+                    let step_len = sqrt_f32(step_dx * step_dx + step_dy * step_dy);
+                    let inst_speed_px_s = (step_len * 0.01) / (dt * 0.001);
+
+                    if deforming_land || slow_up || tentative_peel {
+                        s.coherent_steps = 0;
+                        s.coh_path_sr = 0.0;
+                        s.prev_step_len = 0.0;
+                    } else if inst_speed_px_s >= speed_req && step_len > 1.0 {
+                        let not_decel = s.prev_step_len <= 1.0
+                            || step_len >= s.prev_step_len * COH_MIN_DECEL_RATIO;
+                        let aligned_prev = if s.coherent_steps == 0 || s.prev_step_len <= 1.0 {
+                            true
+                        } else {
+                            (step_dx * s.prev_step_dx + step_dy * s.prev_step_dy)
+                                >= COH_MIN_COS * step_len * s.prev_step_len
+                        };
+                        let net_dx = (s.raw_x - s.lock_anchor_x) as f32;
+                        let net_dy = (s.raw_y - s.lock_anchor_y) as f32;
+                        let net_dist = sqrt_f32(net_dx * net_dx + net_dy * net_dy);
+                        let aligned_net = if net_dist <= 100.0 {
+                            true
+                        } else {
+                            (step_dx * net_dx + step_dy * net_dy)
+                                >= COH_MIN_COS * step_len * net_dist
+                        };
+
+                        if not_decel && aligned_prev && aligned_net {
+                            if s.coherent_steps == 0 {
+                                s.coh_start_x = s.prev_x;
+                                s.coh_start_y = s.prev_y;
+                                s.coh_path_sr = step_len;
+                            } else {
+                                s.coh_path_sr += step_len;
+                            }
+                            s.coherent_steps = s.coherent_steps.saturating_add(1);
+                        } else {
+                            s.coherent_steps = 0;
+                            s.coh_path_sr = 0.0;
+                        }
+                        s.prev_step_dx = step_dx;
+                        s.prev_step_dy = step_dy;
+                        s.prev_step_len = step_len;
+
+                        if s.coherent_steps >= coh_req && s.coh_path_sr > 1.0 {
+                            let cdx = (s.raw_x - s.coh_start_x) as f32;
+                            let cdy = (s.raw_y - s.coh_start_y) as f32;
+                            let coh_net = sqrt_f32(cdx * cdx + cdy * cdy);
+                            if coh_net >= s.coh_path_sr * COH_MIN_STRAIGHTNESS {
+                                early_breakout = true;
+                            }
+                        }
+                    } else {
+                        s.coherent_steps = 0;
+                        s.coh_path_sr = 0.0;
+                        s.prev_step_len = 0.0;
+                    }
+                }
+
+                // Windowed-anchor stillness detector (~80 ms strictly inside min(0.75 * lock_dis, 6 px)):
+                // bounds true net drift velocity while remaining 100% immune to zero-mean 240 Hz
+                // alternating noise spikes. Never fires mid-drag during slow micro-drags, and
+                // reliably re-arms the post-stable deadzone < 0.1 s after stopping.
+                if !slow_up && !tentative_peel && !self.slots[si].jitter.is_first_locked {
                     let lock_sr = self.slots[si].jitter.stationary_lock_dis(
                         area,
                         major,
                         minor,
                         cov_kappa,
+                        hold_frames,
                         cfg,
                     );
-                    let r_still = ((lock_sr as i64) * 3) / 4;
+                    let r_still = (((lock_sr as i64) * 3) / 4).min(UNIFIED_STILL_MAX_RADIUS_SR);
                     let adx = (px - self.slots[si].still_anchor_x) as i64;
                     let ady = (py - self.slots[si].still_anchor_y) as i64;
                     if (adx * adx + ady * ady) <= r_still * r_still {
@@ -1323,10 +1716,18 @@ impl TrackerState {
                         if self.slots[si].still_frames >= still_need {
                             let lx = self.slots[si].jitter.last_x;
                             let ly = self.slots[si].jitter.last_y;
-                            self.slots[si].jitter.reset(lx, ly);
-                            self.slots[si].still_anchor_x = lx;
-                            self.slots[si].still_anchor_y = ly;
-                            self.slots[si].still_frames = 0;
+                            let s = &mut self.slots[si];
+                            s.jitter.reset(lx, ly);
+                            s.still_anchor_x = lx;
+                            s.still_anchor_y = ly;
+                            s.still_frames = 0;
+                            s.lock_anchor_x = lx;
+                            s.lock_anchor_y = ly;
+                            s.coh_start_x = lx;
+                            s.coh_start_y = ly;
+                            s.coh_path_sr = 0.0;
+                            s.prev_step_len = 0.0;
+                            s.coherent_steps = 0;
                         }
                     } else {
                         self.slots[si].still_anchor_x = px;
@@ -1348,6 +1749,8 @@ impl TrackerState {
                     cov_kappa,
                     hold_frames,
                     slow_up,
+                    tentative_peel,
+                    early_breakout,
                     cfg,
                 );
                 self.slots[si].filt_x = jx;
@@ -1539,19 +1942,27 @@ mod tests {
         assert_eq!(cnt2, 1, "strong touch should bypass down-debounce immediately");
         assert_eq!(out[0].status, STATUS_DOWN);
 
-        // Soft grazing rim (`area = 4 < 5`) waits 1 frame (4.17 ms @ 240 Hz) even with prev_peak_diff.
+        // Soft grazing rim (`area = 4..7`, `peak <= 420`) waits 1 frame (4.17 ms @ 240 Hz)
+        // even with `prev_peak_diff` so angled landings anchor ACTION_DOWN on the finger core.
         tracker.reset();
         cands[0] = make_cand(60_000, 130_000, 360, 4, 8, 18);
         cands[0].prev_peak_diff = 140;
         let cnt_rim = tracker.process_frame(&cands, 1, &cfg, 4.167, 10000, &mut out);
         assert_eq!(cnt_rim, 0, "4-node grazing rim must wait 1 frame");
 
-        // Approaching finger core (`area >= 5`, `prev_peak_diff > peak_val/3`) emits immediate DOWN.
         tracker.reset();
         cands[0] = make_cand(60_000, 130_000, 360, 5, 8, 18);
         cands[0].prev_peak_diff = 140;
-        let cnt3 = tracker.process_frame(&cands, 1, &cfg, 4.167, 12500, &mut out);
-        assert_eq!(cnt3, 1, "approaching finger core must emit immediate DOWN on frame 1");
+        let cnt_graze = tracker.process_frame(&cands, 1, &cfg, 4.167, 12500, &mut out);
+        assert_eq!(cnt_graze, 0, "5-node grazing landing (peak=360 <= 420) must wait 1 frame");
+
+        // Mature approaching finger core (`area >= 8`, `peak > 420`, `prev_peak_diff > peak_val/3`)
+        // emits immediate 0-frame ACTION_DOWN.
+        tracker.reset();
+        cands[0] = make_cand(60_000, 130_000, 450, 8, 8, 18);
+        cands[0].prev_peak_diff = 180;
+        let cnt3 = tracker.process_frame(&cands, 1, &cfg, 4.167, 16667, &mut out);
+        assert_eq!(cnt3, 1, "mature approaching finger core must emit immediate DOWN on frame 0");
         assert_eq!(out[0].status, STATUS_DOWN);
     }
 
@@ -1581,33 +1992,48 @@ mod tests {
                 assert_eq!(out[0].y, anchor_y, "game_mode={game_mode}: stationary Y tremor must stay locked");
             }
 
-            // Moving > 4.0 px breaks out cleanly and tracks 1:1 (zero overshoot).
-            for step in 1..=15 {
+            // Moving > lock radius breaks out cleanly and converges smoothly to 1:1 (zero overshoot).
+            for step in 1..=20 {
                 cands[0] = make_cand(60_000 + step * 500, 130_000, 550, 9, 8, 18);
                 let cnt = tracker.process_frame(&cands, 1, &cfg, 4.167, (15 + step as u64) * 4167, &mut out);
                 assert_eq!(cnt, 1);
+                assert!(out[0].x <= 60_000 + step * 500, "game_mode={game_mode}: zero overshoot violated");
             }
             assert!(
-                out[0].x >= 60_000 + 7_400 && out[0].x <= 60_000 + 7_500,
+                out[0].x >= 60_000 + 9_900 && out[0].x <= 60_000 + 10_000,
                 "game_mode={game_mode}: expected near-raw 1:1 tracking (<= 1.0 px lag, 0 overshoot), got {}",
                 out[0].x
             );
         }
 
-        // Verify area/tilt deadzone tiers directly on JitterState: 4 px / 6 px / 8 px.
-        let cfg = AlgConfig::for_tianma();
+        // Verify Daily UI vs Game Mode initial & post-stable deadzone tiers directly on JitterState:
+        // Daily UI initial (< 14): 18 / 22 / 34 px; post-stable (>= 14): 8 / 10 / 12 px.
+        let mut cfg = AlgConfig::for_tianma();
         let mut js = JitterState::default();
         js.reset(50_000, 100_000);
-        assert_eq!(js.stationary_lock_dis(9, 95, 70, 1_500, &cfg), 400); // sharp fingertip
-        assert_eq!(js.stationary_lock_dis(9, 155, 85, 1_800, &cfg), 600); // tilted aspect >= 1.6
-        assert_eq!(js.stationary_lock_dis(14, 110, 90, 1_500, &cfg), 600); // medium 12..17
-        assert_eq!(js.stationary_lock_dis(22, 145, 100, 2_000, &cfg), 800); // flat thumb >= 18
+        assert_eq!(js.stationary_lock_dis(9, 95, 70, 1_500, 2, &cfg), 1_800); // UI initial sharp tip
+        assert_eq!(js.stationary_lock_dis(9, 155, 85, 1_800, 2, &cfg), 2_200); // UI initial tilted
+        assert_eq!(js.stationary_lock_dis(14, 110, 90, 1_500, 2, &cfg), 2_200); // UI initial medium
+        assert_eq!(js.stationary_lock_dis(22, 145, 100, 2_000, 2, &cfg), 3_400); // UI initial flat thumb
+        assert_eq!(js.stationary_lock_dis(9, 95, 70, 1_500, 14, &cfg), 800); // UI post-stable tip
+        assert_eq!(js.stationary_lock_dis(14, 110, 90, 1_500, 14, &cfg), 1_000); // UI post-stable med
+        assert_eq!(js.stationary_lock_dis(22, 145, 100, 2_000, 14, &cfg), 1_200); // UI post-stable thumb
+
+        // Game Mode initial (< 8): 12 / 15 / 22 px; post-stable (>= 8): 5 / 6 / 8 px.
+        cfg.game_mode = true;
+        assert_eq!(js.stationary_lock_dis(9, 95, 70, 1_500, 2, &cfg), 1_200); // Game initial tip
+        assert_eq!(js.stationary_lock_dis(9, 155, 85, 1_800, 2, &cfg), 1_500); // Game initial tilted
+        assert_eq!(js.stationary_lock_dis(14, 110, 90, 1_500, 2, &cfg), 1_500); // Game initial med
+        assert_eq!(js.stationary_lock_dis(22, 145, 100, 2_000, 2, &cfg), 2_200); // Game initial thumb
+        assert_eq!(js.stationary_lock_dis(9, 95, 70, 1_500, 8, &cfg), 500); // Game post-stable tip
+        assert_eq!(js.stationary_lock_dis(14, 110, 90, 1_500, 8, &cfg), 600); // Game post-stable med
+        assert_eq!(js.stationary_lock_dis(22, 145, 100, 2_000, 8, &cfg), 800); // Game post-stable thumb
     }
 
     #[test]
     fn test_unified_one_to_one_tracking_identical_across_daily_and_game() {
-        // Unified 240 Hz 1:1 tracking: verify identical coordinates regardless of `cfg.game_mode`,
-        // <= 0.65 px steady tracking error at 300/600/3000 px/s, and exact 0.0000 px overshoot.
+        // Daily UI vs Game Mode separation at breakout, converging to identical pure-hardware
+        // 240 Hz 1:1 tracking (<= 0.65 px steady lag, exact 0.0000 px overshoot) once moving.
         for speed_px_per_s in [300.0f32, 600.0f32, 3000.0f32] {
             let mut cfg_daily = AlgConfig::for_tianma();
             cfg_daily.game_mode = false;
@@ -1652,16 +2078,22 @@ mod tests {
                 );
                 assert_eq!(cnt, 1);
                 assert_eq!(cnt_g, 1);
-                assert_eq!(
-                    out_daily[0].y, out_game[0].y,
-                    "speed {speed_px_per_s} frame {frame}: daily and game mode must be bit-identical"
+                // Game mode breaks out sooner than or equal to daily UI.
+                assert!(
+                    out_game[0].y >= out_daily[0].y,
+                    "speed {speed_px_per_s} frame {frame}: game mode must be >= daily UI responsiveness"
                 );
                 assert!(
-                    out_daily[0].y <= raw_y,
-                    "speed {speed_px_per_s} frame {frame}: zero overshoot violated raw={raw_y} out={}",
-                    out_daily[0].y
+                    out_daily[0].y <= raw_y && out_game[0].y <= raw_y,
+                    "speed {speed_px_per_s} frame {frame}: zero overshoot violated raw={raw_y} daily={} game={}",
+                    out_daily[0].y,
+                    out_game[0].y
                 );
-                if frame >= 28 {
+                if frame >= 30 {
+                    assert_eq!(
+                        out_daily[0].y, out_game[0].y,
+                        "speed {speed_px_per_s} frame {frame}: once moving, daily & game must track bit-identically 1:1"
+                    );
                     let err_px = ((raw_y - out_daily[0].y).abs() as f32) * 0.01;
                     assert!(
                         err_px <= 0.65,
@@ -1918,5 +2350,326 @@ mod tests {
         assert_eq!(out[0].status, STATUS_UP);
         assert_eq!(out[0].x, 42_345, "tap ACTION_UP must stay anchored");
         assert_eq!(out[0].y, 111_222, "tap ACTION_UP must stay anchored");
+    }
+
+    #[test]
+    fn test_angled_fingertip_landing_zero_net_output() {
+        let cfg = AlgConfig::for_tianma();
+        let mut tracker = TrackerState::new();
+        let mut out = [TrackedFinger::default(); MAX_FINGERS];
+        let mut cands = [TouchCandidate::default(); MAX_SLOTS];
+
+        // Part A: Grazing angled edge on frame 0 (area=5, peak=360, prev_peak_diff=150)
+        // followed by core impact 18 px away on frame 1 -> frame 0 is held 1 frame (4.17 ms)
+        // so ACTION_DOWN anchors directly on the core with 0 px landing drift.
+        cands[0] = make_cand(60_000, 130_000, 360, 5, 8, 18);
+        cands[0].prev_peak_diff = 150;
+        let cnt0 = tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out);
+        assert_eq!(cnt0, 0, "grazing rim must wait 1 frame before anchoring ACTION_DOWN");
+
+        cands[0] = make_cand(61_800, 130_000, 540, 10, 8, 18);
+        let cnt1 = tracker.process_frame(&cands, 1, &cfg, 4.167, 4_167, &mut out);
+        assert_eq!(cnt1, 1);
+        assert_eq!(out[0].status, STATUS_DOWN);
+        assert_eq!(out[0].x, 61_800, "ACTION_DOWN must anchor on settled finger core");
+
+        // Subsequent pad flattening (+15 px while area/peak expand) must produce 0 px net movement.
+        let expand_seq: &[(i32, i32, i32)] = &[
+            (62_300, 580, 11),
+            (62_800, 620, 13),
+            (63_100, 650, 14),
+            (63_300, 660, 14),
+            (63_300, 660, 14),
+        ];
+        for (i, &(x, peak, area)) in expand_seq.iter().enumerate() {
+            cands[0] = make_cand(x, 130_000, peak, area, 8, 18);
+            let cnt = tracker.process_frame(&cands, 1, &cfg, 4.167, (i as u64 + 2) * 4_167, &mut out);
+            assert_eq!(cnt, 1);
+            assert_eq!(out[0].x, 61_800, "pad expansion frame {i} must stay 0 px drift");
+            assert_eq!(out[0].y, 130_000);
+        }
+        let cnt_up = tracker.process_frame(&cands, 0, &cfg, 4.167, 40_000, &mut out);
+        assert_eq!(cnt_up, 1);
+        assert_eq!(out[0].status, STATUS_UP);
+        assert_eq!(out[0].x, 61_800, "angled tap ACTION_UP must report 0 px net drift");
+
+        // Part B: Mature angled landing (`area=8, peak=450`) that immediately expands
+        // +21 px across frames 1..5 (`deforming_land` blocks early breakout, full 22 px lock holds).
+        tracker.reset();
+        cands[0] = make_cand(50_000, 120_000, 450, 8, 7, 16);
+        cands[0].cov_kappa_milli = 2_600;
+        let c0 = tracker.process_frame(&cands, 1, &cfg, 4.167, 100_000, &mut out);
+        assert_eq!(c0, 1);
+        assert_eq!(out[0].status, STATUS_DOWN);
+        let anchor_x = out[0].x;
+        let land_jump: &[(i32, i32, i32)] = &[
+            (50_500, 510, 10),
+            (51_100, 570, 12),
+            (51_600, 620, 14),
+            (52_000, 660, 15),
+            (52_100, 670, 15), // +21.0 px total flattening shift
+        ];
+        for (i, &(x, peak, area)) in land_jump.iter().enumerate() {
+            cands[0] = make_cand(x, 120_000, peak, area, 7, 16);
+            cands[0].cov_kappa_milli = 2_600;
+            let c = tracker.process_frame(&cands, 1, &cfg, 4.167, 100_000 + (i as u64 + 1) * 4_167, &mut out);
+            assert_eq!(c, 1);
+            assert_eq!(out[0].x, anchor_x, "angled 21 px pad-expansion frame {i} drifted");
+        }
+        let cup = tracker.process_frame(&cands, 0, &cfg, 4.167, 130_000, &mut out);
+        assert_eq!(cup, 1);
+        assert_eq!(out[0].status, STATUS_UP);
+        assert_eq!(out[0].x, anchor_x, "angled 21 px tap must yield 0 px net movement");
+    }
+
+    #[test]
+    fn test_flat_thumb_tap_roll_stays_under_touch_slop_zero_drift() {
+        let cfg = AlgConfig::for_tianma();
+        let mut tracker = TrackerState::new();
+        let mut out = [TrackedFinger::default(); MAX_FINGERS];
+        let mut cands = [TouchCandidate::default(); MAX_SLOTS];
+
+        // Flat thumb (`area >= 18`) lands and rolls 29.0 px (exceeding Android touchSlop 25.2 px
+        // in raw space) during pad compression + decelerating thumb settling, then lifts cleanly.
+        let anchor_x = 64_000;
+        let anchor_y = 180_000;
+        cands[0] = make_cand(anchor_x, anchor_y, 480, 18, 9, 25);
+        let c0 = tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out);
+        assert_eq!(c0, 1);
+        assert_eq!(out[0].status, STATUS_DOWN);
+
+        // 8-frame realistic 29 px flat-thumb landing roll (pad expands 18->24, peak rises, settles).
+        let thumb_roll: &[(i32, i32, i32)] = &[
+            (600, 540, 20),
+            (1_250, 600, 22),
+            (1_850, 640, 24),
+            (2_300, 660, 24),
+            (2_600, 665, 24),
+            (2_800, 660, 24),
+            (2_880, 655, 24),
+            (2_900, 650, 24), // +29.0 px raw roll!
+        ];
+        for (i, &(dy, peak, area)) in thumb_roll.iter().enumerate() {
+            cands[0] = make_cand(anchor_x, anchor_y + dy, peak, area, 9, 25);
+            let cnt = tracker.process_frame(&cands, 1, &cfg, 4.167, (i as u64 + 1) * 4_167, &mut out);
+            assert_eq!(cnt, 1);
+            assert_eq!(
+                out[0].y, anchor_y,
+                "flat-thumb 29 px tap roll frame {i} must stay locked at 0 px drift"
+            );
+        }
+
+        // Lift cleanly -> 0 px net movement (strictly < 25.2 px touchSlop).
+        let cup = tracker.process_frame(&cands, 0, &cfg, 4.167, 45_000, &mut out);
+        assert_eq!(cup, 1);
+        assert_eq!(out[0].status, STATUS_UP);
+        assert_eq!(out[0].x, anchor_x);
+        assert_eq!(out[0].y, anchor_y);
+    }
+
+    #[test]
+    fn test_gradual_240hz_peel_off_lift_zero_drift_and_fast_flick_preserved() {
+        let cfg = AlgConfig::for_tianma();
+        let mut tracker = TrackerState::new();
+        let mut out = [TrackedFinger::default(); MAX_FINGERS];
+        let mut cands = [TouchCandidate::default(); MAX_SLOTS];
+
+        // Case 1: Clean tap held for 16 frames (past initial window so post-stable lock is 8 px),
+        // followed by a 6-frame gradual 240 Hz peel-off (14-16% peak drop/frame + 25 px raw slide).
+        let anchor_x = 60_000;
+        let anchor_y = 140_000;
+        cands[0] = make_cand(anchor_x, anchor_y, 650, 10, 8, 19);
+        assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out), 1);
+        for f in 1..=16u64 {
+            cands[0] = make_cand(anchor_x, anchor_y, 650, 10, 8, 19);
+            assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, f * 4_167, &mut out), 1);
+            assert_eq!(out[0].x, anchor_x);
+        }
+
+        // 6-frame gradual peel-off: ~15%/frame peak decay + 25.0 px raw X centroid slide
+        // (would cross 8 px post-stable lock on frame 2 without multi-frame `slow_up`!).
+        let peel_frames: &[(i32, i32, i32)] = &[
+            (420, 552, 10),   // -15.1%, +4.2 px
+            (840, 469, 9),    // -15.0% (72.2% of peak_max), +8.4 px -> peel_latched!
+            (1_260, 398, 8),  // -15.1%, +12.6 px
+            (1_680, 338, 7),  // -15.1%, +16.8 px
+            (2_100, 287, 6),  // -15.1%, +21.0 px
+            (2_500, 244, 5),  // -15.0%, +25.0 px
+        ];
+        for (i, &(dx, peak, area)) in peel_frames.iter().enumerate() {
+            cands[0] = make_cand(anchor_x + dx, anchor_y, peak, area, 8, 19);
+            let cnt = tracker.process_frame(
+                &cands,
+                1,
+                &cfg,
+                4.167,
+                (17 + i as u64) * 4_167,
+                &mut out,
+            );
+            assert_eq!(cnt, 1);
+            assert_eq!(
+                out[0].x, anchor_x,
+                "tap gradual peel-off frame {i} (dx={dx}, peak={peak}) leaked drift"
+            );
+        }
+        let cup = tracker.process_frame(&cands, 0, &cfg, 4.167, 24 * 4_167, &mut out);
+        assert_eq!(cup, 1);
+        assert_eq!(out[0].status, STATUS_UP);
+        assert_eq!(out[0].x, anchor_x, "tap peel-off ACTION_UP must report 0 px drift");
+
+        // Case 2: Unlocked slow drag stops briefly (not long enough for 80 ms stillness re-lock)
+        // and immediately peels off over 6 frames with +25 px slide -> 0 px lift-off drift!
+        tracker.reset();
+        let mut x = 40_000;
+        cands[0] = make_cand(x, anchor_y, 650, 10, 5, 19);
+        assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out), 1);
+        // Drag 40 px at ~360 px/s (+1.5 px/frame) to unlock, then settle 6 frames.
+        for f in 1..=28u64 {
+            x += 150;
+            cands[0] = make_cand(x, anchor_y, 650, 10, 6, 19);
+            assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, f * 4_167, &mut out), 1);
+        }
+        for f in 29..=34u64 {
+            cands[0] = make_cand(x, anchor_y, 650, 10, 6, 19);
+            assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, f * 4_167, &mut out), 1);
+        }
+        let pre_lift_x = out[0].x;
+        for (i, &(dx, peak, area)) in peel_frames.iter().enumerate() {
+            cands[0] = make_cand(x + dx, anchor_y, peak, area, 6, 19);
+            assert_eq!(
+                tracker.process_frame(&cands, 1, &cfg, 4.167, (35 + i as u64) * 4_167, &mut out),
+                1
+            );
+            assert_eq!(
+                out[0].x, pre_lift_x,
+                "post-drag peel-off frame {i} must stay frozen at 0 px lift-off drift"
+            );
+        }
+        assert_eq!(tracker.process_frame(&cands, 0, &cfg, 4.167, 42 * 4_167, &mut out), 1);
+        assert_eq!(out[0].status, STATUS_UP);
+        assert_eq!(out[0].x, pre_lift_x);
+
+        // Case 3: Active high-speed 1500 px/s flick lifting off over 3 frames must NOT stall!
+        tracker.reset();
+        let mut fx = 30_000;
+        cands[0] = make_cand(fx, anchor_y, 650, 10, 4, 19);
+        assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out), 1);
+        for f in 1..=20u64 {
+            fx += 625; // 1500 px/s @ 240 Hz
+            cands[0] = make_cand(fx, anchor_y, 650, 10, 6, 19);
+            assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, f * 4_167, &mut out), 1);
+        }
+        let before_flick_lift = out[0].x;
+        for (i, &(peak, area)) in [(540, 9), (440, 8), (350, 7)].iter().enumerate() {
+            fx += 625;
+            cands[0] = make_cand(fx, anchor_y, peak, area, 7, 19);
+            assert_eq!(
+                tracker.process_frame(&cands, 1, &cfg, 4.167, (21 + i as u64) * 4_167, &mut out),
+                1
+            );
+        }
+        assert!(
+            out[0].x >= before_flick_lift + 1_500,
+            "1500 px/s intentional flick must preserve fling velocity during lift-off: before={before_flick_lift} after={}",
+            out[0].x
+        );
+    }
+
+    #[test]
+    fn test_deliberate_swipe_crisp_breakout_smooth_pullout_and_zero_overshoot() {
+        for game_mode in [false, true] {
+            for speed_px_s in [300.0f32, 600.0f32, 1200.0f32] {
+                let mut cfg = AlgConfig::for_tianma();
+                cfg.game_mode = game_mode;
+                let mut tracker = TrackerState::new();
+                let mut out = [TrackedFinger::default(); MAX_FINGERS];
+                let mut cands = [TouchCandidate::default(); MAX_SLOTS];
+
+                let start_x = 40_000;
+                let y = 140_000;
+                let step_sr = round_i32((speed_px_s / 240.0) * 100.0);
+
+                // Steady fingertip core (`area = 9`, `peak = 600`).
+                cands[0] = make_cand(start_x, y, 600, 9, 6, 19);
+                assert_eq!(tracker.process_frame(&cands, 1, &cfg, 4.167, 0, &mut out), 1);
+                assert_eq!(out[0].x, start_x);
+
+                let mut prev_out_x = start_x;
+                let mut breakout_raw_dx_px: Option<f32> = None;
+                let mut max_frame_step_sr = 0i32;
+
+                for f in 1..=35i32 {
+                    let raw_x = start_x + f * step_sr;
+                    cands[0] = make_cand(raw_x, y, 600, 9, 6, 19);
+                    assert_eq!(
+                        tracker.process_frame(&cands, 1, &cfg, 4.167, (f as u64) * 4_167, &mut out),
+                        1
+                    );
+                    let ox = out[0].x;
+                    assert!(
+                        ox >= prev_out_x && ox <= raw_x,
+                        "game={game_mode} v={speed_px_s} f={f}: monotonic/zero-overshoot violated prev={prev_out_x} out={ox} raw={raw_x}"
+                    );
+                    let frame_delta = ox - prev_out_x;
+                    if frame_delta > max_frame_step_sr {
+                        max_frame_step_sr = frame_delta;
+                    }
+                    if breakout_raw_dx_px.is_none() && ox > start_x {
+                        breakout_raw_dx_px = Some(((raw_x - start_x) as f32) * 0.01);
+                    }
+                    prev_out_x = ox;
+                }
+
+                // 1. Early directional-coherence breakout must be far snappier than stock 32 px:
+                //    <= max(early_lock + 1 step, COH_TIP_STEPS * step) (12.5 ms @ 1200 px/s).
+                let bo = breakout_raw_dx_px.expect("deliberate swipe must break out");
+                let step_px = (step_sr as f32) * 0.01;
+                let max_bo_px =
+                    (if game_mode { 9.5 } else { 12.5 } + step_px).max((COH_TIP_STEPS as f32) * step_px + 0.1);
+                assert!(
+                    bo <= max_bo_px,
+                    "game={game_mode} v={speed_px_s}: breakout at {bo:.2} px exceeded {max_bo_px:.2} px"
+                );
+
+                // 2. Smooth pull-out: max single-frame step must NEVER exhibit a harsh teleport jump
+                //    (capped well below naive `offset/2` jump).
+                let max_allowed_step_sr = step_sr + (step_sr / 2).max(260);
+                assert!(
+                    max_frame_step_sr <= max_allowed_step_sr,
+                    "game={game_mode} v={speed_px_s}: pull-out jump {max_frame_step_sr} sr exceeded smooth bound {max_allowed_step_sr} sr"
+                );
+
+                // 3. Steady 1:1 tracking (<= 0.65 px lag) by frame 35.
+                let final_raw = start_x + 35 * step_sr;
+                let final_err_px = ((final_raw - prev_out_x) as f32) * 0.01;
+                assert!(
+                    final_err_px <= 0.65,
+                    "game={game_mode} v={speed_px_s}: final 1:1 lag {final_err_px:.3} px > 0.65 px"
+                );
+
+                // 4. Instant 180-degree reversal right after steady swipe: exact 0.0000 px apex overshoot!
+                let apex_x = final_raw;
+                for r in 1..=8i32 {
+                    let raw_x = apex_x - r * step_sr;
+                    cands[0] = make_cand(raw_x, y, 600, 9, 6, 19);
+                    assert_eq!(
+                        tracker.process_frame(
+                            &cands,
+                            1,
+                            &cfg,
+                            4.167,
+                            (35 + r as u64) * 4_167,
+                            &mut out
+                        ),
+                        1
+                    );
+                    assert!(
+                        out[0].x <= apex_x,
+                        "game={game_mode} v={speed_px_s} rev={r}: apex overshoot violated out={} apex={apex_x}",
+                        out[0].x
+                    );
+                }
+            }
+        }
     }
 }

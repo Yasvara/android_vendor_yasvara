@@ -271,6 +271,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
         int32_t pci = -1;
         int32_t channel = 0;
         int32_t bw_khz = 0;
+        int32_t nr_arfcn = 0;
+        int32_t nr_bw_khz = 0;
+        int32_t inet_cid = -1;
         int32_t lte_ca_active = 0;
         std::array<YasvaraRildCaScell, 8> scells{};
         int32_t scell_count = 0;
@@ -279,6 +282,8 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
                 slot_, plmn_buf.data(), static_cast<int32_t>(plmn_buf.size()),
                 &tac, &cid, &endc, &dcnr);
             yasvara_rild_get_cell_rf_info(slot_, &pci, &channel);
+            yasvara_rild_get_nr_rf_info(slot_, &nr_arfcn, &nr_bw_khz);
+            inet_cid = yasvara_rild_get_active_internet_cid(slot_);
             yasvara_rild_get_cell_bandwidth_and_ca(
                 slot_, &bw_khz, &lte_ca_active,
                 scells.data(), static_cast<int32_t>(scells.size()), &scell_count);
@@ -312,7 +317,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
             if (pcc_initialized_ && pcc_client_gen_ == client_gen &&
                 last_pcc_rat_ == state_rat && last_pcc_nr_sec_ == nr_secondary &&
                 last_pcc_channel_ == channel && last_pcc_pci_ == pci &&
-                last_pcc_bw_khz_ == bw_khz && last_pcc_scell_sig_ == scell_sig) {
+                last_pcc_bw_khz_ == bw_khz && last_pcc_scell_sig_ == scell_sig &&
+                last_pcc_nr_arfcn_ == nr_arfcn && last_pcc_nr_bw_khz_ == nr_bw_khz &&
+                last_pcc_inet_cid_ == inet_cid) {
                 return;
             }
             pcc_initialized_ = true;
@@ -323,6 +330,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
             last_pcc_pci_ = pci;
             last_pcc_bw_khz_ = bw_khz;
             last_pcc_scell_sig_ = scell_sig;
+            last_pcc_nr_arfcn_ = nr_arfcn;
+            last_pcc_nr_bw_khz_ = nr_bw_khz;
+            last_pcc_inet_cid_ = inet_cid;
         }
 
         std::vector<PhysicalChannelConfig> configs;
@@ -340,6 +350,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
                 primary.cellBandwidthDownlinkKhz = (bw_khz > 0) ? bw_khz : 0;
                 primary.cellBandwidthUplinkKhz = (bw_khz > 0) ? bw_khz : 0;
                 primary.physicalCellId = (pci >= 0 && pci <= 503) ? pci : -1;
+                if (inet_cid >= 0) {
+                    primary.contextIds = {inet_cid};
+                }
                 if (eutran_band != 0) {
                     primary.band.set<PhysicalChannelConfigBand::eutranBand>(
                         static_cast<EutranBands>(eutran_band));
@@ -347,10 +360,13 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
                 configs.push_back(std::move(primary));
             }
 
-            // Emit real LTE Carrier Aggregation secondary carriers (from QMI 0x00AC)
+            // Emit only ACTIVATED LTE Carrier Aggregation secondary carriers (from QMI 0x00AC)
             // so Android ServiceStateTracker populates mCellBandwidths & isUsingCarrierAggregation.
             for (int32_t i = 0; i < scell_count; ++i) {
                 const auto& sc = scells[static_cast<size_t>(i)];
+                if (!sc.activated) {
+                    continue;
+                }
                 const int32_t sc_band = (sc.earfcn > 0) ? earfcnToEutranBand(sc.earfcn) : 0;
                 PhysicalChannelConfig secondary{};
                 secondary.status = CellConnectionStatus::SECONDARY_SERVING;
@@ -361,6 +377,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
                 secondary.cellBandwidthDownlinkKhz = (sc.bandwidth_khz > 0) ? sc.bandwidth_khz : 0;
                 secondary.cellBandwidthUplinkKhz = 0;
                 secondary.physicalCellId = (sc.pci >= 0 && sc.pci <= 503) ? sc.pci : -1;
+                if (inet_cid >= 0) {
+                    secondary.contextIds = {inet_cid};
+                }
                 if (sc_band != 0) {
                     secondary.band.set<PhysicalChannelConfigBand::eutranBand>(
                         static_cast<EutranBands>(sc_band));
@@ -368,15 +387,25 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
                 configs.push_back(std::move(secondary));
             }
 
-            if (nr_secondary) {
+            // Only emit NR SECONDARY_SERVING when real NR bandwidth is known (> 0) so
+            // ServiceStateTracker never discards mCellBandwidths on a zero-bandwidth entry.
+            if (nr_secondary && nr_bw_khz > 0) {
+                const int32_t ngran_band = (nr_arfcn > 0) ? nrarfcnToNgranBand(nr_arfcn) : 0;
                 PhysicalChannelConfig secondary{};
                 secondary.status = CellConnectionStatus::SECONDARY_SERVING;
                 secondary.rat = RadioTechnology::NR;
-                secondary.downlinkChannelNumber = INT_MAX;
+                secondary.downlinkChannelNumber = (nr_arfcn > 0) ? nr_arfcn : INT_MAX;
                 secondary.uplinkChannelNumber = INT_MAX;
-                secondary.cellBandwidthDownlinkKhz = 0;
+                secondary.cellBandwidthDownlinkKhz = nr_bw_khz;
                 secondary.cellBandwidthUplinkKhz = 0;
                 secondary.physicalCellId = -1;
+                if (inet_cid >= 0) {
+                    secondary.contextIds = {inet_cid};
+                }
+                if (ngran_band != 0) {
+                    secondary.band.set<PhysicalChannelConfigBand::ngranBand>(
+                        static_cast<NgranBands>(ngran_band));
+                }
                 configs.push_back(std::move(secondary));
             }
         } else if (registered && is_nr_sa) {
@@ -389,6 +418,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
             primary.cellBandwidthDownlinkKhz = (bw_khz > 0) ? bw_khz : 0;
             primary.cellBandwidthUplinkKhz = (bw_khz > 0) ? bw_khz : 0;
             primary.physicalCellId = (pci >= 0 && pci <= 1007) ? pci : -1;
+            if (inet_cid >= 0) {
+                primary.contextIds = {inet_cid};
+            }
             if (ngran_band != 0) {
                 primary.band.set<PhysicalChannelConfigBand::ngranBand>(
                     static_cast<NgranBands>(ngran_band));
@@ -1332,6 +1364,9 @@ class YasvaraRadioNetwork final : public BnRadioNetwork {
     int32_t last_pcc_pci_ = -1;
     int32_t last_pcc_bw_khz_ = 0;
     uint64_t last_pcc_scell_sig_ = 0;
+    int32_t last_pcc_nr_arfcn_ = 0;
+    int32_t last_pcc_nr_bw_khz_ = 0;
+    int32_t last_pcc_inet_cid_ = -1;
     ClientCallbackSlot<IRadioNetworkResponse, IRadioNetworkIndication> callbacks_;
 };
 

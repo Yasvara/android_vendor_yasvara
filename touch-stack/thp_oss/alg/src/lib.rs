@@ -1065,6 +1065,8 @@ impl ModeCmdQueue {
 struct ModeAtomicMirror {
     game_mode: AtomicI32,
     up_threshold_step: AtomicI32,
+    tolerance_level: AtomicI32,
+    tap_stability_level: AtomicI32,
     expert_mode: AtomicI32,
     edge_filter_level: AtomicI32,
     panel_orientation: AtomicI32,
@@ -1083,6 +1085,8 @@ impl ModeAtomicMirror {
         Self {
             game_mode: AtomicI32::new(0),
             up_threshold_step: AtomicI32::new(2),
+            tolerance_level: AtomicI32::new(1),
+            tap_stability_level: AtomicI32::new(1),
             expert_mode: AtomicI32::new(0),
             edge_filter_level: AtomicI32::new(0),
             panel_orientation: AtomicI32::new(0),
@@ -1104,6 +1108,10 @@ impl ModeAtomicMirror {
             modes::alg_get_common_data(cfg, modes::MODE_UP_THRESHOLD),
             Ordering::Release,
         );
+        self.tolerance_level
+            .store(cfg.tolerance_level as i32, Ordering::Release);
+        self.tap_stability_level
+            .store(cfg.tap_stability_level as i32, Ordering::Release);
         self.expert_mode.store(
             modes::alg_get_common_data(cfg, modes::MODE_EXPERT_MODE),
             Ordering::Release,
@@ -1144,6 +1152,22 @@ impl ModeAtomicMirror {
             }
             modes::MODE_UP_THRESHOLD | modes::MODE_FINE_UP_THRESHOLD => {
                 self.up_threshold_step
+                    .store(value.clamp(0, 4), Ordering::Release);
+            }
+            modes::MODE_TOLERANCE => {
+                self.tolerance_level
+                    .store(value.clamp(0, 2), Ordering::Release);
+            }
+            modes::MODE_FINE_TOLERANCE => {
+                self.tolerance_level
+                    .store(value.clamp(0, 4), Ordering::Release);
+            }
+            modes::MODE_TAP_STABILITY => {
+                self.tap_stability_level
+                    .store(value.clamp(0, 2), Ordering::Release);
+            }
+            modes::MODE_FINE_TAP_STABILITY => {
+                self.tap_stability_level
                     .store(value.clamp(0, 4), Ordering::Release);
             }
             modes::MODE_EXPERT_MODE => {
@@ -1204,6 +1228,12 @@ impl ModeAtomicMirror {
             modes::MODE_GAME_MODE => self.game_mode.load(Ordering::Acquire),
             modes::MODE_UP_THRESHOLD | modes::MODE_FINE_UP_THRESHOLD => {
                 self.up_threshold_step.load(Ordering::Acquire)
+            }
+            modes::MODE_TOLERANCE | modes::MODE_FINE_TOLERANCE => {
+                self.tolerance_level.load(Ordering::Acquire)
+            }
+            modes::MODE_TAP_STABILITY | modes::MODE_FINE_TAP_STABILITY => {
+                self.tap_stability_level.load(Ordering::Acquire)
             }
             modes::MODE_EXPERT_MODE => self.expert_mode.load(Ordering::Acquire),
             modes::MODE_EDGE_FILTER
@@ -1444,17 +1474,19 @@ unsafe extern "C" fn alg_mod_parse_config(
                 let rd = |k: &[u8], def: i32| -> i32 { get_int(tree, k.as_ptr(), def) };
                 cfg.use_diff_frame = rd(b"project_infor.use_diff_frame\0", i32::from(cfg.use_diff_frame)) != 0;
                 cfg.base_mode = rd(b"project_infor.dif_base_mode\0", cfg.base_mode);
-                cfg.first_jitter_lock_dis = rd(b"jitter.first_jitter_lock_dis\0", cfg.first_jitter_lock_dis).clamp(1, 8);
-                cfg.first_jitter_lock_dis_game = rd(b"jitter.first_jitter_lock_dis_game_mode\0", cfg.first_jitter_lock_dis_game).clamp(1, 8);
-                cfg.first_jitter_max = rd(b"jitter.first_jitter_lock_dis_max\0", cfg.first_jitter_max).clamp(1, 8);
-                cfg.first_jitter_min = rd(b"jitter.first_jitter_lock_dis_min\0", cfg.first_jitter_min).clamp(1, 8);
-                cfg.stable_jitter_lock_dis = rd(b"jitter.stable_jitter_lock_dis\0", cfg.stable_jitter_lock_dis).clamp(1, 8);
-                cfg.stable_jitter_lock_dis_game = rd(b"jitter.stable_jitter_lock_dis_game_mode\0", cfg.stable_jitter_lock_dis_game).clamp(1, 8);
+                cfg.first_jitter_lock_dis = rd(b"jitter.first_jitter_lock_dis\0", cfg.first_jitter_lock_dis).clamp(4, 40);
+                cfg.first_jitter_lock_dis_game = rd(b"jitter.first_jitter_lock_dis_game_mode\0", cfg.first_jitter_lock_dis_game).clamp(4, 30);
+                cfg.first_jitter_max = rd(b"jitter.first_jitter_lock_dis_max\0", cfg.first_jitter_max).clamp(6, 40);
+                cfg.first_jitter_min = rd(b"jitter.first_jitter_lock_dis_min\0", cfg.first_jitter_min).clamp(4, 24);
+                cfg.first_jitter_stable_frame = rd(b"jitter.first_jitter_stable_frame\0", cfg.first_jitter_stable_frame as i32).clamp(4, 30) as u32;
+                cfg.first_jitter_stable_frame_game = rd(b"jitter.first_jitter_stable_frame_game_mode\0", cfg.first_jitter_stable_frame_game as i32).clamp(4, 20) as u32;
+                cfg.stable_jitter_lock_dis = rd(b"jitter.stable_jitter_lock_dis\0", cfg.stable_jitter_lock_dis).clamp(2, 20);
+                cfg.stable_jitter_lock_dis_game = rd(b"jitter.stable_jitter_lock_dis_game_mode\0", cfg.stable_jitter_lock_dis_game).clamp(2, 16);
                 cfg.move_jitter_lock_dis = 0;
                 cfg.move_jitter_max = 0;
                 cfg.move_jitter_min = 0;
                 cfg.up_jitter_lock_dis = rd(b"jitter.up_jitter_lock_dis\0", cfg.up_jitter_lock_dis).max(30);
-                cfg.big_thumb_lock_dis = rd(b"jitter.big_thumb_lock_dis\0", cfg.big_thumb_lock_dis).clamp(4, 8);
+                cfg.big_thumb_lock_dis = rd(b"jitter.big_thumb_lock_dis\0", cfg.big_thumb_lock_dis).clamp(8, 60);
                 cfg.ic_report_rate_hz = 240;
                 cfg.idle_time_ms = 500;
                 cfg.idle_baseline_time_ms = 400;
@@ -2730,5 +2762,107 @@ mod tests {
             }
         }
         assert!(down_seen && move_frames >= 8, "expected ACTION_DOWN + >=8 continuous MOVE frames, got down={down_seen}, moves={move_frames}");
+    }
+
+    #[test]
+    fn parse_config_preserves_kinetic_tap_lock_ini_values_and_mode_tap_stability() {
+        let _guard = BRIDGE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        unsafe extern "C" fn mock_get_int(_tree: *const c_void, key: *const u8, def: i32) -> i32 {
+            if key.is_null() {
+                return def;
+            }
+            let mut len = 0usize;
+            while len < 128 && *key.add(len) != 0 {
+                len += 1;
+            }
+            let k = core::slice::from_raw_parts(key, len);
+            match k {
+                b"project_infor.project_vendor_id" => types::VENDOR_ID_TIANMA as i32,
+                b"jitter.first_jitter_lock_dis" => 18,
+                b"jitter.first_jitter_lock_dis_game_mode" => 12,
+                b"jitter.first_jitter_lock_dis_max" => 18,
+                b"jitter.first_jitter_lock_dis_min" => 8,
+                b"jitter.first_jitter_stable_frame" => 14,
+                b"jitter.first_jitter_stable_frame_game_mode" => 8,
+                b"jitter.stable_jitter_lock_dis" => 8,
+                b"jitter.stable_jitter_lock_dis_game_mode" => 5,
+                b"jitter.big_thumb_lock_dis" => 34,
+                b"jitter.move_jitter_lock_dis" => 6, // must stay forced to 0
+                _ => def,
+            }
+        }
+
+        let cb = ThpAlgCallback::zeroed();
+        unsafe {
+            let ops = register_alg_module(&cb);
+            let ops_ref = &*ops;
+            assert_eq!((ops_ref.init.unwrap())(0), 0);
+
+            let cfg_ops = ThpConfigOps {
+                reserved_00: ptr::null_mut(),
+                get_int: Some(mock_get_int),
+                get_int_array: None,
+                get_string: None,
+            };
+            let dummy_tree = 1u8;
+            assert_eq!(
+                (ops_ref.parse_config.unwrap())(
+                    ptr::null_mut(),
+                    &dummy_tree as *const u8 as *mut c_void,
+                    &cfg_ops as *const ThpConfigOps as *mut c_void,
+                    -1,
+                    128_000,
+                    277_200,
+                    39,
+                    18,
+                ),
+                0
+            );
+
+            let ctx = (*addr_of!(ALG_BRIDGE)).ctx;
+            assert!(!ctx.is_null());
+            let cfg = &(*ctx).cfg;
+            assert_eq!(cfg.first_jitter_lock_dis, 18);
+            assert_eq!(cfg.first_jitter_lock_dis_game, 12);
+            assert_eq!(cfg.first_jitter_max, 18);
+            assert_eq!(cfg.first_jitter_min, 8);
+            assert_eq!(cfg.first_jitter_stable_frame, 14);
+            assert_eq!(cfg.first_jitter_stable_frame_game, 8);
+            assert_eq!(cfg.stable_jitter_lock_dis, 8);
+            assert_eq!(cfg.stable_jitter_lock_dis_game, 5);
+            assert_eq!(cfg.big_thumb_lock_dis, 34);
+            assert_eq!(cfg.move_jitter_lock_dis, 0);
+
+            // SET + GET MODE_TAP_STABILITY (5) through bridge mirror
+            let mut cmd = ThpCommonData {
+                touch_id: 0,
+                cmd: THP_CMD_SET_CUR_VALUE,
+                mode: modes::MODE_TAP_STABILITY as u16,
+                data_len: 1,
+                reserved_pad: 0,
+                data_buf: [0; 256],
+            };
+            cmd.data_buf[0] = 2;
+            let mut fwd = 99i32;
+            assert_eq!((ops_ref.receive_common_data.unwrap())(&mut cmd, &mut fwd), 0);
+            assert_eq!(fwd, 0);
+
+            let mut get_cmd = ThpCommonData {
+                touch_id: 0,
+                cmd: THP_CMD_GET_CUR_VALUE,
+                mode: modes::MODE_TAP_STABILITY as u16,
+                data_len: 0,
+                reserved_pad: 0,
+                data_buf: [0; 256],
+            };
+            assert_eq!(
+                (ops_ref.receive_common_data.unwrap())(&mut get_cmd, ptr::null_mut()),
+                0
+            );
+            assert_eq!(get_cmd.data_buf[0], 2);
+
+            assert_eq!((ops_ref.exit_fn.unwrap())(), 0);
+        }
     }
 }

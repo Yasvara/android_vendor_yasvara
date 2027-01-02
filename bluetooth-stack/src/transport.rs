@@ -1605,6 +1605,7 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 16];
     let mut tx_offset: usize = 0;
     let mut pending_ibs_tx = PendingIbsQueue::default();
+    let mut vote_off_err_retries: u8 = 0;
 
     'event_loop: loop {
         // SAFETY: `events` is a valid writable array of 16 `epoll_event`s.
@@ -1748,16 +1749,39 @@ fn run_uart_epoll_loop(mut ctx: UartLoopCtx) {
                 TOK_TMR_VOTE_OFF => {
                     drain_u64_fd(timers.vote_off.as_raw_fd());
                     if ctx.ibs.clock_votes() == 0 {
-                        if let Err(e) = ctx.uart.vote_clock_off() {
-                            if e.kind() == io::ErrorKind::WouldBlock
-                                || e.kind() == io::ErrorKind::Interrupted
+                        match ctx.uart.vote_clock_off() {
+                            Ok(()) => {
+                                vote_off_err_retries = 0;
+                            }
+                            Err(e)
+                                if e.kind() == io::ErrorKind::WouldBlock
+                                    || e.kind() == io::ErrorKind::Interrupted =>
                             {
                                 debug!("UART TIOCPMPUT deferred ({e}); re-arming vote_off timer");
                                 arm_timerfd_oneshot(timers.vote_off.as_raw_fd(), VOTE_OFF_RETRY_MS);
-                            } else {
-                                warn!("UART TIOCPMPUT failed: {e}");
+                            }
+                            Err(e) => {
+                                let raw = e.raw_os_error();
+                                if raw != Some(libc::EPERM)
+                                    && raw != Some(libc::ENOTTY)
+                                    && vote_off_err_retries < 5
+                                {
+                                    vote_off_err_retries += 1;
+                                    warn!(
+                                        "UART TIOCPMPUT failed ({e}); retry {vote_off_err_retries}/5"
+                                    );
+                                    arm_timerfd_oneshot(
+                                        timers.vote_off.as_raw_fd(),
+                                        VOTE_OFF_RETRY_MS,
+                                    );
+                                } else {
+                                    warn!("UART TIOCPMPUT failed: {e}");
+                                    vote_off_err_retries = 0;
+                                }
                             }
                         }
+                    } else {
+                        vote_off_err_retries = 0;
                     }
                 }
                 TOK_TMR_SPURIOUS => {

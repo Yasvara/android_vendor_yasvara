@@ -136,6 +136,7 @@ impl IndicationQueue {
             self.buf[tail] = indication;
             self.len += 1;
         }
+        crate::qrtr::signal_poll_wake();
     }
 
     /// Pops the oldest indication from the front of the queue, or returns `None` if empty.

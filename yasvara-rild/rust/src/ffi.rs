@@ -282,14 +282,20 @@ pub struct RildRuntime {
     nas_fast_poll_ticks: u8,
     /// Last emitted `(lte_rsrp, lte_rsrq, nr5g_rsrp, gsm_rssi, wcdma_rssi)` per slot for hysteresis deduplication.
     last_emitted_signal: [(i32, i32, i32, i32, i32); NUM_SIM_SLOTS],
+    /// Last emitted `NasRegState` snapshot per slot to suppress identical `NAS_SYS_INFO_IND` storms.
+    last_emitted_nas: [Option<modem_sim::NasRegState>; NUM_SIM_SLOTS],
+    /// Last emitted NR5G active state per slot for `SignalUpdated` hysteresis debounce.
+    last_emitted_nr_active: [Option<bool>; NUM_SIM_SLOTS],
+    /// Monotonic timestamp (ms) of last `SignalUpdated`-driven NR `NetworkStateChanged` per slot.
+    last_nr_ns_change_ms: [u64; NUM_SIM_SLOTS],
     /// Last `(mcc, mnc)` queried via `NAS_GET_PLMN_NAME`/`NAS_GET_SERVING_SYSTEM` per slot to avoid 3s spam.
     plmn_name_queried: [(u16, u16); NUM_SIM_SLOTS],
     /// Bounded retry count for `NAS_GET_PLMN_NAME` per slot when `alpha_long` is still empty.
     plmn_name_retries: [u8; NUM_SIM_SLOTS],
     /// QMI PDC (`0x24`) carrier MBN discovery & activation state machine.
     pdc: PdcManager,
-    /// Last monotonic timestamp when `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` was polled.
-    last_lce_poll_ms: u64,
+    /// Last monotonic timestamp when `QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023)` was polled per slot.
+    last_lce_poll_ms: [u64; NUM_SIM_SLOTS],
     /// Last emitted `(dl_kbps, ul_kbps)` per slot for hysteresis deduplication.
     last_emitted_lce: [(i32, i32); NUM_SIM_SLOTS],
     /// Android `setLinkCapacityReportingCriteria` hysteresis interval (ms) per slot.
@@ -412,12 +418,15 @@ impl RildRuntime {
             last_nas_poll_ms: 0,
             nas_fast_poll_ticks: 0,
             last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
+            last_emitted_nas: [None, None],
+            last_emitted_nr_active: [None; NUM_SIM_SLOTS],
+            last_nr_ns_change_ms: [0; NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
             plmn_name_retries: [0; NUM_SIM_SLOTS],
             pdc: PdcManager::new(),
-            last_lce_poll_ms: 0,
+            last_lce_poll_ms: [0; NUM_SIM_SLOTS],
             last_emitted_lce: [(-1, -1); NUM_SIM_SLOTS],
-            lce_hysteresis_ms: [5_000; NUM_SIM_SLOTS],
+            lce_hysteresis_ms: [15_000; NUM_SIM_SLOTS],
             lce_hysteresis_dl_kbps: [500; NUM_SIM_SLOTS],
             lce_hysteresis_ul_kbps: [500; NUM_SIM_SLOTS],
             last_stall_check_ms: 0,
@@ -485,12 +494,15 @@ impl RildRuntime {
             last_nas_poll_ms: 0,
             nas_fast_poll_ticks: 0,
             last_emitted_signal: [(i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN); NUM_SIM_SLOTS],
+            last_emitted_nas: [None, None],
+            last_emitted_nr_active: [None; NUM_SIM_SLOTS],
+            last_nr_ns_change_ms: [0; NUM_SIM_SLOTS],
             plmn_name_queried: [(0, 0); NUM_SIM_SLOTS],
             plmn_name_retries: [0; NUM_SIM_SLOTS],
             pdc: PdcManager::new(),
-            last_lce_poll_ms: 0,
+            last_lce_poll_ms: [0; NUM_SIM_SLOTS],
             last_emitted_lce: [(-1, -1); NUM_SIM_SLOTS],
-            lce_hysteresis_ms: [5_000; NUM_SIM_SLOTS],
+            lce_hysteresis_ms: [15_000; NUM_SIM_SLOTS],
             lce_hysteresis_dl_kbps: [500; NUM_SIM_SLOTS],
             lce_hysteresis_ul_kbps: [500; NUM_SIM_SLOTS],
             last_stall_check_ms: 0,
@@ -809,25 +821,26 @@ impl RildRuntime {
             .modem_sim
             .get_reg_state(slot)
             .is_some_and(|r| r.rat == 14 || r.rat == 19);
-        if self.slot_socks[slot].nas.fd() >= 0 {
-            let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_sys);
+        let nas_fd = self.slot_socks[slot].nas.fd();
+        if nas_fd >= 0 {
+            let _ = crate::qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_sys);
             if slot_registered {
                 let t_sig = self.alloc_qmi_txn();
                 let req_sig = modem_sim::encode_nas_get_sig_info(t_sig);
-                let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_sig);
+                let _ = crate::qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_sig);
 
                 let t_cell = self.alloc_qmi_txn();
                 let req_cell = modem_sim::encode_nas_get_cell_location_info(t_cell);
-                let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_cell);
+                let _ = crate::qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_cell);
 
                 let t_rf = self.alloc_qmi_txn();
                 let req_rf = modem_sim::encode_nas_get_rf_band_info(t_rf);
-                let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_rf);
+                let _ = crate::qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_rf);
 
                 if is_lte {
                     let t_ca = self.alloc_qmi_txn();
                     let req_ca = modem_sim::encode_nas_get_lte_cphy_ca_info(t_ca);
-                    let _ = self.slot_socks[slot].nas.send_qmi(nas_ep, &req_ca);
+                    let _ = crate::qrtr::send_qmi_nonblocking_fd(nas_fd, nas_ep, &req_ca);
                 }
             }
         }
@@ -1001,10 +1014,13 @@ impl RildRuntime {
             entry.1 = None;
         }
         self.pending_icc_io_cursor = 0;
+        self.last_emitted_nas = [None, None];
+        self.last_emitted_nr_active = [None; NUM_SIM_SLOTS];
+        self.last_nr_ns_change_ms = [0; NUM_SIM_SLOTS];
         self.plmn_name_queried = [(0, 0); NUM_SIM_SLOTS];
         self.plmn_name_retries = [0; NUM_SIM_SLOTS];
         self.pdc.reset();
-        self.last_lce_poll_ms = 0;
+        self.last_lce_poll_ms = [0; NUM_SIM_SLOTS];
         self.last_emitted_lce = [(-1, -1); NUM_SIM_SLOTS];
         self.last_stall_check_ms = 0;
         self.stall_tracker = [(-1, 0, 0, 0, 0); NUM_SIM_SLOTS];
@@ -1267,7 +1283,7 @@ impl RildRuntime {
                             let full_so = filter < 0 || (filter & 0x12) != 0;
                             let t_chg = self.alloc_qmi_txn();
                             let req_chg = qmi_codecs::encode_dsd_system_status_change(
-                                t_chg, full_so, true,
+                                t_chg, full_so, full_so,
                             );
                             let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, dsd_ep, &req_chg);
 
@@ -2032,6 +2048,8 @@ impl RildRuntime {
                                     );
                                     self.plmn_name_queried[slot] = (0, 0);
                                     self.plmn_name_retries[slot] = 0;
+                                    self.last_emitted_nr_active[slot] = None;
+                                    self.last_nr_ns_change_ms[slot] = 0;
                                     if was_in_service || self.last_emitted_signal[slot].0 != i32::MIN {
                                         self.last_emitted_signal[slot] =
                                             (i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN);
@@ -2051,7 +2069,8 @@ impl RildRuntime {
                                     // query cell location (0x0043), RF band/BW (0x0031), LTE CA (0x00AC), and
                                     // signal strength (0x004F) immediately so bars/band/bandwidth appear in <50ms.
                                     if let Some(nas_ep) = self.qrtr.registry.lookup(QMI_SVC_NAS) {
-                                        if self.slot_socks[slot].nas.fd() >= 0 {
+                                        let nas_fd = self.slot_socks[slot].nas.fd();
+                                        if nas_fd >= 0 {
                                             if !was_in_service
                                                 || (!reg.pci_valid && reg.earfcn_or_arfcn == 0)
                                             {
@@ -2060,46 +2079,51 @@ impl RildRuntime {
                                                     modem_sim::encode_nas_get_cell_location_info(
                                                         t_cell,
                                                     );
-                                                let _ = self.slot_socks[slot]
-                                                    .nas
-                                                    .send_qmi(nas_ep, &req_cell);
+                                                let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                                    nas_fd,
+                                                    nas_ep,
+                                                    &req_cell,
+                                                );
                                             }
                                             if !was_in_service || reg.bandwidth_khz == 0 {
                                                 let t_rf = self.alloc_qmi_txn();
                                                 let req_rf =
                                                     modem_sim::encode_nas_get_rf_band_info(t_rf);
-                                                let _ = self.slot_socks[slot]
-                                                    .nas
-                                                    .send_qmi(nas_ep, &req_rf);
+                                                let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                                    nas_fd,
+                                                    nas_ep,
+                                                    &req_rf,
+                                                );
                                                 if reg.rat == 14 || reg.rat == 19 {
                                                     let t_ca = self.alloc_qmi_txn();
                                                     let req_ca =
                                                         modem_sim::encode_nas_get_lte_cphy_ca_info(
                                                             t_ca,
                                                         );
-                                                    let _ = self.slot_socks[slot]
-                                                        .nas
-                                                        .send_qmi(nas_ep, &req_ca);
+                                                    let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                                        nas_fd,
+                                                        nas_ep,
+                                                        &req_ca,
+                                                    );
                                                 }
                                             }
                                             if !was_in_service {
                                                 let t_sig = self.alloc_qmi_txn();
                                                 let req_sig =
                                                     modem_sim::encode_nas_get_sig_info(t_sig);
-                                                let _ = self.slot_socks[slot]
-                                                    .nas
-                                                    .send_qmi(nas_ep, &req_sig);
+                                                let _ = crate::qrtr::send_qmi_nonblocking_fd(
+                                                    nas_fd,
+                                                    nas_ep,
+                                                    &req_sig,
+                                                );
                                             }
                                         }
                                     }
                                 }
-                                if hdr.ctrl_flags == QMI_CTRL_IND
-                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_CELL_LOCATION_INFO
-                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_RF_BAND_INFO
-                                    || hdr.msg_id == modem_sim::QMI_NAS_RF_BAND_INFO_IND
-                                    || hdr.msg_id == modem_sim::QMI_NAS_GET_LTE_CPHY_CA_INFO
+                                if self.last_emitted_nas[slot].as_ref() != Some(&reg)
                                     || prev_net != (voice, data, rat)
                                 {
+                                    self.last_emitted_nas[slot] = Some(reg.clone());
                                     self.indications.push(RildIndication::new(
                                         IndicationKind::NetworkStateChanged,
                                         slot as i32,
@@ -2220,13 +2244,21 @@ impl RildRuntime {
                                     s.lte_rsrp,
                                     s.nr5g_rsrp,
                                 ));
-                                if prev_nr_active != curr_nr_active {
-                                    self.indications.push(RildIndication::new(
-                                        IndicationKind::NetworkStateChanged,
-                                        slot as i32,
-                                        0,
-                                        0,
-                                    ));
+                                if self.last_emitted_nr_active[slot] != Some(curr_nr_active) {
+                                    let now = monotonic_ms();
+                                    if self.last_emitted_nr_active[slot].is_none()
+                                        || now.saturating_sub(self.last_nr_ns_change_ms[slot])
+                                            >= 2_500
+                                    {
+                                        self.last_emitted_nr_active[slot] = Some(curr_nr_active);
+                                        self.last_nr_ns_change_ms[slot] = now;
+                                        self.indications.push(RildIndication::new(
+                                            IndicationKind::NetworkStateChanged,
+                                            slot as i32,
+                                            0,
+                                            0,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -2279,6 +2311,8 @@ impl RildRuntime {
                             }
                         }
                         if self.modem_sim.apply_dsd_system_status(slot, &st) {
+                            self.last_emitted_nas[slot] =
+                                self.modem_sim.get_reg_state(slot).cloned();
                             self.indications.push(RildIndication::new(
                                 IndicationKind::NetworkStateChanged,
                                 slot as i32,
@@ -2540,51 +2574,187 @@ pub extern "C" fn yasvara_rild_poll_events(timeout_ms: i32) -> i32 {
 /// roundtrips run OUTSIDE the global `RUNTIME` `SpinLock` so Binder worker threads
 /// are never stalled.
 ///
+/// Computes the exact remaining milliseconds until the next active periodic timer
+/// in [`RildRuntime`] needs to fire, or `-1` (block indefinitely until QRTR/WDS/wake_efd)
+/// when no periodic timer is currently needed (e.g., offline, screen-off dormant idle).
+fn compute_next_poll_timeout_ms(rt: &RildRuntime, now: u64) -> i32 {
+    let mut min_rem: Option<u64> = None;
+    let mut consider = |last_ms: u64, interval_ms: u64| {
+        let elapsed = now.saturating_sub(last_ms);
+        let rem = interval_ms.saturating_sub(elapsed);
+        min_rem = Some(match min_rem {
+            Some(cur) => cur.min(rem),
+            None => rem,
+        });
+    };
+
+    // 1. Stale pending DMS/UIM transaction TTL (30s)
+    for entry in &rt.pending_dms_txns {
+        if entry.0 != 0 {
+            consider(entry.2, PENDING_TXN_TTL_MS);
+        }
+    }
+    for entry in &rt.pending_uim_txns {
+        if entry.0 != 0 {
+            consider(entry.4, PENDING_TXN_TTL_MS);
+        }
+    }
+
+    // 2. Bounded DMS operating-mode poll (2s) while bringing radio ONLINE
+    if rt.desired_radio_on.iter().any(|&on| on)
+        && rt.modem_sim.last_dms_op_mode != DMS_OP_MODE_ONLINE
+        && rt.dms_poll_attempts < 30
+        && rt.qrtr.registry.lookup(QMI_SVC_DMS).is_some()
+    {
+        consider(rt.last_dms_poll_ms, 2_000);
+    }
+
+    // 3. NAS + pending-SIM poll (3s fast-poll while unregistered, 30s only when screen-on
+    //    indications are active or a SIM app is still in `Detected` state)
+    let mut any_enabled_present = false;
+    let mut all_enabled_registered = true;
+    let mut any_nas_filter_on = false;
+    let mut any_detected = false;
+    for s in 0..NUM_SIM_SLOTS {
+        let enabled = rt.modem_sim.are_uicc_applications_enabled(s);
+        let present = rt
+            .modem_sim
+            .get_sim_slot(s)
+            .is_some_and(|info| info.card_state == CardState::Present);
+        if enabled && present {
+            any_enabled_present = true;
+            if !rt.is_slot_registered(s) {
+                all_enabled_registered = false;
+            }
+            if rt.nas_bind_ok[s] {
+                let f = rt.indication_filter[s];
+                if f < 0 || (f & 0x13) != 0 {
+                    any_nas_filter_on = true;
+                }
+            }
+            if rt.modem_sim.get_sim_slot(s).is_some_and(|info| {
+                info.applications
+                    .iter()
+                    .any(|a| a.app_state == modem_sim::AppState::Detected)
+            }) {
+                any_detected = true;
+            }
+        }
+    }
+    let needs_fast_poll =
+        any_enabled_present && !all_enabled_registered && rt.nas_fast_poll_ticks < 10;
+    if needs_fast_poll && rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE {
+        consider(rt.last_nas_poll_ms, 3_000);
+    } else if (rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE
+        && any_nas_filter_on
+        && rt.qrtr.registry.lookup(QMI_SVC_NAS).is_some())
+        || (any_detected && rt.qrtr.registry.lookup(QMI_SVC_UIM).is_some())
+    {
+        consider(rt.last_nas_poll_ms, 30_000);
+    }
+
+    // 4. LCE channel-rate poll (15-30s) only when LCE filter is enabled on a registered slot
+    //    with an active non-dormant data call
+    let active_ifaces = rt.network_data.active_default_ifaces();
+    for s in 0..NUM_SIM_SLOTS {
+        let f = rt.indication_filter[s];
+        let lce_on = f < 0 || (f & 0x08) != 0;
+        if lce_on
+            && rt.is_slot_registered(s)
+            && active_ifaces.iter().any(|(slot, _, _)| *slot == s)
+        {
+            let slot_lce_ms = u64::from(rt.lce_hysteresis_ms[s].clamp(15_000, 30_000));
+            consider(rt.last_lce_poll_ms[s], slot_lce_ms);
+        }
+    }
+
+    // 5. Silent data-stall watchdog (4s) only when a registered slot has an active
+    //    non-dormant default data interface
+    if active_ifaces
+        .iter()
+        .any(|(slot, _, _)| rt.is_slot_registered(*slot))
+    {
+        consider(rt.last_stall_check_ms, 4_000);
+    }
+
+    match min_rem {
+        None => -1,
+        Some(ms) => ms.min(i32::MAX as u64) as i32,
+    }
+}
+
 /// Returns `1` if a packet was processed, `0` on timeout or offline mode, or a
 /// negative errno on socket error.
 #[no_mangle]
 pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
     const BASE_FD_COUNT: usize = 18;
-    let (fds, active_wds_fds, ssr_gen_snap) = with_runtime(|rt| {
-        let mut all_fds = Vec::with_capacity(BASE_FD_COUNT + 16);
-        all_fds.extend_from_slice(&[
-            rt.qrtr.fd(),
-            rt.uim_sock.fd(),
-            rt.slot_socks[0].nas.fd(),
-            rt.slot_socks[1].nas.fd(),
-            rt.slot_socks[0].dms.fd(),
-            rt.slot_socks[1].dms.fd(),
-            rt.slot_socks[0].wds.fd(),
-            rt.slot_socks[1].wds.fd(),
-            rt.slot_socks[0].wms.fd(),
-            rt.slot_socks[1].wms.fd(),
-            rt.slot_socks[0].voice.fd(),
-            rt.slot_socks[1].voice.fd(),
-            rt.slot_socks[0].dsd.fd(),
-            rt.slot_socks[1].dsd.fd(),
-            rt.slot_socks[0].imsa.fd(),
-            rt.slot_socks[1].imsa.fd(),
-            rt.slot_socks[0].imss.fd(),
-            rt.slot_socks[1].imss.fd(),
-        ]);
-        let wds_fds = rt.network_data.active_wds_fds();
-        for &(_, _, _, wfd) in &wds_fds {
-            if all_fds.len() < 64 {
-                all_fds.push(wfd);
+    if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        return 0;
+    }
+    let wake_fd = qrtr::poll_wake_fd();
+    let (fds, active_wds_fds, ssr_gen_snap, wake_idx, effective_timeout_ms, has_pending_ind) =
+        with_runtime(|rt| {
+            let has_ind = rt.indications.len() > 0;
+            let mut all_fds = Vec::with_capacity(BASE_FD_COUNT + 17);
+            all_fds.extend_from_slice(&[
+                rt.qrtr.fd(),
+                rt.uim_sock.fd(),
+                rt.slot_socks[0].nas.fd(),
+                rt.slot_socks[1].nas.fd(),
+                rt.slot_socks[0].dms.fd(),
+                rt.slot_socks[1].dms.fd(),
+                rt.slot_socks[0].wds.fd(),
+                rt.slot_socks[1].wds.fd(),
+                rt.slot_socks[0].wms.fd(),
+                rt.slot_socks[1].wms.fd(),
+                rt.slot_socks[0].voice.fd(),
+                rt.slot_socks[1].voice.fd(),
+                rt.slot_socks[0].dsd.fd(),
+                rt.slot_socks[1].dsd.fd(),
+                rt.slot_socks[0].imsa.fd(),
+                rt.slot_socks[1].imsa.fd(),
+                rt.slot_socks[0].imss.fd(),
+                rt.slot_socks[1].imss.fd(),
+            ]);
+            let wds_fds = rt.network_data.active_wds_fds();
+            for &(_, _, _, wfd) in &wds_fds {
+                if all_fds.len() < 63 {
+                    all_fds.push(wfd);
+                }
             }
-        }
-        (all_fds, wds_fds, rt.ssr_gen)
-    });
+            let w_idx = if wake_fd >= 0 && all_fds.len() < 64 {
+                let idx = all_fds.len();
+                all_fds.push(wake_fd);
+                Some(idx)
+            } else {
+                None
+            };
+            let eff_to = if timeout_ms < 0 {
+                compute_next_poll_timeout_ms(rt, monotonic_ms())
+            } else {
+                timeout_ms
+            };
+            (all_fds, wds_fds, rt.ssr_gen, w_idx, eff_to, has_ind)
+        });
+    if has_pending_ind {
+        qrtr::drain_poll_wake();
+        return 1;
+    }
     if fds.iter().all(|&fd| fd < 0) {
         return 0;
     }
     POLL_THREAD_ACTIVE.store(true, Ordering::Release);
 
-    let ready_mask = match qrtr::poll_fds_u64(&fds, timeout_ms) {
+    let ready_mask = match qrtr::poll_fds_u64(&fds, effective_timeout_ms) {
         Ok(mask) => mask,
         Err(EBADF) => return 0,
         Err(errno) => return -errno,
     };
+    if let Some(idx) = wake_idx {
+        if (ready_mask & (1u64 << idx)) != 0 {
+            qrtr::drain_poll_wake();
+        }
+    }
 
     let (
         processed,
@@ -2858,7 +3028,12 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
                 if rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE {
                     if let Some(nas_ep) = rt.qrtr.registry.lookup(QMI_SVC_NAS) {
                         for s in 0..NUM_SIM_SLOTS {
-                            if rt.nas_bind_ok[s] && rt.modem_sim.are_uicc_applications_enabled(s) {
+                            let filter = rt.indication_filter[s];
+                            let nas_poll_on = needs_fast_poll || filter < 0 || (filter & 0x13) != 0;
+                            if rt.nas_bind_ok[s]
+                                && rt.modem_sim.are_uicc_applications_enabled(s)
+                                && nas_poll_on
+                            {
                                 rt.poll_nas_slot(nas_ep, s);
                             }
                         }
@@ -2886,17 +3061,10 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
             // Periodic Link Capacity Estimate poll (`QMI_WDS_GET_CURRENT_CHANNEL_RATE 0x0023`):
             // zero overhead when screen-off, dormant, or on Wi-Fi (only fires when `lce_on`
             // and an active non-dormant data call exists on the slot).
-            let min_lce_ms = u64::from(
-                rt.lce_hysteresis_ms
-                    .iter()
-                    .copied()
-                    .min()
-                    .unwrap_or(5_000)
-                    .clamp(3_000, 30_000),
-            );
-            if now.saturating_sub(rt.last_lce_poll_ms) >= min_lce_ms {
-                rt.last_lce_poll_ms = now;
-                for s in 0..NUM_SIM_SLOTS {
+            for s in 0..NUM_SIM_SLOTS {
+                let slot_lce_ms = u64::from(rt.lce_hysteresis_ms[s].clamp(15_000, 30_000));
+                if now.saturating_sub(rt.last_lce_poll_ms[s]) >= slot_lce_ms {
+                    rt.last_lce_poll_ms[s] = now;
                     let filter = rt.indication_filter[s];
                     let lce_on = filter < 0 || (filter & 0x08) != 0;
                     if lce_on && rt.is_slot_registered(s) {
@@ -2959,7 +3127,7 @@ pub extern "C" fn yasvara_rild_poll_once(timeout_ms: i32) -> i32 {
                         tr.3 = 0;
                     } else if tx_delta >= 4 {
                         tr.3 = tr.3.saturating_add(1);
-                        if tr.3 >= 2 && poll_now_ms.saturating_sub(tr.4) >= 20_000 {
+                        if tr.3 >= 3 && poll_now_ms.saturating_sub(tr.4) >= 60_000 {
                             tr.3 = 0;
                             tr.4 = poll_now_ms;
                             log_rild(&alloc::format!(
@@ -5489,6 +5657,52 @@ pub unsafe extern "C" fn yasvara_rild_get_cell_rf_info(
     })
 }
 
+/// Retrieves active 5G NSA/SA NR-ARFCN and downlink bandwidth in kHz (`0` if unavailable) for `slot`.
+/// Returns `0` on success or `-1` if `slot` is out of range.
+#[no_mangle]
+pub unsafe extern "C" fn yasvara_rild_get_nr_rf_info(
+    slot: i32,
+    out_nr_arfcn: *mut i32,
+    out_nr_bw_khz: *mut i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| {
+        if let Some(reg) = rt.modem_sim.get_reg_state(slot_idx) {
+            if !out_nr_arfcn.is_null() {
+                *out_nr_arfcn = i32::try_from(reg.nr_arfcn).unwrap_or(0);
+            }
+            if !out_nr_bw_khz.is_null() {
+                *out_nr_bw_khz = i32::try_from(reg.nr_bandwidth_khz).unwrap_or(0);
+            }
+        } else {
+            if !out_nr_arfcn.is_null() {
+                *out_nr_arfcn = 0;
+            }
+            if !out_nr_bw_khz.is_null() {
+                *out_nr_bw_khz = 0;
+            }
+        }
+        0
+    })
+}
+
+/// Returns the active non-IMS/SOS internet data call `cid` for `slot`, or `-1` if none exists.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_get_active_internet_cid(slot: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -1;
+    };
+    if slot_idx >= NUM_SIM_SLOTS {
+        return -1;
+    }
+    with_runtime(|rt| rt.network_data.active_internet_cid_for_slot(slot_idx))
+}
+
 /// C-ABI snapshot of a configured/activated LTE CA secondary carrier (`YasvaraRildCaScell`, 16 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -5918,6 +6132,7 @@ pub extern "C" fn yasvara_rild_set_indication_filter(slot: i32, filter: i32) -> 
     // Use single non-blocking MSG_DONTWAIT sendto while sockets are verified alive under
     // lock: zero raw-FD-after-unlock ABA and zero POLLOUT sleep stall.
     with_runtime(|rt| {
+        let prev_filter = rt.indication_filter[slot_idx];
         rt.indication_filter[slot_idx] = filter;
         let nas_fd = rt.slot_socks[slot_idx].nas.fd();
         if nas_fd >= 0 {
@@ -5925,6 +6140,16 @@ pub extern "C" fn yasvara_rild_set_indication_filter(slot: i32, filter: i32) -> 
                 let txn = rt.alloc_qmi_txn();
                 let req = modem_sim::encode_nas_indication_register_with_filter(txn, filter);
                 let _ = qrtr::send_qmi_nonblocking_fd(nas_fd, ep, &req);
+                let was_suppressed = prev_filter >= 0 && (prev_filter & 0x13) == 0;
+                let now_active = filter < 0 || (filter & 0x13) != 0;
+                if was_suppressed
+                    && now_active
+                    && rt.nas_bind_ok[slot_idx]
+                    && rt.modem_sim.last_dms_op_mode == DMS_OP_MODE_ONLINE
+                    && rt.modem_sim.are_uicc_applications_enabled(slot_idx)
+                {
+                    rt.poll_nas_slot(ep, slot_idx);
+                }
             }
         }
         let wds_fd = rt.slot_socks[slot_idx].wds.fd();
@@ -5940,13 +6165,14 @@ pub extern "C" fn yasvara_rild_set_indication_filter(slot: i32, filter: i32) -> 
             if let Some(ep) = rt.qrtr.registry.lookup(QMI_SVC_DSD) {
                 let full_so = filter < 0 || (filter & 0x12) != 0;
                 let txn = rt.alloc_qmi_txn();
-                let req = qmi_codecs::encode_dsd_system_status_change(txn, full_so, true);
+                let req = qmi_codecs::encode_dsd_system_status_change(txn, full_so, full_so);
                 let _ = qrtr::send_qmi_nonblocking_fd(dsd_fd, ep, &req);
             }
         }
         rt.network_data
             .apply_wds_dormancy_for_slot_nonblocking(slot_idx, dormancy_on);
     });
+    qrtr::signal_poll_wake();
     0
 }
 
@@ -5967,9 +6193,9 @@ pub extern "C" fn yasvara_rild_set_link_capacity_criteria(
         return -1;
     }
     let clamped_ms = if hysteresis_ms <= 0 {
-        5_000u32
+        15_000u32
     } else {
-        (hysteresis_ms as u32).clamp(3_000, 30_000)
+        (hysteresis_ms as u32).clamp(15_000, 30_000)
     };
     let clamped_dl = hysteresis_dl_kbps.clamp(100, 1_000_000);
     let clamped_ul = hysteresis_ul_kbps.clamp(100, 1_000_000);
@@ -5978,6 +6204,7 @@ pub extern "C" fn yasvara_rild_set_link_capacity_criteria(
         rt.lce_hysteresis_dl_kbps[slot_idx] = clamped_dl;
         rt.lce_hysteresis_ul_kbps[slot_idx] = clamped_ul;
         rt.last_emitted_lce[slot_idx] = (-1, -1);
+        rt.last_lce_poll_ms[slot_idx] = monotonic_ms();
         let _ = rt.network_data.poll_channel_rate_for_slot_nonblocking(slot_idx);
     });
     0
@@ -6037,12 +6264,188 @@ pub extern "C" fn yasvara_rild_set_user_data_roaming_enabled(slot: i32, enabled:
     0
 }
 
+/// Allocates a 3GPP TS 24.501 PDU Session ID (`1..=15`) for `slot`.
+/// Returns `0` on success (`*out_id = 1..=15`), `-16` (`NO_RESOURCES`), or `-22` (`INVALID_ARGUMENTS`).
+#[no_mangle]
+pub extern "C" fn yasvara_rild_allocate_pdu_session_id(slot: i32, out_id: *mut i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS || out_id.is_null() {
+        return -22;
+    }
+    match with_runtime(|rt| rt.network_data.allocate_pdu_session_id(slot_idx)) {
+        Ok(id) => {
+            unsafe {
+                *out_id = id;
+            }
+            0
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// Releases a previously allocated PDU Session ID (`1..=15`) on `slot`.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_release_pdu_session_id(slot: i32, id: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -22;
+    }
+    match with_runtime(|rt| rt.network_data.release_pdu_session_id(slot_idx, id)) {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Queries 5G slicing configuration readiness for `slot` (returns `0` when valid).
+#[no_mangle]
+pub extern "C" fn yasvara_rild_get_slicing_config(slot: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -22;
+    }
+    0
+}
+
+/// Applies or clears `DataThrottlingAction` (`0..=3`) for `slot`.
+#[no_mangle]
+pub extern "C" fn yasvara_rild_set_data_throttling(
+    slot: i32,
+    action: i32,
+    duration_ms: i64,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -22;
+    }
+    match with_runtime(|rt| rt.network_data.set_data_throttling(slot_idx, action, duration_ms)) {
+        Ok(()) => 0,
+        Err(rc) => rc,
+    }
+}
+
+/// Starts a NAT-T / modem-assisted keepalive (`QMI_WDS_MODEM_ASSISTED_KA_START 0x00C3`).
+/// Returns `0` on success (`*out_handle >= 1`, `*out_code = 0` ACTIVE), `-16` (`NO_RESOURCES`),
+/// or `-22` (`INVALID_ARGUMENTS`).
+#[no_mangle]
+pub extern "C" fn yasvara_rild_start_keepalive(
+    slot: i32,
+    cid: i32,
+    ka_type: i32,
+    src_addr: *const u8,
+    src_addr_len: i32,
+    src_port: i32,
+    dst_addr: *const u8,
+    dst_addr_len: i32,
+    dst_port: i32,
+    interval_ms: i32,
+    out_handle: *mut i32,
+    out_code: *mut i32,
+) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS
+        || out_handle.is_null()
+        || out_code.is_null()
+        || !(0..=1).contains(&ka_type)
+        || interval_ms <= 0
+    {
+        return -22;
+    }
+    let src_slice = if !src_addr.is_null() && src_addr_len > 0 && src_addr_len <= 16 {
+        unsafe { core::slice::from_raw_parts(src_addr, src_addr_len as usize) }
+    } else {
+        &[]
+    };
+    let dst_slice = if !dst_addr.is_null() && dst_addr_len > 0 && dst_addr_len <= 16 {
+        unsafe { core::slice::from_raw_parts(dst_addr, dst_addr_len as usize) }
+    } else {
+        &[]
+    };
+    let (apn_opt, wds_ep_opt) = with_runtime(|rt| {
+        let call = rt.network_data.find_active_call_for_keepalive(slot_idx, cid);
+        let fallback_ep = rt.qrtr.registry.lookup(QMI_SVC_WDS);
+        match call {
+            Some((apn, ep)) => (Some(apn), ep.or(fallback_ep)),
+            None => (None, fallback_ep),
+        }
+    });
+    let Some(apn) = apn_opt else {
+        return -22;
+    };
+    let modem_handle = match wds_ep_opt {
+        Some(wds_ep) => NetworkDataEngine::start_modem_keepalive_blocking(
+            slot_idx,
+            wds_ep,
+            &apn,
+            ka_type,
+            src_slice,
+            src_port,
+            dst_slice,
+            dst_port,
+            interval_ms,
+        )
+        .unwrap_or(0),
+        None => 0,
+    };
+    match with_runtime(|rt| rt.network_data.register_keepalive(slot_idx, cid, modem_handle)) {
+        Ok(handle) => {
+            unsafe {
+                *out_handle = handle;
+                *out_code = 0; // KeepaliveStatus::CODE_ACTIVE
+            }
+            0
+        }
+        Err(rc) => rc,
+    }
+}
+
+/// Stops an active keepalive session (`QMI_WDS_MODEM_ASSISTED_KA_STOP 0x00C4`).
+#[no_mangle]
+pub extern "C" fn yasvara_rild_stop_keepalive(slot: i32, handle: i32) -> i32 {
+    let Ok(slot_idx) = usize::try_from(slot) else {
+        return -22;
+    };
+    if slot_idx >= MAX_SIM_SLOTS {
+        return -22;
+    }
+    let (res, wds_ep_opt) = with_runtime(|rt| {
+        let r = rt.network_data.unregister_keepalive(slot_idx, handle);
+        let ep = rt.qrtr.registry.lookup(QMI_SVC_WDS);
+        (r, ep)
+    });
+    match res {
+        Ok(modem_handle) => {
+            if modem_handle != 0 {
+                if let Some(wds_ep) = wds_ep_opt {
+                    let _ = NetworkDataEngine::stop_modem_keepalive_blocking(
+                        slot_idx,
+                        wds_ep,
+                        modem_handle,
+                    );
+                }
+            }
+            0
+        }
+        Err(rc) => rc,
+    }
+}
+
 /// Signals daemon shutdown so UIM futex waiters wake and abort promptly.
 #[no_mangle]
 pub extern "C" fn yasvara_rild_shutdown_notify() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     POLL_THREAD_ACTIVE.store(false, Ordering::SeqCst);
     futex_wake_uim();
+    qrtr::signal_poll_wake();
 }
 
 /// C-ABI struct-size parity table returned by [`yasvara_rild_get_abi_sizes`] for
@@ -8644,7 +9047,7 @@ mod tests {
         assert_eq!(yasvara_rild_set_link_capacity_criteria(2, 5000, 500, 500), -1);
         assert_eq!(yasvara_rild_set_link_capacity_criteria(0, 1000, 50, 2000), 0);
         with_runtime(|rt| {
-            assert_eq!(rt.lce_hysteresis_ms[0], 3_000); // clamped floor
+            assert_eq!(rt.lce_hysteresis_ms[0], 15_000); // clamped floor
             assert_eq!(rt.lce_hysteresis_dl_kbps[0], 100); // clamped floor
             assert_eq!(rt.lce_hysteresis_ul_kbps[0], 2_000);
         });

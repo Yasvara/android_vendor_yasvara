@@ -11,7 +11,7 @@ use crate::neon::{bytes_eq_neon, crc32c_hw, memcpy_neon};
 
 pub const YASVARA_EEPROM_MAGIC: [u8; 4] = *b"YVE1";
 pub const YASVARA_EEPROM_VERSION: u32 = 1;
-pub const YASVARA_EEPROM_MIN_SIZE: usize = 64;
+pub const YASVARA_EEPROM_MIN_SIZE: usize = 1;
 pub const YASVARA_EEPROM_MAX_SIZE: usize = 262_144; // 256 KiB safety cap
 
 /// 64-byte cache-line aligned header prefixed to cached EEPROM OTP payloads.

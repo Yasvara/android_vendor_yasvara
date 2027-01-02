@@ -40,9 +40,10 @@ allow resikd self:process { getsched setsched };
 allow resikd system_data_root_file:dir r_dir_perms;
 # /data/data and /data/user_de/0 are system_data_file. getattr+search can stat
 # them but not readdir, so the scan never reaches app cache/code_cache.
-allow resikd system_data_file:dir r_dir_perms;
-# packages.xml is system_data_file; packages.list is packages_list_file.
-allow resikd system_data_file:file r_file_perms;
+# Pre-boot `resik ota-prune` also atomically rewrites `/data/system/users/*/app_idle_stats.xml`.
+allow resikd system_data_file:dir { r_dir_perms add_name remove_name write };
+# packages.xml & app_idle_stats.xml are system_data_file; packages.list is packages_list_file.
+allow resikd system_data_file:file { r_file_perms create setattr write rename unlink };
 allow resikd packages_list_file:file r_file_perms;
 allow resikd resik_data_file:dir create_dir_perms;
 allow resikd resik_data_file:file create_file_perms;

@@ -213,15 +213,40 @@ pub fn alg_receive_common_data(
                 .clamp(cfg.touch_up_threshold_min, cfg.touch_up_threshold_max);
             ModeResult::ok(false)
         }
-        MODE_TOLERANCE
-        | MODE_FINE_TOLERANCE
-        | MODE_AIM_SENSITIVITY
-        | MODE_FINE_AIM_SENSITIVITY
-        | MODE_TAP_STABILITY
-        | MODE_FINE_TAP_STABILITY
-        | MODE_MOVE_JITTER => {
-            // Neutralized under Unified Pure-Hardware 1:1: never inflate deadzones or
-            // smoothing on GameSpace start/stop while returning 0 cleanly to AIDL callers.
+        MODE_TOLERANCE | MODE_FINE_TOLERANCE => {
+            // Game-mode post-stable follow-through tuning (`[4..=8] px`, higher = faster).
+            // Never inflates moving deadzone (`move_jitter_lock_dis == 0`) or 1-Euro smoothing.
+            let (v, denom) = if mode == MODE_FINE_TOLERANCE {
+                (value.clamp(0, 4), 4)
+            } else {
+                let d = (cfg.game_mode_step_num - 1).max(1);
+                (value.clamp(0, d), d)
+            };
+            cfg.tolerance_level = v as u8;
+            let lo = 4;
+            let hi = 8;
+            cfg.stable_jitter_lock_dis_game = (hi - ((hi - lo) * v + denom / 2) / denom).clamp(lo, hi);
+            ModeResult::ok(false)
+        }
+        MODE_TAP_STABILITY | MODE_FINE_TAP_STABILITY => {
+            // Game-mode initial tap-lock tuning (`[first_jitter_min..=first_jitter_max]`,
+            // default `[8..=18] px`; higher = tighter initial tap stability).
+            // Never touches daily UI locks or moving 1:1 tracking (`move_jitter_lock_dis == 0`).
+            let (v, denom) = if mode == MODE_FINE_TAP_STABILITY {
+                (value.clamp(0, 4), 4)
+            } else {
+                let d = (cfg.game_mode_step_num - 1).max(1);
+                (value.clamp(0, d), d)
+            };
+            cfg.tap_stability_level = v as u8;
+            let lo = cfg.first_jitter_min.clamp(4, 24);
+            let hi = cfg.first_jitter_max.clamp(lo, 30);
+            cfg.first_jitter_lock_dis_game = (lo + ((hi - lo) * v + denom / 2) / denom).clamp(lo, hi);
+            ModeResult::ok(false)
+        }
+        MODE_AIM_SENSITIVITY | MODE_FINE_AIM_SENSITIVITY | MODE_MOVE_JITTER => {
+            // Moving 1:1 tracking stays strictly `move_jitter_lock_dis = 0`.
+            cfg.move_jitter_lock_dis = 0;
             ModeResult::ok(false)
         }
         MODE_EXPERT_MODE => {
@@ -327,6 +352,8 @@ pub fn alg_get_common_data(cfg: &AlgConfig, mode: i32) -> i32 {
             let step = ((cfg.touch_up_threshold_max - cfg.touch_up_threshold_min) >> 2).max(1);
             ((cfg.touch_up_threshold_max - cfg.touch_up_threshold) / step).clamp(0, 4)
         }
+        MODE_TOLERANCE | MODE_FINE_TOLERANCE => cfg.tolerance_level as i32,
+        MODE_TAP_STABILITY | MODE_FINE_TAP_STABILITY => cfg.tap_stability_level as i32,
         MODE_EXPERT_MODE => {
             if cfg.expert_preset != 0 {
                 cfg.expert_preset as i32
@@ -355,7 +382,11 @@ pub fn alg_get_common_data(cfg: &AlgConfig, mode: i32) -> i32 {
 pub const fn alg_get_max_value(mode: i32) -> i32 {
     match mode {
         MODE_GAME_MODE | MODE_MOVE_JITTER | MODE_VSYNC_REPORT | MODE_HONOR_OF_KINGS => 1,
-        MODE_UP_THRESHOLD | MODE_FINE_UP_THRESHOLD => 4,
+        MODE_UP_THRESHOLD
+        | MODE_FINE_UP_THRESHOLD
+        | MODE_FINE_TOLERANCE
+        | MODE_FINE_TAP_STABILITY => 4,
+        MODE_TOLERANCE | MODE_TAP_STABILITY => 2,
         MODE_EXPERT_MODE
         | MODE_EDGE_FILTER
         | MODE_EDGE_FILTER_ALIAS
@@ -390,13 +421,25 @@ mod tests {
         assert_eq!(cfg.idle_time_ms, 500);
         assert_eq!(cfg.interp_target_hz, 240);
 
-        // Tolerance / Aim / Tap stability / Move jitter must NOT inflate deadzones.
+        // MODE_TAP_STABILITY (5 / 1054) tunes game-mode initial lock inside [8..=18] px,
+        // MODE_TOLERANCE (3 / 1052) tunes game-mode post-stable lock inside [4..=8] px,
+        // while keeping daily UI locks intact and `move_jitter_lock_dis == 0`.
         alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TOLERANCE, 0);
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_AIM_SENSITIVITY, 0);
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TAP_STABILITY, 4);
-        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_MOVE_JITTER, 1);
-        assert_eq!(cfg.first_jitter_lock_dis_game, 4);
+        assert_eq!(cfg.stable_jitter_lock_dis_game, 8);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TOLERANCE, 2);
         assert_eq!(cfg.stable_jitter_lock_dis_game, 4);
+        assert_eq!(cfg.stable_jitter_lock_dis, 8);
+
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TAP_STABILITY, 0);
+        assert_eq!(cfg.first_jitter_lock_dis_game, 8);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_TAP_STABILITY, 2);
+        assert_eq!(cfg.first_jitter_lock_dis_game, 18);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_FINE_TAP_STABILITY, 2);
+        assert_eq!(cfg.first_jitter_lock_dis_game, 13);
+        assert_eq!(cfg.first_jitter_lock_dis, 18);
+
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_AIM_SENSITIVITY, 0);
+        alg_receive_common_data(&mut cfg, &mut edge, &mut interp, MODE_MOVE_JITTER, 1);
         assert_eq!(cfg.move_jitter_lock_dis, 0);
 
         // External 1011 & 1085 must NEVER downclock hardware IC or forward to kernel.

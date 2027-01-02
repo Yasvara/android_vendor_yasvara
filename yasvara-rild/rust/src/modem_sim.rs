@@ -315,6 +315,10 @@ pub struct NasRegState {
     pub lte_ca_active: bool,
     pub endc_available: bool,
     pub dcnr_restricted: bool,
+    /// Active 5G NSA/SA NR-ARFCN (`0x0031`/`0x0066` `radio_if == 12`).
+    pub nr_arfcn: u32,
+    /// Active 5G NSA/SA NR downlink bandwidth in kHz (`0x0031`/`0x0066` `radio_if == 12`).
+    pub nr_bandwidth_khz: u32,
     /// Modem LTE VoPS support from `NAS_GET_SYS_INFO` (`TLV 0x22`): `None` if omitted.
     pub lte_vops_supported: Option<bool>,
 }
@@ -2597,14 +2601,23 @@ impl ModemSimEngine {
                 reg.lte_ca_active = false;
                 reg.endc_available = false;
                 reg.dcnr_restricted = false;
+                reg.nr_arfcn = 0;
+                reg.nr_bandwidth_khz = 0;
                 reg.lte_vops_supported = None;
                 self.operators[slot] = NasOperatorInfo::default();
                 self.signals[slot] = NasSignalInfo::default();
             }
         } else if reg.rat != 14 && reg.rat != 19 {
-            // Left LTE: clear stale LTE CA secondary cells.
+            // Left LTE: clear stale LTE CA secondary cells (and NR NSA fields if not on NR SA).
             reg.ca_scells.clear();
             reg.lte_ca_active = false;
+            if reg.rat != 20 {
+                reg.nr_arfcn = 0;
+                reg.nr_bandwidth_khz = 0;
+            }
+        } else if !reg.endc_available {
+            reg.nr_arfcn = 0;
+            reg.nr_bandwidth_khz = 0;
         }
 
         Some(QmiDispatchEvent::NetworkStateUpdated { slot })
@@ -2810,6 +2823,9 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
             sig.lte_rssnr = 0;
         }
 
+        let saw_nr_tlv = find_tlv(payload, 0x17).is_some();
+        let endc_active =
+            self.reg_states[slot].endc_available && !self.reg_states[slot].dcnr_restricted;
         let mut saw_valid_nr5g = false;
         if let Some(v) = find_tlv(payload, 0x17) {
             if v.len() >= 4 {
@@ -2841,9 +2857,13 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
                     }
                 }
             }
-        } else if is_full_snapshot || (msg_id == QMI_NAS_SIG_INFO_IND && saw_lte) {
-            // Full snapshot or LTE-only SIG_INFO_IND without valid NR5G TLV: clear stale
-            // NR5G values immediately so leaving 5G NSA transitions back to LTE without delay.
+        } else if is_full_snapshot
+            || saw_nr_tlv
+            || (msg_id == QMI_NAS_SIG_INFO_IND && saw_lte && !endc_active)
+        {
+            // Full snapshot, explicit invalid NR5G TLV, or LTE-only SIG_INFO_IND when EN-DC is
+            // not active: clear stale NR5G values without clobbering live 5G NSA on incremental
+            // LTE delta indications.
             sig.nr5g_rsrp = 0;
             sig.nr5g_snr = 0;
             sig.nr5g_rsrq = 0;
@@ -3009,9 +3029,12 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
             _ => return None,
         };
         let is_ind = msg_id == QMI_NAS_RF_BAND_INFO_IND;
+        let is_lte = reg.rat == 14 || reg.rat == 19;
         let mut updated = false;
+        let mut saw_nr_rf = false;
 
         // 1. Bandwidth (TLV 0x12): 5 bytes per entry = (radio_if: u8, bw_enum: u32 LE)
+        //    When on LTE/LTE_CA, capture BOTH LTE (radio_if=8) AND NR5G SCG (radio_if=12).
         if let Some(v) = find_tlv(payload, 0x12) {
             let (entries, count) = if is_ind {
                 (v, usize::from(v.len() >= 5))
@@ -3022,7 +3045,8 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
             };
             for i in 0..count {
                 let base = i * 5;
-                if entries[base] == want_radio_if {
+                let rif = entries[base];
+                if rif == want_radio_if {
                     if let Some(bw_enum) = read_u32_le(entries, base + 1) {
                         let khz = nas_bandwidth_to_khz(bw_enum);
                         if khz > 0 && reg.bandwidth_khz != khz {
@@ -3030,14 +3054,27 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
                             updated = true;
                         }
                     }
-                    break;
+                    if !is_lte {
+                        break;
+                    }
+                } else if is_lte && rif == 12 {
+                    saw_nr_rf = true;
+                    if let Some(bw_enum) = read_u32_le(entries, base + 1) {
+                        let khz = nas_bandwidth_to_khz(bw_enum);
+                        if khz > 0 && reg.nr_bandwidth_khz != khz {
+                            reg.nr_bandwidth_khz = khz;
+                            updated = true;
+                        }
+                    }
                 }
             }
         }
 
-        // 2. Fallback active channel from TLV 0x11 (7B/elem, 32-bit channel) or TLV 0x01 (5B/elem)
-        //    when `NAS_GET_CELL_LOCATION_INFO` has not yet provided one.
-        if reg.earfcn_or_arfcn == 0 {
+        // 2. Active channel from TLV 0x11 (7B/elem, 32-bit channel) or TLV 0x01 (5B/elem):
+        //    - Populate primary `earfcn_or_arfcn` when `NAS_GET_CELL_LOCATION_INFO` has not set it.
+        //    - On LTE/LTE_CA, always extract NR5G SCG `nr_arfcn` (`radio_if == 12`) even when LTE
+        //      EARFCN is already populated.
+        if reg.earfcn_or_arfcn == 0 || is_lte {
             if let Some(v) = find_tlv(payload, 0x11) {
                 let (entries, count) = if is_ind {
                     (v, usize::from(v.len() >= 7))
@@ -3048,37 +3085,56 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
                 };
                 for i in 0..count {
                     let base = i * 7;
-                    if entries[base] == want_radio_if {
+                    let rif = entries[base];
+                    if rif == want_radio_if && reg.earfcn_or_arfcn == 0 {
                         if let Some(ch) = read_u32_le(entries, base + 3) {
                             if ch > 0 && ch != 0xFFFF_FFFF {
                                 reg.earfcn_or_arfcn = ch;
                                 updated = true;
                             }
                         }
-                        break;
-                    }
-                }
-            } else if let Some(v) = find_tlv(payload, 0x01) {
-                let (entries, count) = if is_ind {
-                    (v, usize::from(v.len() >= 5))
-                } else if !v.is_empty() {
-                    (&v[1..], (v[0] as usize).min((v.len() - 1) / 5))
-                } else {
-                    (&[][..], 0)
-                };
-                for i in 0..count {
-                    let base = i * 5;
-                    if entries[base] == want_radio_if {
-                        if let Some(ch) = read_u16_le(entries, base + 3) {
-                            if ch > 0 && ch != 0xFFFF {
-                                reg.earfcn_or_arfcn = u32::from(ch);
+                        if !is_lte {
+                            break;
+                        }
+                    } else if is_lte && rif == 12 {
+                        saw_nr_rf = true;
+                        if let Some(ch) = read_u32_le(entries, base + 3) {
+                            if ch > 0 && ch != 0xFFFF_FFFF && reg.nr_arfcn != ch {
+                                reg.nr_arfcn = ch;
                                 updated = true;
                             }
                         }
-                        break;
+                    }
+                }
+            } else if reg.earfcn_or_arfcn == 0 {
+                if let Some(v) = find_tlv(payload, 0x01) {
+                    let (entries, count) = if is_ind {
+                        (v, usize::from(v.len() >= 5))
+                    } else if !v.is_empty() {
+                        (&v[1..], (v[0] as usize).min((v.len() - 1) / 5))
+                    } else {
+                        (&[][..], 0)
+                    };
+                    for i in 0..count {
+                        let base = i * 5;
+                        if entries[base] == want_radio_if {
+                            if let Some(ch) = read_u16_le(entries, base + 3) {
+                                if ch > 0 && ch != 0xFFFF {
+                                    reg.earfcn_or_arfcn = u32::from(ch);
+                                    updated = true;
+                                }
+                            }
+                            break;
+                        }
                     }
                 }
             }
+        }
+
+        if !is_ind && is_lte && !saw_nr_rf && (reg.nr_arfcn != 0 || reg.nr_bandwidth_khz != 0) {
+            reg.nr_arfcn = 0;
+            reg.nr_bandwidth_khz = 0;
+            updated = true;
         }
 
         if updated {
@@ -3266,6 +3322,14 @@ fn decode_plmn_str(enc: u8, spare_bits: u8, bytes: &[u8]) -> String {
             }
             if status.has_nr_nsa() && !reg.endc_available {
                 reg.endc_available = true;
+                changed = true;
+            } else if !status.has_nr_nsa()
+                && reg.endc_available
+                && !(-140..=-44).contains(&self.signals[slot].nr5g_rsrp)
+            {
+                reg.endc_available = false;
+                reg.nr_arfcn = 0;
+                reg.nr_bandwidth_khz = 0;
                 changed = true;
             }
         }

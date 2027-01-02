@@ -94,6 +94,13 @@ pub const QMI_WDS_GET_PROFILE_SETTINGS: u16 = 0x002B;
 pub const QMI_WDS_GET_DEFAULT_PROFILE_NUM: u16 = 0x0049;
 /// QMI WDS Extended IP Config Indication (`0x008C`).
 pub const QMI_WDS_EXTENDED_IP_CONFIG_IND: u16 = 0x008C;
+/// QMI WDS Modem-Assisted Keepalive Start (`0x00C3`).
+pub const QMI_WDS_MODEM_ASSISTED_KA_START: u16 = 0x00C3;
+/// QMI WDS Modem-Assisted Keepalive Stop (`0x00C4`).
+pub const QMI_WDS_MODEM_ASSISTED_KA_STOP: u16 = 0x00C4;
+
+/// Maximum concurrent modem-assisted keepalive sessions across slots.
+pub const MAX_KEEPALIVES: usize = 8;
 
 /// QMI DSD Bind Subscription message ID (`0x0027`).
 pub const QMI_DSD_BIND_SUBSCRIPTION: u16 = 0x0027;
@@ -218,6 +225,7 @@ pub struct ReservedDataCall {
     pub fallback_pkt_handle: u32,
     pub wda_initialized: bool,
     pub default_epid: u32,
+    pub ll_enabled: bool,
     pub txn_base: u16,
     pub call_token: u64,
     pub epoch: u64,
@@ -233,6 +241,7 @@ pub struct CompletedDataCall {
     pub wda_initialized: bool,
     pub wda_negotiated: Option<WdaNegotiatedFormat>,
     pub default_epid: u32,
+    pub ll_enabled: bool,
     entry: DataCallEntry,
 }
 
@@ -438,6 +447,7 @@ struct WdaHardwareState {
     epoch: u32,
     negotiated: WdaNegotiatedFormat,
     default_epid: u32,
+    ll_enabled: bool,
     _dpm_sock: Option<QrtrSocket>,
 }
 
@@ -1266,8 +1276,8 @@ pub fn build_rmnet_v2_params(
         aggr_en: ul_aggr,
         ulso_en: u32::from(ulso_en),
         ipid_min_max_idx: 0,
-        int_modt: 16,
-        int_modc: 20,
+        int_modt: 4,
+        int_modc: 4,
     });
     egress.push(RmnetEgressParam {
         egress_ep_type: RMNET_EGRESS_LOW_LAT_CTRL,
@@ -1281,8 +1291,8 @@ pub fn build_rmnet_v2_params(
     });
     if ll_enabled {
         // Hardware Low-Latency data pipe (epid=5): use aggressive IRQ moderation
-        // (`int_modt = 4` [400 us], `int_modc = 1` [immediate 1-pkt IRQ]) instead of bulk
-        // `(16, 20)` so gaming/VoIP/DNS/TCP-ACK traffic wakes AP with sub-ms jitter.
+        // (`int_modt = 4` [125 us at 32 KHz], `int_modc = 1` [immediate 1-pkt IRQ]) so
+        // gaming/VoIP/DNS/TCP-ACK traffic wakes AP with sub-ms jitter.
         egress.push(RmnetEgressParam {
             egress_ep_type: RMNET_EGRESS_LOW_LAT_DATA,
             pipe_setup_status: 1,
@@ -1313,8 +1323,8 @@ pub fn build_rmnet_v2_params(
             agg_byte_limit,
             agg_time_limit: 500,
             agg_pkt_limit,
-            int_modt: 16,
-            int_modc: 20,
+            int_modt: 4,
+            int_modc: 4,
             padding: 0,
         });
     }
@@ -1326,8 +1336,8 @@ pub fn build_rmnet_v2_params(
         agg_byte_limit,
         agg_time_limit: 500,
         agg_pkt_limit,
-        int_modt: 16,
-        int_modc: 20,
+        int_modt: 4,
+        int_modc: 4,
         padding: 0,
     });
     ingress.push(RmnetIngressParam {
@@ -2099,10 +2109,27 @@ impl DataCallEntry {
     }
 }
 
+/// Active NAT-T / modem-assisted keepalive session entry.
+#[derive(Debug, Clone, Copy)]
+pub struct KeepaliveEntry {
+    pub slot: usize,
+    pub handle: i32,
+    pub modem_handle: u32,
+    pub cid: i32,
+}
+
 /// Combined DSDS `IRadioNetwork` V3 and `IRadioData` V3 state engine.
 pub struct NetworkDataEngine {
     slots: [SlotNetworkState; MAX_SIM_SLOTS],
     slot_epoch: [u64; MAX_SIM_SLOTS],
+    /// Per-slot 3GPP TS 24.501 PDU Session ID allocation bitmask (bits `1..=15`).
+    pdu_session_mask: [u16; MAX_SIM_SLOTS],
+    /// Per-slot data throttling action (`DataThrottlingAction`: `0..=3`) & duration (ms).
+    data_throttling_action: [i32; MAX_SIM_SLOTS],
+    data_throttling_duration_ms: [i64; MAX_SIM_SLOTS],
+    /// Active modem-assisted keepalive sessions (`startKeepalive` / `stopKeepalive`).
+    keepalives: [Option<KeepaliveEntry>; MAX_KEEPALIVES],
+    next_ka_handle: i32,
     /// Per-mux exclusive ownership / in-flight reference counts for `rmnet_data0..7`.
     /// Incremented in [`Self::reserve_data_call_slot_ex`], transferred to active calls
     /// and [`DetachedDataCall`] teardowns, and decremented ONLY when rollback or unlocked
@@ -2114,6 +2141,7 @@ pub struct NetworkDataEngine {
     pub wda_initialized: bool,
     pub wda_negotiated: Option<WdaNegotiatedFormat>,
     pub default_epid: u32,
+    pub ll_enabled: bool,
     next_qmi_txn: u16,
 }
 
@@ -2129,6 +2157,11 @@ impl NetworkDataEngine {
         Self {
             slots: core::array::from_fn(|_| SlotNetworkState::default()),
             slot_epoch: [0; MAX_SIM_SLOTS],
+            pdu_session_mask: [0; MAX_SIM_SLOTS],
+            data_throttling_action: [0; MAX_SIM_SLOTS],
+            data_throttling_duration_ms: [0; MAX_SIM_SLOTS],
+            keepalives: [None; MAX_KEEPALIVES],
+            next_ka_handle: 1,
             mux_in_use: [0; RMNET_IFACE_COUNT],
             data_calls: core::array::from_fn(|_| None),
             next_pkt_handle: 1,
@@ -2136,6 +2169,7 @@ impl NetworkDataEngine {
             wda_initialized: false,
             wda_negotiated: None,
             default_epid: WDA_IFACE_ID_RMNET_IPA0,
+            ll_enabled: false,
             next_qmi_txn: 1,
         }
     }
@@ -2546,12 +2580,12 @@ impl NetworkDataEngine {
     ///    `RMNET_IOCTL_SET_LLP_IP` / `SET_EDF` / `SET_IDF` / `OPEN`) + `r_rmnet_data0..3`.
     fn ensure_wda_initialized_blocking(
         txn_counter: &mut u16,
-    ) -> Result<(WdaNegotiatedFormat, u32), i32> {
+    ) -> Result<(WdaNegotiatedFormat, u32, bool), i32> {
         let mut hw_guard = WDA_HW_STATE.lock();
         let cur_epoch = WDA_SSR_EPOCH.load(Ordering::Acquire);
         if let Some(ref cached) = *hw_guard {
             if cached.epoch == cur_epoch {
-                return Ok((cached.negotiated, cached.default_epid));
+                return Ok((cached.negotiated, cached.default_epid, cached.ll_enabled));
             }
             // Stale pre-SSR state: drop old DPM socket before reopening fresh ports.
             *hw_guard = None;
@@ -2681,7 +2715,7 @@ impl NetworkDataEngine {
             WDA_DL_MAX_SIZE,
             WDA_UL_MAX_DATAGRAMS,
             WDA_UL_MAX_SIZE,
-            Some([1u8, 1u8]),
+            Some([1u8, 0u8]),
         );
         let resp_fmt = Self::send_qmi_and_wait(
             &mut sock,
@@ -2849,9 +2883,10 @@ impl NetworkDataEngine {
             epoch: cur_epoch,
             negotiated,
             default_epid,
+            ll_enabled,
             _dpm_sock: dpm_sock_opt,
         });
-        Ok((negotiated, default_epid))
+        Ok((negotiated, default_epid, ll_enabled))
     }
 
     /// Ensures SM8735 WDA + IPA hardware bring-up has completed (once at boot and again after SSR).
@@ -2860,10 +2895,11 @@ impl NetworkDataEngine {
             return Ok(());
         }
         let mut txn_c = self.alloc_qmi_txn();
-        let (negotiated, epid) = Self::ensure_wda_initialized_blocking(&mut txn_c)?;
+        let (negotiated, epid, ll_en) = Self::ensure_wda_initialized_blocking(&mut txn_c)?;
         self.next_qmi_txn = txn_c;
         self.wda_negotiated = Some(negotiated);
         self.default_epid = epid;
+        self.ll_enabled = ll_en;
         self.wda_initialized = true;
         Ok(())
     }
@@ -3476,6 +3512,221 @@ impl NetworkDataEngine {
         Ok(())
     }
 
+    /// Allocates the lowest available 3GPP TS 24.501 PDU Session ID (`1..=15`) for `slot`.
+    /// Returns `Ok(id)` or `Err(-16)` (`NO_RESOURCES`) when all 15 IDs are in use.
+    pub fn allocate_pdu_session_id(&mut self, slot: usize) -> Result<i32, i32> {
+        if slot >= MAX_SIM_SLOTS {
+            return Err(-EINVAL);
+        }
+        let mask = &mut self.pdu_session_mask[slot];
+        for id in 1u16..=15 {
+            let bit = 1u16 << id;
+            if (*mask & bit) == 0 {
+                *mask |= bit;
+                return Ok(i32::from(id));
+            }
+        }
+        Err(-16) // RadioError::NO_RESOURCES
+    }
+
+    /// Releases a previously allocated PDU Session ID (`1..=15`) on `slot`.
+    pub fn release_pdu_session_id(&mut self, slot: usize, id: i32) -> Result<(), i32> {
+        if slot >= MAX_SIM_SLOTS || !(1..=15).contains(&id) {
+            return Err(-EINVAL);
+        }
+        let bit = 1u16 << (id as u16);
+        let mask = &mut self.pdu_session_mask[slot];
+        if (*mask & bit) == 0 {
+            return Err(-EINVAL);
+        }
+        *mask &= !bit;
+        Ok(())
+    }
+
+    /// Records the requested `DataThrottlingAction` (`0..=3`) and duration (ms) for `slot`.
+    pub fn set_data_throttling(
+        &mut self,
+        slot: usize,
+        action: i32,
+        duration_ms: i64,
+    ) -> Result<(), i32> {
+        if slot >= MAX_SIM_SLOTS || !(0..=3).contains(&action) || duration_ms < 0 {
+            return Err(-EINVAL);
+        }
+        self.data_throttling_action[slot] = action;
+        self.data_throttling_duration_ms[slot] = if action == 0 { 0 } else { duration_ms };
+        Ok(())
+    }
+
+    /// Looks up `(apn, wds_ep)` for an active data call `(slot, cid)` if present.
+    pub fn find_active_call_for_keepalive(
+        &self,
+        slot: usize,
+        cid: i32,
+    ) -> Option<(String, Option<QrtrEndpoint>)> {
+        if slot >= MAX_SIM_SLOTS || cid < 0 || (cid as usize) >= MAX_DATA_CALLS {
+            return None;
+        }
+        let entry = self.data_calls[cid as usize].as_ref()?;
+        if entry.slot != slot || entry.record.active == 0 {
+            return None;
+        }
+        Some((entry.apn.clone(), entry.wds_ep))
+    }
+
+    /// Registers a keepalive session and returns its unique session handle (`>= 1`).
+    pub fn register_keepalive(
+        &mut self,
+        slot: usize,
+        cid: i32,
+        modem_handle: u32,
+    ) -> Result<i32, i32> {
+        if slot >= MAX_SIM_SLOTS {
+            return Err(-EINVAL);
+        }
+        let free_idx = self
+            .keepalives
+            .iter()
+            .position(|k| k.is_none())
+            .ok_or(-16)?; // NO_RESOURCES
+        let handle = self.next_ka_handle;
+        self.next_ka_handle = self.next_ka_handle.wrapping_add(1);
+        if self.next_ka_handle <= 0 {
+            self.next_ka_handle = 1;
+        }
+        self.keepalives[free_idx] = Some(KeepaliveEntry {
+            slot,
+            handle,
+            modem_handle,
+            cid,
+        });
+        Ok(handle)
+    }
+
+    /// Removes a keepalive session by `(slot, handle)` and returns its `modem_handle` (if any).
+    pub fn unregister_keepalive(&mut self, slot: usize, handle: i32) -> Result<u32, i32> {
+        if slot >= MAX_SIM_SLOTS || handle <= 0 {
+            return Err(-EINVAL);
+        }
+        for slot_entry in &mut self.keepalives {
+            if let Some(ka) = *slot_entry {
+                if ka.slot == slot && ka.handle == handle {
+                    *slot_entry = None;
+                    return Ok(ka.modem_handle);
+                }
+            }
+        }
+        Err(-EINVAL)
+    }
+
+    /// Sends `QMI_WDS_MODEM_ASSISTED_KA_START` (`0x00C3`) outside `RUNTIME.lock()`.
+    /// Returns `Some(modem_handle)` if the modem accepted hardware-offloaded keepalive.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_modem_keepalive_blocking(
+        slot: usize,
+        wds_ep: QrtrEndpoint,
+        apn: &str,
+        ka_type: i32,
+        src_addr: &[u8],
+        src_port: i32,
+        dst_addr: &[u8],
+        dst_port: i32,
+        interval_ms: i32,
+    ) -> Option<u32> {
+        if slot >= MAX_SIM_SLOTS || interval_ms <= 0 {
+            return None;
+        }
+        let mut sock = QrtrSocket::open().ok()?;
+        let subs_id = (slot as u32) + 1;
+        let req_bind = qmi_codecs::encode_wds_bind_subscription(1, subs_id);
+        let resp_bind = Self::send_qmi_and_wait(
+            &mut sock,
+            wds_ep,
+            &req_bind,
+            qmi_codecs::QMI_WDS_BIND_SUBSCRIPTION,
+            1,
+            QMI_WAIT_TIMEOUT_MS,
+        )
+        .ok()?;
+        if !Self::qmi_result_ok_or_no_effect(&resp_bind) {
+            return None;
+        }
+
+        let mut b = TlvBuilder::new_request(2, QMI_WDS_MODEM_ASSISTED_KA_START, 128);
+        b.push_u32(0x01, 0); // WDS_KEEPALIVE_TYPE_NAT_V01
+        b.push_u32(0x10, interval_ms as u32);
+        if ka_type == 0 && dst_addr.len() == 4 && src_addr.len() == 4 {
+            let dst_v4 = u32::from_be_bytes([dst_addr[0], dst_addr[1], dst_addr[2], dst_addr[3]]);
+            let src_v4 = u32::from_be_bytes([src_addr[0], src_addr[1], src_addr[2], src_addr[3]]);
+            b.push_u32(0x11, dst_v4);
+            b.push_u32(0x12, src_v4);
+        }
+        if (0..=65535).contains(&dst_port) {
+            b.push_u16(0x13, dst_port as u16);
+        }
+        if (0..=65535).contains(&src_port) {
+            b.push_u16(0x14, src_port as u16);
+        }
+        if !apn.is_empty() {
+            b.push_raw(0x15, apn.as_bytes());
+        }
+        let req = b.finish();
+        let resp = Self::send_qmi_and_wait(
+            &mut sock,
+            wds_ep,
+            &req,
+            QMI_WDS_MODEM_ASSISTED_KA_START,
+            2,
+            QMI_WAIT_TIMEOUT_MS,
+        )
+        .ok()?;
+        if let Some((res, _)) = qmi_codecs::parse_qmi_result(&resp) {
+            if res != QMI_RESULT_SUCCESS {
+                return None;
+            }
+        }
+        let v = qmi_codecs::find_tlv(&resp, 0x01)?;
+        if v.len() >= 4 {
+            Some(u32::from_le_bytes([v[0], v[1], v[2], v[3]]))
+        } else {
+            None
+        }
+    }
+
+    /// Sends `QMI_WDS_MODEM_ASSISTED_KA_STOP` (`0x00C4`) outside `RUNTIME.lock()`.
+    pub fn stop_modem_keepalive_blocking(
+        slot: usize,
+        wds_ep: QrtrEndpoint,
+        modem_handle: u32,
+    ) -> Result<(), i32> {
+        if slot >= MAX_SIM_SLOTS || modem_handle == 0 {
+            return Ok(());
+        }
+        let mut sock = QrtrSocket::open()?;
+        let subs_id = (slot as u32) + 1;
+        let req_bind = qmi_codecs::encode_wds_bind_subscription(1, subs_id);
+        let _ = Self::send_qmi_and_wait(
+            &mut sock,
+            wds_ep,
+            &req_bind,
+            qmi_codecs::QMI_WDS_BIND_SUBSCRIPTION,
+            1,
+            QMI_WAIT_TIMEOUT_MS,
+        );
+        let mut b = TlvBuilder::new_request(2, QMI_WDS_MODEM_ASSISTED_KA_STOP, 16);
+        b.push_u32(0x01, modem_handle);
+        let req = b.finish();
+        let _ = Self::send_qmi_and_wait(
+            &mut sock,
+            wds_ep,
+            &req,
+            QMI_WDS_MODEM_ASSISTED_KA_STOP,
+            2,
+            QMI_WAIT_TIMEOUT_MS,
+        );
+        Ok(())
+    }
+
     /// Detaches all committed data calls for unlocked SSR teardown, increments every slot
     /// epoch (invalidating any in-flight `setupDataCall`), and resets WDA/fail-cause state
     /// with **zero** syscalls under `RUNTIME.lock()`.
@@ -3489,7 +3740,13 @@ impl NetworkDataEngine {
         for slot in 0..MAX_SIM_SLOTS {
             self.slot_epoch[slot] = self.slot_epoch[slot].wrapping_add(1);
             self.slots[slot].last_fail_cause = DATA_CALL_FAIL_NONE;
+            self.pdu_session_mask[slot] = 0;
+            self.data_throttling_action[slot] = 0;
+            self.data_throttling_duration_ms[slot] = 0;
             store_slot_fail_cause(slot, DATA_CALL_FAIL_NONE);
+        }
+        for ka in &mut self.keepalives {
+            *ka = None;
         }
         for cid_idx in 0..MAX_DATA_CALLS {
             if let Some(entry) = self.data_calls[cid_idx].take() {
@@ -3507,6 +3764,7 @@ impl NetworkDataEngine {
         }
         self.wda_initialized = false;
         self.wda_negotiated = None;
+        self.ll_enabled = false;
         detached
     }
 
@@ -3945,6 +4203,24 @@ impl NetworkDataEngine {
             out.push((entry.slot, entry.record.cid, entry.record.iface_name.clone()));
         }
         out
+    }
+
+    /// Returns the `cid` of the first active (connected or dormant, `active > 0`) non-IMS/SOS
+    /// internet data call on `slot`, or `-1` if none exists. Used to populate Android 17
+    /// `PhysicalChannelConfig.contextIds` so `ServiceStateTracker` promotes `NR_STATE_CONNECTED`.
+    pub fn active_internet_cid_for_slot(&self, slot: usize) -> i32 {
+        for entry in self.data_calls.iter().flatten() {
+            if entry.slot != slot || entry.record.active <= 0 {
+                continue;
+            }
+            if entry.apn.eq_ignore_ascii_case("ims")
+                || entry.apn.eq_ignore_ascii_case("sos")
+            {
+                continue;
+            }
+            return entry.record.cid;
+        }
+        -1
     }
 
     /// Proactive silent-stall bearer probe: issues non-blocking `GET_RUNTIME_SETTINGS (0x002D)`,
@@ -4744,6 +5020,7 @@ impl NetworkDataEngine {
             fallback_pkt_handle,
             wda_initialized: self.wda_initialized,
             default_epid: self.default_epid,
+            ll_enabled: self.ll_enabled,
             txn_base,
             call_token,
             epoch,
@@ -4776,6 +5053,7 @@ impl NetworkDataEngine {
         let mut wda_initialized = reserved.wda_initialized;
         let mut wda_negotiated: Option<WdaNegotiatedFormat> = None;
         let mut default_epid = reserved.default_epid;
+        let mut ll_enabled = reserved.ll_enabled;
         let mut clamped_mtu_v4 = reserved.clamped_mtu_v4;
         let mut clamped_mtu_v6 = reserved.clamped_mtu_v6;
 
@@ -4826,10 +5104,11 @@ impl NetworkDataEngine {
         };
 
         if !wda_initialized {
-            if let Ok((neg, epid)) = Self::ensure_wda_initialized_blocking(&mut txn_c) {
+            if let Ok((neg, epid, ll_en)) = Self::ensure_wda_initialized_blocking(&mut txn_c) {
                 wda_initialized = true;
                 wda_negotiated = Some(neg);
                 default_epid = epid;
+                ll_enabled = ll_en;
             }
         }
         let _ = sock_v4.send_lookup(QMI_SVC_DSD, 0);
@@ -5101,7 +5380,7 @@ impl NetworkDataEngine {
                     0
                 };
                 let link_mtu = effective_v4_mtu.max(effective_v6_mtu);
-                match nl.create_rmnet_link(parent_idx, reserved.mux_id, link_mtu) {
+                match nl.create_rmnet_link(parent_idx, reserved.mux_id, link_mtu, ll_enabled) {
                     Ok(ifindex) => {
                         created_ifindex = Some(ifindex);
                         let mux_ok = net_ioctl::add_rmnet_mux_channel(
@@ -5144,6 +5423,9 @@ impl NetworkDataEngine {
                             None => true,
                         };
                         netlink_ok = v4_ok && v6_ok;
+                        if netlink_ok {
+                            rmnet::configure_rmnet_rps(&reserved.iface_name);
+                        }
                         crate::ffi::log_rild(&format!(
                             "Data call netlink done: iface={} ifindex={} v4_ok={} v6_ok={}",
                             reserved.iface_name, ifindex, v4_ok, v6_ok
@@ -5249,6 +5531,7 @@ impl NetworkDataEngine {
             wda_initialized,
             wda_negotiated,
             default_epid,
+            ll_enabled,
             entry: DataCallEntry {
                 slot: reserved.slot,
                 call_token: reserved.call_token,
@@ -5307,6 +5590,7 @@ impl NetworkDataEngine {
 
         if completed.wda_initialized {
             self.wda_initialized = true;
+            self.ll_enabled = completed.ll_enabled;
         }
         if let Some(neg) = completed.wda_negotiated {
             self.wda_negotiated = Some(neg);
@@ -5610,6 +5894,7 @@ mod tests {
                 wda_initialized: reserved.wda_initialized,
                 wda_negotiated: None,
                 default_epid: reserved.default_epid,
+                ll_enabled: false,
                 entry: DataCallEntry {
                     slot: reserved.slot,
                     call_token: reserved.call_token,
@@ -5906,6 +6191,7 @@ mod tests {
                 epoch: ssr_ep,
                 negotiated: WdaNegotiatedFormat::default(),
                 default_epid: 1,
+                ll_enabled: false,
                 _dpm_sock: None,
             });
         }
@@ -6031,6 +6317,7 @@ mod tests {
             wda_initialized: true,
             wda_negotiated: Some(WdaNegotiatedFormat::default()),
             default_epid: reserved.default_epid,
+            ll_enabled: false,
             entry: DataCallEntry {
                 slot: reserved.slot,
                 call_token: reserved.call_token,
@@ -6376,6 +6663,7 @@ pub(crate) fn test_completed_from_reserved(
         wda_initialized: true,
         wda_negotiated: Some(WdaNegotiatedFormat::default()),
         default_epid: reserved.default_epid,
+        ll_enabled: false,
         entry: DataCallEntry {
             slot: reserved.slot,
             call_token: reserved.call_token,

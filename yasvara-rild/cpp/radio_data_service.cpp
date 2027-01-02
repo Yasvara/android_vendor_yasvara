@@ -362,17 +362,22 @@ class YasvaraRadioData final : public BnRadioData {
     }
 
     ScopedAStatus allocatePduSessionId(int32_t in_serial) override {
+        int32_t id = 0;
+        int32_t rc = yasvara_rild_allocate_pdu_session_id(slot_, &id);
+        RadioError err = (rc == 0)     ? RadioError::NONE
+                         : (rc == -16) ? RadioError::NO_RESOURCES
+                                       : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
-            resp->allocatePduSessionIdResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED), 0);
+            resp->allocatePduSessionIdResponse(makeResponseInfo(in_serial, err), id);
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus releasePduSessionId(int32_t in_serial, int32_t /*in_id*/) override {
+    ScopedAStatus releasePduSessionId(int32_t in_serial, int32_t in_id) override {
+        int32_t rc = yasvara_rild_release_pdu_session_id(slot_, in_id);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
-            resp->releasePduSessionIdResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED));
+            resp->releasePduSessionIdResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
@@ -394,37 +399,61 @@ class YasvaraRadioData final : public BnRadioData {
     }
 
     ScopedAStatus getSlicingConfig(int32_t in_serial) override {
+        int32_t rc = yasvara_rild_get_slicing_config(slot_);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
             SlicingConfig cfg{};
-            resp->getSlicingConfigResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED), cfg);
+            resp->getSlicingConfigResponse(makeResponseInfo(in_serial, err), cfg);
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus setDataThrottling(int32_t in_serial, DataThrottlingAction /*in_action*/,
-                                    int64_t /*in_durationMs*/) override {
+    ScopedAStatus setDataThrottling(int32_t in_serial, DataThrottlingAction in_action,
+                                    int64_t in_durationMs) override {
+        int32_t rc = yasvara_rild_set_data_throttling(
+            slot_, static_cast<int32_t>(in_action), in_durationMs);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
-            resp->setDataThrottlingResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED));
+            resp->setDataThrottlingResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }
 
     ScopedAStatus startKeepalive(int32_t in_serial,
-                                 const KeepaliveRequest& /*in_keepalive*/) override {
+                                 const KeepaliveRequest& in_keepalive) override {
+        int32_t handle = 0;
+        int32_t code = KeepaliveStatus::CODE_INACTIVE;
+        int32_t rc = yasvara_rild_start_keepalive(
+            slot_,
+            in_keepalive.cid,
+            in_keepalive.type,
+            in_keepalive.sourceAddress.empty() ? nullptr : in_keepalive.sourceAddress.data(),
+            static_cast<int32_t>(in_keepalive.sourceAddress.size()),
+            in_keepalive.sourcePort,
+            in_keepalive.destinationAddress.empty() ? nullptr
+                                                    : in_keepalive.destinationAddress.data(),
+            static_cast<int32_t>(in_keepalive.destinationAddress.size()),
+            in_keepalive.destinationPort,
+            in_keepalive.maxKeepaliveIntervalMillis,
+            &handle,
+            &code);
+        RadioError err = (rc == 0)     ? RadioError::NONE
+                         : (rc == -16) ? RadioError::NO_RESOURCES
+                                       : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
             KeepaliveStatus st{};
-            resp->startKeepaliveResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED), st);
+            st.sessionHandle = handle;
+            st.code = code;
+            resp->startKeepaliveResponse(makeResponseInfo(in_serial, err), st);
         }
         return ScopedAStatus::ok();
     }
 
-    ScopedAStatus stopKeepalive(int32_t in_serial, int32_t /*in_handle*/) override {
+    ScopedAStatus stopKeepalive(int32_t in_serial, int32_t in_handle) override {
+        int32_t rc = yasvara_rild_stop_keepalive(slot_, in_handle);
+        RadioError err = (rc == 0) ? RadioError::NONE : RadioError::INVALID_ARGUMENTS;
         if (auto resp = getResponse()) {
-            resp->stopKeepaliveResponse(
-                makeResponseInfo(in_serial, RadioError::REQUEST_NOT_SUPPORTED));
+            resp->stopKeepaliveResponse(makeResponseInfo(in_serial, err));
         }
         return ScopedAStatus::ok();
     }

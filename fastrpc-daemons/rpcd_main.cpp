@@ -44,9 +44,9 @@ using ListenerStartFn = int (*)(int argc, char* argv[]);
 constexpr int kAeeEconnRefused = static_cast<int>(0x8000040dU);
 
 constexpr auto kStableRunThreshold = std::chrono::milliseconds(1000);
-constexpr auto kRestartDelay = std::chrono::milliseconds(RPCD_RESTART_DELAY_MS);
-constexpr auto kMaxRestartDelay = std::chrono::milliseconds(250);
-constexpr auto kDevicePollDelay = std::chrono::milliseconds(200);
+constexpr auto kRestartDelay = std::chrono::milliseconds(std::min(RPCD_RESTART_DELAY_MS, 25));
+constexpr auto kMaxRestartDelay = std::chrono::milliseconds(100);
+constexpr auto kDevicePollDelay = std::chrono::milliseconds(20);
 
 std::atomic<bool> g_stop_requested{false};
 

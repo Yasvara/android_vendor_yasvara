@@ -128,9 +128,9 @@ int main() {
     std::thread qrtr_thread([]() {
         while (g_running.load(std::memory_order_relaxed)) {
             auto t0 = std::chrono::steady_clock::now();
-            int32_t rc = yasvara_rild_poll_once(250);
+            int32_t rc = yasvara_rild_poll_once(-1);
             drainIndications();
-            if (rc <= 0) {
+            if (rc < 0) {
                 auto elapsed = std::chrono::steady_clock::now() - t0;
                 if (elapsed < std::chrono::milliseconds(10)) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(50));

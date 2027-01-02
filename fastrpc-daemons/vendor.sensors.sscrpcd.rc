@@ -7,4 +7,3 @@ service vendor.sensors /vendor/bin/sscrpcd sensorspd adsp
     group system wakelock
     capabilities BLOCK_SUSPEND
     shutdown critical
-    disabled
