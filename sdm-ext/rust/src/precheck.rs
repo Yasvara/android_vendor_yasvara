@@ -390,11 +390,21 @@ pub fn precheck_run(
         let disp_b = if disp.max_mixer_stages > 0 { disp.max_mixer_stages } else { hw_b };
         if hw_b < disp_b { hw_b } else { disp_b }
     };
-    let vig_supply = if hw.num_vig_pipe > 0 { hw.num_vig_pipe } else { 4 };
-    let mult = if hw.has_multirect != 0 { 2u32 } else { 1u32 };
-    let total_rect_supply =
-        (hw.num_vig_pipe * mult) + (hw.num_dma_pipe * mult) + hw.num_rgb_pipe;
-    let effective_rect_supply = if total_rect_supply > 0 { total_rect_supply } else { 16 };
+    let vig_supply = if hw.num_vig_pipe > 0 {
+        if hw.has_multirect != 0 {
+            (hw.num_vig_pipe / 2).max(1)
+        } else {
+            hw.num_vig_pipe
+        }
+    } else {
+        2
+    };
+    let total_rect_supply = if hw.has_multirect != 0 {
+        ((hw.num_vig_pipe + hw.num_dma_pipe) / 2) + hw.num_rgb_pipe
+    } else {
+        hw.num_vig_pipe + hw.num_dma_pipe + hw.num_rgb_pipe
+    };
+    let effective_rect_supply = if total_rect_supply > 0 { total_rect_supply } else { 7 };
 
     // Fast path: 99%+ of frames have zero resource contention!
     let blend_excess = (blend_stages + fbt_reserve).saturating_sub(max_blend);

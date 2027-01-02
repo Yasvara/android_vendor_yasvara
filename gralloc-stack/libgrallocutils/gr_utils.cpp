@@ -1991,6 +1991,8 @@ void GetDRMFormat(uint32_t format, uint32_t flags, uint32_t *drm_format,
   switch (format) {
     case static_cast<uint32_t>(PixelFormat::RGBA_8888):
       *drm_format = DRM_FORMAT_ABGR8888;
+      if (compressed)
+        *drm_format_modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
       break;
     case HAL_PIXEL_FORMAT_RGBA_5551:
       *drm_format = DRM_FORMAT_ABGR1555;
@@ -2115,6 +2117,8 @@ void GetDRMFormat(uint32_t format, uint32_t flags, uint32_t *drm_format,
       break;
     case static_cast<uint32_t>(PixelFormat::RGBA_FP16):
       *drm_format = DRM_FORMAT_ABGR16161616F;
+      if (compressed)
+        *drm_format_modifier = DRM_FORMAT_MOD_QCOM_COMPRESSED;
       break;
     case HAL_PIXEL_FORMAT_R_8:
     case static_cast<uint32_t>(aidl::android::hardware::graphics::common::PixelFormat::R_8):

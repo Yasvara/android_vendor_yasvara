@@ -621,7 +621,8 @@ void DRMCrtc::ParseCapabilities(uint64_t blob_id) {
       crtc_info_.use_baselayer_for_stage =
                          std::stoi(string(line, use_baselayer_for_stage.length()));
     } else if (line.find(ubwc_version) != string::npos) {
-      crtc_info_.ubwc_version = (std::stoi(string(line, ubwc_version.length()))) >> 28;
+      crtc_info_.ubwc_version =
+          static_cast<uint32_t>(std::stoull(string(line, ubwc_version.length()))) >> 28;
     } else if (line.find(spr) != string::npos) {
       crtc_info_.has_spr = std::stoi(string(line, spr.length())) == -1 ? false: true;
     } else if (line.find(rc_count) != string::npos) {

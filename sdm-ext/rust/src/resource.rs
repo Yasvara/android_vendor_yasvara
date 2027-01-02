@@ -17,7 +17,7 @@ use crate::precheck::YasHwCoreCaps;
 use crate::qseed3::{compute_qseed3_dual_pipe, compute_qseed3_spec0, YasQseed3ConfigIn, YasScaleOut};
 use crate::rect::YasRect;
 use crate::strategy::{
-    LFLAG_COLOR_TRANSFORM, LFLAG_HDR, LFLAG_IS_NOISE, LFLAG_SOLID_FILL, LFLAG_YUV,
+    LFLAG_COLOR_TRANSFORM, LFLAG_HDR, LFLAG_IS_NOISE, LFLAG_SECURE, LFLAG_SOLID_FILL, LFLAG_YUV,
 };
 
 pub const MAX_HW_PIPES: usize = 16;
@@ -361,7 +361,10 @@ pub fn resource_prepare(
     let mut i = 0usize;
     while i < n {
         let l = &input.layers[i];
-        if (l.flags & (LFLAG_HDR | LFLAG_IS_NOISE | LFLAG_COLOR_TRANSFORM)) != 0 {
+        let is_secure = (l.flags & LFLAG_SECURE) != 0;
+        if (!is_secure && (l.flags & LFLAG_HDR) != 0)
+            || (l.flags & (LFLAG_IS_NOISE | LFLAG_COLOR_TRANSFORM)) != 0
+        {
             out.error = DisplayError_kErrorNotSupported;
             return out.error;
         }
@@ -649,18 +652,37 @@ pub fn resource_prepare(
             };
             let split_src_w = align_even_f32(clipped_src.width() * 0.5).max(2.0);
             let split_dst_w = align_even_f32(clipped_dst.width() * 0.5).max(2.0);
-            let left_src = YasRect::new(
-                clipped_src.left,
-                clipped_src.top,
-                clipped_src.left + split_src_w,
-                clipped_src.bottom,
-            );
-            let right_src = YasRect::new(
-                clipped_src.left + split_src_w,
-                clipped_src.top,
-                clipped_src.right,
-                clipped_src.bottom,
-            );
+            let (left_src, right_src) = if flip_h {
+                (
+                    YasRect::new(
+                        clipped_src.right - split_src_w,
+                        clipped_src.top,
+                        clipped_src.right,
+                        clipped_src.bottom,
+                    ),
+                    YasRect::new(
+                        clipped_src.left,
+                        clipped_src.top,
+                        clipped_src.right - split_src_w,
+                        clipped_src.bottom,
+                    ),
+                )
+            } else {
+                (
+                    YasRect::new(
+                        clipped_src.left,
+                        clipped_src.top,
+                        clipped_src.left + split_src_w,
+                        clipped_src.bottom,
+                    ),
+                    YasRect::new(
+                        clipped_src.left + split_src_w,
+                        clipped_src.top,
+                        clipped_src.right,
+                        clipped_src.bottom,
+                    ),
+                )
+            };
             let left_dst = YasRect::new(
                 clipped_dst.left,
                 clipped_dst.top,

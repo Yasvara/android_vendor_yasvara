@@ -904,7 +904,7 @@ pub fn check_ubwc_alloc_cached(
 
 #[inline]
 pub const fn ubwc_scheme(format: u32, usage: u64, lossy_supported: bool) -> u32 {
-    if lossy_supported && format == FMT_RGBA_8888 {
+    if lossy_supported && (format == FMT_RGBA_8888 || format == FMT_RGBX_8888) {
         if (usage & USAGE_QTI_ALLOC_UBWC_L_8_TO_5) != 0 {
             return COMP_QTI_UBWC_LOSSY_8_TO_5;
         }

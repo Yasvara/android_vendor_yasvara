@@ -767,7 +767,9 @@ void YasResourceProxy::ApplyPrepareOutput(DispEntry *disp, const YasResPrepareOu
           pi.scale_data = {};
         }
         pi.z_order = po.z_order;
-        pi.flags = (i < hw->hw_layers.size() && hw->hw_layers[i].flags.updating) ? 1u : po.flags;
+        pi.flags = po.flags | ((i < hw->hw_layers.size() && hw->hw_layers[i].flags.updating)
+                                   ? static_cast<uint32_t>(sdm::kUpdating)
+                                   : 0u);
         pi.valid = (po.valid != 0);
         pi.is_virtual = false;
         pi.cac_mode = sdm::kModeDisabled;
@@ -1730,7 +1732,15 @@ std::string YasResourceProxy::Dump(sdm::Handle display_ctx) {
   return orig_res_ ? orig_res_->Dump(display_ctx) : std::string();
 }
 uint32_t YasResourceProxy::GetMixerCount(sdm::DisplayId display_id) {
-  return orig_res_ ? orig_res_->GetMixerCount(display_id) : 1u;
+  if (orig_res_) return orig_res_->GetMixerCount(display_id);
+  for (uint32_t i = 0; i < kMaxDisplays; i++) {
+    if (displays_[i].active &&
+        static_cast<int64_t>(displays_[i].display_id) ==
+            static_cast<int64_t>(display_id.GetDisplayId())) {
+      return displays_[i].lm_split ? 2u : 1u;
+    }
+  }
+  return 1u;
 }
 sdm::DisplayError YasResourceProxy::SetBlendSpace(sdm::Handle display_ctx,
                                                   const sdm::PrimariesTransfer &blend_space) {

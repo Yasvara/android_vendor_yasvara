@@ -615,7 +615,7 @@ int DRMAtomicReq::Commit(bool synchronous, bool retain_planes) {
   if (ret && !synchronous && errno == EBUSY) {
     // Keep drm_atomic_req_ intact across bounded retries: kernel output_fence/retire_fence
     // properties check prev_user_fd == -1 and safely reuse already-created fence FDs.
-    static constexpr uint32_t kRetryBackoffUs[3] = {500, 1000, 2000};
+    static constexpr uint32_t kRetryBackoffUs[3] = {250, 500, 1000};
     for (uint32_t delay_us : kRetryBackoffUs) {
       usleep(delay_us);
       ret = drmModeAtomicCommit(fd_, drm_atomic_req_, flags, nullptr);
