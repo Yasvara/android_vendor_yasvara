@@ -1,0 +1,13 @@
+{
+  global:
+    gpt_init;
+    gpt_init_service;
+    gpt_read;
+    gpt_write;
+    parti_access_sanity_check;
+    smci_dispatch;
+    ufs_bsg_read;
+    ufs_bsg_write;
+  local:
+    *;
+};

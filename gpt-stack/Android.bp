@@ -1,0 +1,69 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 Rust drop-in replacement for Qualcomm proprietary
+// `/vendor/lib64/libgpt.so` (QTEE GPT listener library loaded by `qseecomd`).
+//
+// Key improvements over stock `libgpt.so`:
+// - Eliminates 1.02 MiB static `.bss` (`disk_array[32]`) via compact 32B
+//   cache-line-aligned `PartitionSlot`s sized dynamically to discovered LUNs.
+// - Eliminates 528 KiB `malloc` + `memcpy` per `smci_dispatch` call (0 heap
+//   allocations on hot path).
+// - Lock-free `Acquire`/`Release` read path after one-time initialization.
+// - Caches UFS BSG paths per disk and uses `pread`/`pwrite` + `O_CLOEXEC`.
+// - Drops unused `libc++`, `libutils`, `libm`, and `libQSEEComAPI` deps.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_gpt_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_gpt",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_gpt_test",
+    crate_name: "yasvara_gpt_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_library_shared {
+    name: "libgpt_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libgpt",
+    overrides: ["libgpt"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    srcs: ["cpp/gpt_abi_check.c"],
+    version_script: "libgpt.map.txt",
+    shared_libs: [
+        "liblog",
+    ],
+    static_libs: [
+        "libyasvara_gpt_rs",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}
