@@ -1,0 +1,9 @@
+{
+  global:
+    adsp_default_listener_start;
+    adsp_default_listener1_open;
+    adsp_default_listener1_close;
+    adsp_default_listener1_register;
+  local:
+    *;
+};

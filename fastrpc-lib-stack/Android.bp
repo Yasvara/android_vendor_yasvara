@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Spec 0 ARMv9-a (Cortex-A720 NEON128 + ARMv8 CRC, NO SVE) `#![no_std]` + `alloc`
+// Rust userspace FastRPC transport and default listener libraries replacing:
+//   - libadsprpc.so
+//   - libcdsprpc.so
+//   - libadsp_default_listener.so
+//   - libcdsp_default_listener.so
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_fastrpc_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_fastrpc",
+    srcs: ["rust/src/lib.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_ffi_static {
+    name: "libyasvara_fastrpc_listener_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_fastrpc_listener",
+    srcs: ["rust/src/default_listener_standalone.rs"],
+    vendor: true,
+    compile_multilib: "64",
+    features: ["standalone"],
+    no_stdlibs: true,
+    stdlibs: [
+        "libcompiler_builtins.rust_sysroot",
+        "libcore.rust_sysroot",
+        "liballoc.rust_sysroot",
+    ],
+    flags: [
+        "-C", "panic=abort",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_fastrpc_lib_test",
+    crate_name: "yasvara_fastrpc_lib_test",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+cc_defaults {
+    name: "yasvara_fastrpc_shared_defaults",
+    defaults: ["yasvara_hw_cc_defaults"],
+    vendor: true,
+    compile_multilib: "64",
+    stl: "none",
+    local_include_dirs: ["include"],
+    export_include_dirs: ["include"],
+    shared_libs: [
+        "libdl",
+        "liblog",
+    ],
+    cflags: [
+        "-fvisibility=hidden",
+    ],
+    ldflags: [
+        "-Wl,--gc-sections",
+    ],
+}
+
+cc_library_shared {
+    name: "libadsprpc_yasvara",
+    defaults: ["yasvara_fastrpc_shared_defaults"],
+    stem: "libadsprpc",
+    overrides: ["libadsprpc"],
+    srcs: ["cpp/fastrpc_shim.c"],
+    version_script: "libfastrpc.map.txt",
+    static_libs: [
+        "libyasvara_fastrpc_rs",
+    ],
+    cflags: [
+        "-DDEFAULT_DOMAIN_ID=0",
+    ],
+}
+
+// Kept installable: false until dspqueue ring support lands for QNN/SNPE/EVA;
+// still built and compile/link-verified in Soong.
+cc_library_shared {
+    name: "libcdsprpc_yasvara",
+    defaults: ["yasvara_fastrpc_shared_defaults"],
+    installable: false,
+    stem: "libcdsprpc",
+    overrides: ["libcdsprpc"],
+    srcs: ["cpp/fastrpc_shim.c"],
+    version_script: "libfastrpc.map.txt",
+    static_libs: [
+        "libyasvara_fastrpc_rs",
+    ],
+    cflags: [
+        "-DDEFAULT_DOMAIN_ID=3",
+    ],
+}
+
+cc_library_shared {
+    name: "libadsp_default_listener_yasvara",
+    defaults: ["yasvara_fastrpc_shared_defaults"],
+    stem: "libadsp_default_listener",
+    overrides: ["libadsp_default_listener"],
+    srcs: ["cpp/default_listener_shim.c"],
+    version_script: "libdefault_listener.map.txt",
+    shared_libs: [
+        "libadsprpc_yasvara",
+    ],
+    static_libs: [
+        "libyasvara_fastrpc_listener_rs",
+    ],
+    cflags: [
+        "-DDEFAULT_DOMAIN_ID=0",
+    ],
+}
+
+cc_library_shared {
+    name: "libcdsp_default_listener_yasvara",
+    defaults: ["yasvara_fastrpc_shared_defaults"],
+    installable: false,
+    stem: "libcdsp_default_listener",
+    overrides: ["libcdsp_default_listener"],
+    srcs: ["cpp/default_listener_shim.c"],
+    version_script: "libdefault_listener.map.txt",
+    shared_libs: [
+        "libcdsprpc_yasvara",
+    ],
+    static_libs: [
+        "libyasvara_fastrpc_listener_rs",
+    ],
+    cflags: [
+        "-DDEFAULT_DOMAIN_ID=3",
+    ],
+}

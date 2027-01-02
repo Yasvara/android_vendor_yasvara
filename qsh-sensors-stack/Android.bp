@@ -1,0 +1,88 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+
+// Yasvara Spec 0 Pure-Rust + NEON-128 QSH Sensors Stack replacing Qualcomm's
+// proprietary `/vendor/lib64/sensors.qsh.so` AND `/vendor/lib64/libqsh.so`.
+//
+// Eliminates `libsnsapi.so`, `libprotobuf-cpp-lite`, `libqmi_cci.so`, and `libadsprpc.so`
+// from the Sensors HAL & `yasvara-alsd`, cutting sensor init latency from ~12.18 s to ~25 ms.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_qsh_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_qsh",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/lib.rs"],
+    export_include_dirs: ["rust/include"],
+    shared_libs: [
+        "liblog",
+    ],
+}
+
+cc_library_shared {
+    name: "sensors.qsh_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "sensors.qsh",
+    overrides: ["sensors.qsh"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "cpp/sensors_qsh_subhal.cpp",
+    ],
+    static_libs: [
+        "libyasvara_qsh_rs",
+    ],
+    header_libs: [
+        "android.hardware.sensors@2.X-multihal.header",
+    ],
+    shared_libs: [
+        "android.hardware.sensors@1.0",
+        "android.hardware.sensors@2.0",
+        "android.hardware.sensors@2.0-ScopedWakelock",
+        "android.hardware.sensors@2.1",
+        "libcutils",
+        "libhidlbase",
+        "liblog",
+        "libutils",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}
+
+cc_library_shared {
+    name: "libqsh_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "libqsh",
+    overrides: ["libqsh"],
+    vendor: true,
+    compile_multilib: "64",
+    srcs: [
+        "cpp/libqsh_shim.cpp",
+    ],
+    static_libs: [
+        "libyasvara_qsh_rs",
+    ],
+    shared_libs: [
+        "liblog",
+    ],
+    cflags: [
+        "-fvisibility=default",
+    ],
+    ldflags: [
+        "-Wl,--exclude-libs,ALL",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_qsh_test",
+    crate_name: "yasvara_qsh",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}

@@ -1,0 +1,68 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Yasvara OS clean-room Spec 0 Rust GNSS AIDL V4 HAL replacement for Snapdragon 8s Gen 4
+// (`onyx`, SM8735, ARMv9-a cortex-a720, NEON 128-bit, NO SVE).
+//
+// Replaces proprietary `/odm/bin/hw/android.hardware.gnss-aidl-service-qti` (20.7 MB RSS,
+// 27 proprietary `.so` libs, dead HIDL/XML/MiVDR links, dlopen errors, and 3 boot
+// remoteproc SELinux AVCs) with a direct AF_QIPCRTR QMI LOC v02 Rust core + thin C++
+// AIDL V4 Binder shim.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_ffi_static {
+    name: "libyasvara_gnss_rs",
+    defaults: ["yasvara_hw_rust_defaults"],
+    device_specific: true,
+    crate_name: "yasvara_gnss",
+    srcs: ["rust/src/lib.rs"],
+    export_include_dirs: ["rust/include"],
+}
+
+rust_test_host {
+    name: "yasvara_gnss_test",
+    crate_name: "yasvara_gnss",
+    srcs: ["rust/src/lib.rs"],
+    edition: "2021",
+    test_suites: ["general-tests"],
+}
+
+prebuilt_etc_xml {
+    name: "android.hardware.gnss-aidl-service-qti_yasvara.xml",
+    owner: "yasvara",
+    src: "vintf/android.hardware.gnss-aidl-service-qti.xml",
+    filename: "android.hardware.gnss-aidl-service-qti.xml",
+    sub_dir: "vintf/manifest",
+    device_specific: true,
+    overrides: ["android.hardware.gnss-aidl-service-qti.xml"],
+}
+
+cc_binary {
+    name: "android.hardware.gnss-aidl-service-qti_yasvara",
+    defaults: ["yasvara_hw_cc_defaults"],
+    stem: "android.hardware.gnss-aidl-service-qti",
+    relative_install_path: "hw",
+    device_specific: true,
+    compile_multilib: "64",
+    overrides: ["android.hardware.gnss-aidl-service-qti"],
+    required: ["android.hardware.gnss-aidl-service-qti_yasvara.xml"],
+    init_rc: ["init/android.hardware.gnss-aidl-service-qti.rc"],
+    cpp_std: "c++20",
+    srcs: [
+        "cpp/gnss_aidl_service.cpp",
+    ],
+    static_libs: [
+        "libyasvara_gnss_rs",
+    ],
+    shared_libs: [
+        "android.hardware.gnss-V4-ndk",
+        "libbinder_ndk",
+        "liblog",
+    ],
+    cflags: [
+        "-Wno-unused-parameter",
+    ],
+}

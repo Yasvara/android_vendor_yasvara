@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Direct init service for Yasvara Rust GNSS AIDL V4 HAL.
+# Replaces stock `/odm/etc/init/android.hardware.gnss-aidl-service-qti.rc`.
+
+service gnss_service /odm/bin/hw/android.hardware.gnss-aidl-service-qti
+    interface aidl android.hardware.gnss.IGnss/default
+    class hal
+    user gps
+    group system gps radio wakelock
+    capabilities WAKE_ALARM BLOCK_SUSPEND
