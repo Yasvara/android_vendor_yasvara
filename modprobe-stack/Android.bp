@@ -1,0 +1,71 @@
+// SPDX-FileCopyrightText: The Yasvara Project
+// SPDX-License-Identifier: Apache-2.0
+//
+// Spec 0 pure-Rust ARMv9-a (Cortex-A720, NEON 128-bit, no SVE) replacement for
+// Qualcomm's proprietary `vendor_modprobe.sh` and `system_dlkm_modprobe.sh`.
+//
+// Zero fork/exec overhead: parses modules.* once with NEON 128-bit scanning,
+// resolves the dependency DAG in memory, schedules boot-critical modules first,
+// and loads modules concurrently via direct Linux `finit_module(2)` syscalls.
+
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
+
+rust_library_rlib {
+    name: "libyasvara_modprobe",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_modprobe",
+    vendor: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/lib.rs"],
+    features: ["yasvara_hw"],
+    rustlibs: ["libyasvara_hw"],
+}
+
+rust_defaults {
+    name: "yasvara_modprobe_bin_defaults",
+    defaults: ["yasvara_hw_rust_defaults"],
+    vendor: true,
+    prefer_rlib: true,
+    compile_multilib: "64",
+    srcs: ["rust/src/main.rs"],
+    rustlibs: [
+        "libyasvara_modprobe",
+        "libyasvara_hw",
+    ],
+}
+
+rust_binary {
+    name: "vendor_modprobe_yasvara",
+    defaults: ["yasvara_modprobe_bin_defaults"],
+    crate_name: "vendor_modprobe_yasvara",
+    stem: "vendor_modprobe.sh",
+    overrides: ["vendor_modprobe"],
+    features: [
+        "yasvara_hw",
+        "default_vendor",
+    ],
+}
+
+rust_binary {
+    name: "system_dlkm_modprobe_yasvara",
+    defaults: ["yasvara_modprobe_bin_defaults"],
+    crate_name: "system_dlkm_modprobe_yasvara",
+    stem: "system_dlkm_modprobe.sh",
+    overrides: ["system_dlkm_modprobe"],
+    features: [
+        "yasvara_hw",
+        "default_gki",
+    ],
+}
+
+rust_test_host {
+    name: "yasvara_modprobe_test",
+    defaults: ["yasvara_hw_rust_defaults"],
+    crate_name: "yasvara_modprobe_test",
+    srcs: ["rust/src/lib.rs"],
+    features: ["yasvara_hw"],
+    rustlibs: ["libyasvara_hw"],
+    test_suites: ["general-tests"],
+}

@@ -1,0 +1,33 @@
+# SPDX-FileCopyrightText: The Yasvara Project
+# SPDX-License-Identifier: Apache-2.0
+#
+# Host builds and `cargo test` only; platform builds use Soong (Android.bp).
+[package]
+name = "yasvara_modprobe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Spec 0 pure-Rust NEON-accelerated parallel kernel module loader for Yasvara OS"
+
+[features]
+default = []
+yasvara_hw = ["dep:yasvara_hw"]
+default_vendor = []
+default_gki = []
+
+[dependencies]
+yasvara_hw = { path = "../yasvara-hw/rust", optional = true }
+
+[lib]
+name = "yasvara_modprobe"
+path = "rust/src/lib.rs"
+
+[[bin]]
+name = "yasvara-modprobe"
+path = "rust/src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
